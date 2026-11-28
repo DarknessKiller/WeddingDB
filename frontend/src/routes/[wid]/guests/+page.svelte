@@ -372,8 +372,8 @@ import Users from 'lucide-svelte/icons/users';
         // IDs are minted once per file, so pressing Import again after a lost
         // response skips the rows the server already wrote.
         importPreview = guests.map(g => ({ ...g, id: genId() }));
-      } catch {
-        importError = 'Failed to parse CSV file.';
+      } catch (err) {
+        importError = `Failed to parse CSV file${err instanceof Error ? `: ${err.message}` : ''}.`;
       }
     };
     reader.onerror = () => {

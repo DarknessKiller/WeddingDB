@@ -25,8 +25,10 @@ export function parseCsv(text: string): string[][] {
 			}
 			continue;
 		}
-		if (ch === '"' && field === '') {
+		// Spaces before an opening quote (`a, "b, c"`) are padding, not content.
+		if (ch === '"' && field.trim() === '') {
 			quoted = true;
+			field = '';
 		} else if (ch === ',') {
 			row.push(field);
 			field = '';
@@ -41,6 +43,8 @@ export function parseCsv(text: string): string[][] {
 			field += ch;
 		}
 	}
+	// Otherwise the rest of the file silently becomes one field.
+	if (quoted) throw new Error('Unterminated quote in CSV');
 	if (field !== '' || row.length > 0) {
 		row.push(field);
 		rows.push(row);

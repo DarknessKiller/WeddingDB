@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { csvToGuests, parseCsv, resolveImportTables, unquoteField } from './csv';
 
 describe('parseCsv', () => {
+	it('throws on an unterminated quote instead of swallowing the rest of the file', () => {
+		expect(() => parseCsv('name\n"Bob,1\nAlice,2\n')).toThrow(/Unterminated quote/);
+	});
+
+	it('treats spaces before an opening quote as padding', () => {
+		expect(parseCsv('a, "Smith, Jr"')).toEqual([['a', 'Smith, Jr']]);
+	});
+
 	it('keeps commas and quotes inside quoted fields', () => {
 		const rows = parseCsv('Name,Notes\n"Doe, Jane","No beef, extra rice"\n"He said ""hi""",ok');
 		expect(rows[1][0]).toBe('Doe, Jane');
