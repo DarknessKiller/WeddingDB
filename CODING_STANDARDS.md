@@ -167,8 +167,9 @@ Files: `backend/internal/config/{config,server}.go`,
   `SSEHub.Shutdown`. The publish loop keeps draining until the HTTP drain ends,
   so writes committed during the drain still reach other replicas.
   Test: `TestSSEHub_ShutdownPublishesQueuedEvents`.
-- Uploads have a per-file limit (5 MiB) and no rate limit or disk quota, by
-  owner decision.
+- Uploads have a per-file limit (5 MiB) and a rate limit of 60 per account per
+  hour (`UploadRateMiddleware`, `AuthService.CheckUploadRate`). There is no disk
+  quota. A failed write removes the partial file before returning 500.
 
 ### Verify
 
@@ -275,9 +276,10 @@ Design record: [ADR 001](docs/adr/001-offline-sync.md) and
 - `localStorage` key `offline_cache_{wid}`: the last complete staff guest list,
   stored as app-shaped `Guest` objects. Read it back with `reviveGuest`, never
   `toGuest`. The kiosk uses its own key, `kiosk_cache_{wid}`.
-- Sync posts at most 100 mutations per request, so a batch stays under the 1 MiB
-  body limit. The handler enforces the same number (`maxSyncMutations`) and answers
-  HTTP 400 above it.
+- Sync posts at most 100 mutations and at most 900 KB of UTF-8 JSON per request
+  (`nextChunk` in `queue.ts`), so a batch stays under the 1 MiB body limit. The
+  handler enforces the count (`maxSyncMutations`) and answers HTTP 400 above it.
+  A 4xx drops the chunk, except 401, 403, 413 and 429, which keep it queued.
 - A mutation carries `clientUpdatedAt` and `baseUpdatedAt`.
 - Sync runs on `online`, visibility change, mount, and manual retry. The queue
   drains before the guest list is reseeded.
@@ -395,7 +397,9 @@ list does not cover is a question for the owner, not a bug to fix.
 ### Edge cases
 
 - Clock skew: future client clocks are clamped. `enqueue` stamps `baseUpdatedAt`
-  with the guest `updatedAt` the device last saw (null for a create). The server
+  with the server `updatedAt` the device last saw (`serverStamp`, null for a
+  create). Never the row's `updatedAt`: an earlier optimistic patch set it from
+  the local clock. The server
   accepts it but per-column LWW decides; it does not reject stale reads today.
 - Refresh fails offline: the queue is kept and the header shows the queued count.
   Access tokens are still required to sync.
@@ -416,17 +420,29 @@ cd frontend && npx vitest run
 
 Files: `backend/internal/services/auth_service.go`, `backend/internal/middleware/auth.go`,
 `backend/internal/handlers/auth.go`, `backend/internal/handlers/admin.go`,
-`backend/internal/repository/token_repo.go`.
+`backend/internal/repository/token_repo.go`, `backend/internal/repository/admin_repo.go`
+(`TokenVersion`, `RaiseTokenVersion`).
 
 ### Model
 
-- Access JWTs carry `tv` (token version). Redis holds the current version per user
-  at `user:{id}:tv`. A missing key means version 0 (lazy init).
+- Access JWTs carry `tv` (token version). Redis caches the current version per
+  user at `user:{id}:tv`; `admin_users.token_version` is the durable copy. A
+  missing Redis key is reloaded from Postgres with SETNX, so a Redis restart never
+  revives revoked tokens. Test: `TestRevokeUserTokens_SurvivesRedisDataLoss`.
+- The `jti` blacklist lives only in Redis. Losing Redis data revives logged-out
+  access tokens until they expire (at most 15 minutes).
 - Logout blacklists the access token's `jti` at `blacklist:jti:{jti}` for the
   token's remaining life. It deletes the presented refresh token and every
   successor along `replaced_by` (`TokenRepo.DeleteChain`), so logging out with a
   consumed token ends the session too. Test: `TestTokenRepo_DeleteChainFollowsSuccessors`.
-- Admin revoke deletes the user's refresh tokens in Postgres, then increments `tv`.
+- Admin revoke deletes the user's refresh tokens in Postgres, loads `tv` (so INCR
+  on an emptied Redis starts above the stored value), increments it, then raises
+  `admin_users.token_version` to the new value (never lowers it).
+- Login lockouts (`CheckLoginIPRate`, `CheckLoginAccountRate`) reserve a slot with
+  an atomic INCR before the password check, so parallel guesses cannot all pass.
+  Every outcome except a wrong password returns the slot (`ReleaseLoginIP`,
+  `ReleaseLoginAccount`); the release never recreates an expired key. Test:
+  `TestLoginAccountRate_ConcurrentBurstCapped`.
 - Refresh tokens rotate in one Postgres transaction (`TokenRepo.Rotate`). A
   conditional update on `rotated_at IS NULL` lets exactly one concurrent caller win.
   The loser gets the successor token. The claim reads `wedding_id` back, so a
