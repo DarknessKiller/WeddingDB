@@ -35,7 +35,7 @@ func newAuthRoutes(t *testing.T) *authRoutes {
 	testutil.NoErr(t, err)
 	for _, stmt := range []string{
 		`CREATE TABLE admin_users (id TEXT PRIMARY KEY, email TEXT, password TEXT, name TEXT, role TEXT,
-			force_password_change INTEGER, created_at DATETIME, updated_at DATETIME)`,
+			force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`,
 		`CREATE TABLE user_weddings (id TEXT PRIMARY KEY, user_id TEXT, wedding_id TEXT, created_at DATETIME)`,
 		`CREATE TABLE refresh_tokens (id TEXT PRIMARY KEY, admin_id TEXT, token_version INTEGER DEFAULT 0,
 			wedding_id TEXT, token TEXT UNIQUE, expires_at DATETIME, created_at DATETIME, rotated_at DATETIME, replaced_by TEXT)`,

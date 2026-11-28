@@ -127,14 +127,17 @@ func (h *AuthHandler) Login(c fuego.ContextWithBody[LoginRequest]) (TokenRespons
 		return TokenResponse{}, fuego.BadRequestError{Title: "Invalid email or password"}
 	}
 	if err := h.authService.CheckLoginAccountRate(c.Context(), body.Email, ip); err != nil {
+		h.authService.ReleaseLoginIP(c.Context(), ip)
 		return TokenResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
+	// Both checks reserved a slot; only a wrong password keeps it.
 	result, err := h.authService.Login(c.Context(), body.Email, body.Password)
+	if errors.Is(err, services.ErrInvalidCredentials) {
+		return TokenResponse{}, fuego.UnauthorizedError{Title: "Invalid email or password"}
+	}
+	h.authService.ReleaseLoginIP(c.Context(), ip)
+	h.authService.ReleaseLoginAccount(c.Context(), body.Email, ip)
 	if err != nil {
-		if errors.Is(err, services.ErrInvalidCredentials) {
-			h.authService.RecordLoginFailure(c.Context(), body.Email, ip)
-			return TokenResponse{}, fuego.UnauthorizedError{Title: "Invalid email or password"}
-		}
 		return TokenResponse{}, authError(err)
 	}
 	return TokenResponse{
@@ -245,9 +248,9 @@ func (h *AuthHandler) ChangePassword(c fuego.ContextWithBody[ChangePasswordReque
 			return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(admin.Password), []byte(body.CurrentPassword)); err != nil {
-			h.authService.RecordLoginFailure(ctx, admin.Email, ip)
 			return nil, fuego.UnauthorizedError{Title: "Current password is incorrect"}
 		}
+		h.authService.ReleaseLoginAccount(ctx, admin.Email, ip)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(body.Password), bcrypt.DefaultCost)
 	if err != nil {
@@ -298,7 +301,7 @@ func (h *AuthHandler) Register(c fuego.ContextWithBody[RegisterRequest]) (any, e
 		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
 	existing, err := h.adminRepo.FindByEmail(ctx, body.Email)
-	if err != nil {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		slog.Warn("email lookup during registration failed", "err", err)
 	}
 	if existing != nil && existing.ID != uuid.Nil {

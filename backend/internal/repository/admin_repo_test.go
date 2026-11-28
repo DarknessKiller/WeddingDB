@@ -19,7 +19,7 @@ func TestAdminRepo_LastAdminGuard(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	testutil.NoErr(t, err)
 	testutil.NoErr(t, db.Exec(`CREATE TABLE admin_users (id TEXT PRIMARY KEY, email TEXT, password TEXT,
-		name TEXT, role TEXT, force_password_change INTEGER, created_at DATETIME, updated_at DATETIME)`).Error)
+		name TEXT, role TEXT, force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`).Error)
 	testutil.NoErr(t, db.Exec(`CREATE TABLE user_weddings (id TEXT PRIMARY KEY, user_id TEXT, wedding_id TEXT)`).Error)
 	a, b := uuid.New(), uuid.New()
 	for _, id := range []uuid.UUID{a, b} {
@@ -43,7 +43,7 @@ func TestAdminRepo_UpdateRoleDeletedIsNotFound(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	testutil.NoErr(t, err)
 	testutil.NoErr(t, db.Exec(`CREATE TABLE admin_users (id TEXT PRIMARY KEY, email TEXT, password TEXT,
-		name TEXT, role TEXT, force_password_change INTEGER, created_at DATETIME, updated_at DATETIME)`).Error)
+		name TEXT, role TEXT, force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`).Error)
 	other := uuid.New()
 	testutil.NoErr(t, db.Create(&models.AdminUser{ID: other, Email: other.String(), Role: "admin"}).Error)
 	repo := NewAdminRepo(db)
@@ -61,7 +61,7 @@ func TestAdminRepo_UpdateWritesCredentialsOnly(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	testutil.NoErr(t, err)
 	testutil.NoErr(t, db.Exec(`CREATE TABLE admin_users (id TEXT PRIMARY KEY, email TEXT, password TEXT,
-		name TEXT, role TEXT, force_password_change INTEGER, created_at DATETIME, updated_at DATETIME)`).Error)
+		name TEXT, role TEXT, force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`).Error)
 	testutil.NoErr(t, db.Exec(`CREATE TABLE user_weddings (id TEXT PRIMARY KEY, user_id TEXT, wedding_id TEXT)`).Error)
 	other, id := uuid.New(), uuid.New()
 	for _, admin := range []models.AdminUser{

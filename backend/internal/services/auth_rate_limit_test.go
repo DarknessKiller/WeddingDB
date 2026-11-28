@@ -3,6 +3,8 @@ package services
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,7 +43,6 @@ func TestLoginAccountRate_Threshold(t *testing.T) {
 		if err := svc.CheckLoginAccountRate(ctx, email, "1.2.3.4"); err != nil {
 			t.Fatalf("failure %d should still be under limit: %v", i+1, err)
 		}
-		svc.RecordLoginFailure(ctx, email, "1.2.3.4")
 	}
 	if err := svc.CheckLoginAccountRate(ctx, email, "1.2.3.4"); err == nil {
 		t.Fatal("expected account lockout after 25 failures")
@@ -55,7 +56,7 @@ func TestLoginAccountRate_WindowExpiry(t *testing.T) {
 	svc, mr := newTestAuthService(t, "test-secret")
 	ctx := context.Background()
 	for i := 0; i < 25; i++ {
-		svc.RecordLoginFailure(ctx, "w@x.y", "1.2.3.4")
+		_ = svc.CheckLoginAccountRate(ctx, "w@x.y", "1.2.3.4")
 	}
 	if err := svc.CheckLoginAccountRate(ctx, "w@x.y", "1.2.3.4"); err == nil {
 		t.Fatal("expected lockout before window expiry")
@@ -75,7 +76,7 @@ func TestAuthRate_FailsOpenWithoutRedis(t *testing.T) {
 	if err := svc.CheckLoginAccountRate(context.Background(), "a@b.c", "1.2.3.4"); err != nil {
 		t.Fatalf("expected fail-open without Redis, got %v", err)
 	}
-	svc.RecordLoginFailure(context.Background(), "a@b.c", "1.2.3.4") // must not panic
+	svc.ReleaseLoginAccount(context.Background(), "a@b.c", "1.2.3.4") // must not panic
 }
 
 func TestRateLimit_KeyAlwaysHasTTL(t *testing.T) {
@@ -89,7 +90,7 @@ func TestRateLimit_KeyAlwaysHasTTL(t *testing.T) {
 	if err := mr.Set("ratelimit:reg:ip:9.9.9.9", "0"); err != nil {
 		t.Fatalf("seed ip key: %v", err)
 	}
-	svc.RecordLoginFailure(ctx, "V@x.y ", "9.9.9.9")
+	_ = svc.CheckLoginAccountRate(ctx, "V@x.y ", "9.9.9.9")
 	if ttl := mr.TTL("ratelimit:login:acct:v@x.y:9.9.9.9"); ttl <= 0 {
 		t.Fatalf("failure counter TTL = %v, want > 0", ttl)
 	}
@@ -105,7 +106,7 @@ func TestLoginLockout_ScopedToIP(t *testing.T) {
 	svc, _ := newTestAuthService(t, "test-secret")
 	ctx := context.Background()
 	for range 25 {
-		svc.RecordLoginFailure(ctx, "victim@x.y", "6.6.6.6")
+		_ = svc.CheckLoginAccountRate(ctx, "victim@x.y", "6.6.6.6")
 	}
 	if err := svc.CheckLoginAccountRate(ctx, "victim@x.y", "6.6.6.6"); err == nil {
 		t.Fatal("attacker IP should be locked out")
@@ -133,7 +134,7 @@ func TestCredentialIPRate_TenPerMinute(t *testing.T) {
 }
 
 // Successful logins must not use up the per-IP cap: staff phones share one
-// venue IP. Only recorded failures count.
+// venue IP. A released slot (success) does not count.
 func TestLoginIPRate_CountsFailuresOnly(t *testing.T) {
 	svc, _ := newTestAuthService(t, "test-secret")
 	ctx := context.Background()
@@ -141,9 +142,10 @@ func TestLoginIPRate_CountsFailuresOnly(t *testing.T) {
 		if err := svc.CheckLoginIPRate(ctx, "8.8.8.8"); err != nil {
 			t.Fatalf("check %d without failures limited: %v", i+1, err)
 		}
+		svc.ReleaseLoginIP(ctx, "8.8.8.8")
 	}
 	for range 10 {
-		svc.RecordLoginFailure(ctx, "a@b.c", "8.8.8.8")
+		_ = svc.CheckLoginIPRate(ctx, "8.8.8.8")
 	}
 	if err := svc.CheckLoginIPRate(ctx, "8.8.8.8"); err == nil {
 		t.Fatal("IP must be limited after 10 failures in a minute")
@@ -178,5 +180,36 @@ func TestPublicRate_200PerSecond(t *testing.T) {
 	}
 	if !ok {
 		t.Fatal("200th request must pass and 201st in the same second must be limited")
+	}
+}
+
+// Parallel guesses must not all pass: each check reserves its slot up front.
+func TestLoginAccountRate_ConcurrentBurstCapped(t *testing.T) {
+	svc, _ := newTestAuthService(t, "test-secret")
+	ctx := context.Background()
+	var passed atomic.Int64
+	var wg sync.WaitGroup
+	for range 60 {
+		wg.Go(func() {
+			if svc.CheckLoginAccountRate(ctx, "b@x.y", "3.3.3.3") == nil {
+				passed.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if n := passed.Load(); n != 25 {
+		t.Fatalf("passed = %d, want 25", n)
+	}
+}
+
+// Releasing after the window expired must not leave a negative, TTL-less key.
+func TestReleaseLoginAccount_ExpiredKeyNotRecreated(t *testing.T) {
+	svc, mr := newTestAuthService(t, "test-secret")
+	ctx := context.Background()
+	_ = svc.CheckLoginAccountRate(ctx, "e@x.y", "2.2.2.2")
+	mr.FastForward(16 * time.Minute)
+	svc.ReleaseLoginAccount(ctx, "e@x.y", "2.2.2.2")
+	if mr.Exists("ratelimit:login:acct:e@x.y:2.2.2.2") {
+		t.Fatal("release recreated an expired counter")
 	}
 }

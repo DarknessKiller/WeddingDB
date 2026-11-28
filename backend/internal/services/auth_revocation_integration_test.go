@@ -55,7 +55,7 @@ func newIntegrationAuthService(t *testing.T, secret string) (*AuthService, *mini
 		password TEXT NOT NULL,
 		name TEXT,
 		role TEXT NOT NULL,
-		force_password_change INTEGER DEFAULT 0,
+		force_password_change INTEGER DEFAULT 0, token_version INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME,
 		updated_at DATETIME
 	)`)
@@ -464,6 +464,37 @@ func TestRevokeUserTokens_InvalidatesExistingTokens(t *testing.T) {
 	_, err = svc.ValidateToken(context.Background(), tok)
 	if err == nil {
 		t.Fatal("expected old token to be rejected after RevokeUserTokens bumped tv")
+	}
+}
+
+// Redis restarting empty must not revive tokens revoked before the restart.
+func TestRevokeUserTokens_SurvivesRedisDataLoss(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID: adminID,
+		Role:    "admin",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.New().String(),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	if err := svc.RevokeUserTokens(ctx, adminID); err != nil {
+		t.Fatalf("RevokeUserTokens failed: %v", err)
+	}
+	mr.FlushAll()
+	if _, err := svc.ValidateToken(ctx, tok); err == nil {
+		t.Fatal("revoked token accepted after Redis lost its data")
+	}
+	// A second revoke after the loss must go above the stored version.
+	if err := svc.RevokeUserTokens(ctx, adminID); err != nil {
+		t.Fatalf("second revoke failed: %v", err)
+	}
+	if tv, err := svc.GetTokenVersion(ctx, adminID); err != nil || tv != 2 {
+		t.Fatalf("tv = %d, %v; want 2", tv, err)
 	}
 }
 

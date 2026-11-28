@@ -20,7 +20,7 @@ import (
 
 const adminUsersDDL = `CREATE TABLE admin_users (
 	id TEXT PRIMARY KEY, email TEXT, password TEXT, name TEXT, role TEXT,
-	force_password_change INTEGER, created_at DATETIME, updated_at DATETIME)`
+	force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`
 
 const userWeddingsDDL = `CREATE TABLE user_weddings (
 	id TEXT PRIMARY KEY, user_id TEXT, wedding_id TEXT, created_at DATETIME)`

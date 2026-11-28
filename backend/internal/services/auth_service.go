@@ -340,9 +340,16 @@ func (s *AuthService) CheckAuthRate(ctx context.Context, ip string) error {
 }
 
 // CheckLoginAccountRate locks one account after 25 failed logins per 15 min,
-// scaled to the 25/s per-IP allowance.
+// scaled to the 25/s per-IP allowance. It reserves a slot before the password
+// check, so parallel guesses cannot all pass; ReleaseLoginAccount returns it.
 func (s *AuthService) CheckLoginAccountRate(ctx context.Context, email, ip string) error {
-	return s.checkRateLimit(ctx, loginFailKey(email, ip), 25, 15*time.Minute)
+	return s.reserveAttempt(ctx, loginFailKey(email, ip), 25, 15*time.Minute)
+}
+
+// ReleaseLoginAccount returns the slot CheckLoginAccountRate reserved, for any
+// outcome other than a wrong password.
+func (s *AuthService) ReleaseLoginAccount(ctx context.Context, email, ip string) {
+	s.releaseAttempt(ctx, loginFailKey(email, ip))
 }
 
 // loginFailKey scopes lockout to email+IP so an attacker cannot lock a victim out from elsewhere.
@@ -360,14 +367,12 @@ func (s *AuthService) CheckCredentialIPRate(ctx context.Context, ip string) erro
 // CheckLoginIPRate blocks an IP after 10 failed credential attempts per minute.
 // Successful logins do not count, so staff sharing venue Wi-Fi can all sign in.
 func (s *AuthService) CheckLoginIPRate(ctx context.Context, ip string) error {
-	return s.checkRateLimit(ctx, "cred:ip:"+ip, 10, time.Minute)
+	return s.reserveAttempt(ctx, "cred:ip:"+ip, 10, time.Minute)
 }
 
-// RecordLoginFailure counts a wrong password against the account+IP lockout
-// and the per-IP credential cap.
-func (s *AuthService) RecordLoginFailure(ctx context.Context, email, ip string) {
-	s.recordFailure(ctx, loginFailKey(email, ip), 15*time.Minute)
-	s.recordFailure(ctx, "cred:ip:"+ip, time.Minute)
+// ReleaseLoginIP returns the slot CheckLoginIPRate reserved.
+func (s *AuthService) ReleaseLoginIP(ctx context.Context, ip string) {
+	s.releaseAttempt(ctx, "cred:ip:"+ip)
 }
 
 // CheckPublicRate caps public kiosk endpoints at 200 req/s per client IP. Many
@@ -404,23 +409,27 @@ func (s *AuthService) rateLimit(ctx context.Context, key string, limit int64, wi
 	return nil
 }
 
-func (s *AuthService) checkRateLimit(ctx context.Context, key string, limit int64, window time.Duration) error {
-	n, err := s.redisClient.Get(ctx, "ratelimit:"+key).Int64()
-	if err != nil { // redis.Nil = under limit; any other error = fail open
-		if !errors.Is(err, redis.Nil) {
-			slog.Warn("rate limit unavailable, failing open", "key", key, "err", err)
-		}
+// reserveAttempt counts an attempt up front (atomic INCR), so concurrent
+// requests cannot all read the old count. It fails open like rateLimit.
+func (s *AuthService) reserveAttempt(ctx context.Context, key string, limit int64, window time.Duration) error {
+	n, err := s.incrWindow(ctx, key, window)
+	if err != nil {
+		slog.Warn("rate limit unavailable, failing open", "key", key, "err", err)
 		return nil
 	}
-	if n >= limit {
+	if n > limit {
 		return errors.New("too many attempts, please try again later")
 	}
 	return nil
 }
 
-func (s *AuthService) recordFailure(ctx context.Context, key string, window time.Duration) {
-	if _, err := s.incrWindow(ctx, key, window); err != nil {
-		slog.Warn("record login failure failed", "key", key, "err", err)
+// releaseScript decrements only a live key: DECR on an expired key would
+// create a negative counter with no TTL.
+var releaseScript = redis.NewScript(`if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('DECR', KEYS[1]) end return 0`)
+
+func (s *AuthService) releaseAttempt(ctx context.Context, key string) {
+	if err := releaseScript.Run(ctx, s.redisClient, []string{"ratelimit:" + key}).Err(); err != nil {
+		slog.Warn("release rate limit slot failed", "key", key, "err", err)
 	}
 }
 
@@ -509,19 +518,28 @@ func (s *AuthService) IsTokenBlacklisted(ctx context.Context, jti string) (bool,
 	return exists > 0, nil
 }
 
-// GetTokenVersion returns the current token version for a user from Redis.
-// Returns 0 if the key doesn't exist (lazy init: default tv=0).
+// GetTokenVersion returns the current token version for a user. Redis is the
+// cache; a missing key (never revoked, or Redis lost its data) is reloaded from
+// Postgres so revoked tokens stay dead across a Redis restart.
 func (s *AuthService) GetTokenVersion(ctx context.Context, userID uuid.UUID) (int, error) {
 	key := fmt.Sprintf("user:%s:tv", userID.String())
 	val, err := s.redisClient.Get(ctx, key).Int()
-	if errors.Is(err, redis.Nil) {
-		// Key doesn't exist — user has never been revoked, tv=0
+	// No repo only in Redis-only unit tests; production always wires one.
+	if !errors.Is(err, redis.Nil) {
+		return val, err
+	}
+	if s.adminRepo == nil {
 		return 0, nil
 	}
+	stored, err := s.adminRepo.TokenVersion(ctx, userID)
 	if err != nil {
 		return 0, err
 	}
-	return val, nil
+	// SETNX: a revoke that INCRed meanwhile keeps its higher value.
+	if err := s.redisClient.SetNX(ctx, key, stored, 0).Err(); err != nil {
+		return 0, err
+	}
+	return s.redisClient.Get(ctx, key).Int()
 }
 
 // RevokeUserTokens bumps the token version in Redis and deletes all refresh tokens for the user.
@@ -536,16 +554,22 @@ func (s *AuthService) RevokeUserTokens(ctx context.Context, userID uuid.UUID) er
 	// Retry on transient Redis failures — can't undo the Postgres delete.
 	key := fmt.Sprintf("user:%s:tv", userID.String())
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if err := s.redisClient.Incr(ctx, key).Err(); err != nil {
-			lastErr = err
+	var tv int64
+	for range 3 {
+		// Load the durable value first, so INCR on an emptied Redis cannot
+		// start below versions already revoked.
+		if _, lastErr = s.GetTokenVersion(ctx, userID); lastErr != nil {
 			continue
 		}
-		lastErr = nil
-		break
+		if tv, lastErr = s.redisClient.Incr(ctx, key).Result(); lastErr == nil {
+			break
+		}
 	}
 	if lastErr != nil {
 		return fmt.Errorf("failed to increment token version after retries: %w", lastErr)
+	}
+	if err := s.adminRepo.RaiseTokenVersion(ctx, userID, int(tv)); err != nil {
+		return fmt.Errorf("failed to persist token version: %w", err)
 	}
 	// A Rotate that committed between the first delete and the INCR leaves a
 	// successor row behind; delete again now that refresh can no longer mint

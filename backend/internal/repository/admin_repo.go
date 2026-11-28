@@ -78,6 +78,24 @@ func (r *AdminRepo) Update(ctx context.Context, admin *models.AdminUser) error {
 	return nil
 }
 
+// TokenVersion returns the stored revocation counter; a missing account reads as 0.
+func (r *AdminRepo) TokenVersion(ctx context.Context, id uuid.UUID) (int, error) {
+	var tv []int
+	err := r.db.WithContext(ctx).Model(&models.AdminUser{}).Where("id = ?", id).Pluck("token_version", &tv).Error
+	if err != nil || len(tv) == 0 {
+		return 0, err
+	}
+	return tv[0], nil
+}
+
+// RaiseTokenVersion stores tv unless a higher value is already stored, so
+// concurrent revokes never lower it.
+func (r *AdminRepo) RaiseTokenVersion(ctx context.Context, id uuid.UUID, tv int) error {
+	return r.db.WithContext(ctx).Model(&models.AdminUser{}).
+		Where("id = ? AND token_version < ?", id, tv).
+		Update("token_version", tv).Error
+}
+
 // keepAnotherAdmin locks every admin row and returns ErrLastAdmin when id is
 // the only admin left. Two concurrent removals serialize on these locks, so
 // they cannot both pass. The row lock is Postgres-only; sqlite has one writer.
