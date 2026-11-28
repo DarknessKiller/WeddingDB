@@ -74,7 +74,7 @@ func (h *WeddingHandler) Get(c fuego.ContextNoBody) (any, error) {
 func (h *WeddingHandler) Create(c fuego.ContextWithBody[WeddingRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -304,7 +304,7 @@ func weddingUpdateError(err error) error {
 func (h *WeddingHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	id, err := DecodeID(c.PathParam("id"))
 	if err != nil {

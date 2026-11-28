@@ -299,6 +299,16 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		lastID = missing[len(missing)-1].ID
 	}
 
+	// Emails are unique case-insensitively. Rows that differ only by case must be
+	// merged by hand first; fail loudly instead of letting the index build fail.
+	var dupEmails []string
+	if err := db.Raw("SELECT lower(email) FROM admin_users GROUP BY lower(email) HAVING count(*) > 1").Scan(&dupEmails).Error; err != nil {
+		return fmt.Errorf("check case-insensitive duplicate emails: %w", err)
+	}
+	if len(dupEmails) > 0 {
+		return fmt.Errorf("admin_users has emails that differ only by case, merge or rename them before migrating: %v", dupEmails)
+	}
+
 	// ponytail: GIN indexes for trigram search (ILIKE '%..%')
 	indexes := []string{
 		"CREATE EXTENSION IF NOT EXISTS pg_trgm",
@@ -308,6 +318,7 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		"CREATE INDEX IF NOT EXISTS idx_guest_records_wedding_name ON guest_records (wedding_id, name)",
 		// ponytail: FK lookup indexes
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users (email)",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_email_lower ON admin_users (lower(email))",
 		"CREATE INDEX IF NOT EXISTS idx_banquet_tables_wedding_name ON banquet_tables (wedding_id, name)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_wedding_id ON refresh_tokens (wedding_id)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens (expires_at)",

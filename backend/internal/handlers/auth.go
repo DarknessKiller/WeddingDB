@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/mail"
 	"strconv"
+	"strings"
 	"unicode"
 	"weddingdb/internal/middleware"
 	"weddingdb/internal/models"
@@ -260,11 +261,12 @@ func (h *AuthHandler) ChangePassword(c fuego.ContextWithBody[ChangePasswordReque
 		}
 		return nil, fuego.InternalServerError{Title: "Failed to update password"}
 	}
-	// Revoke all existing sessions so compromised tokens are invalidated
-	// Password was already changed; log but don't fail the request.
-	// ponytail: best-effort revocation — password hash is already updated
+	// Revoke all existing sessions so compromised tokens are invalidated.
+	// The password is already changed; report a failed revoke so the user retries
+	// (with the new password as current) instead of trusting a live old session.
 	if err := h.authService.RevokeUserTokens(ctx, adminID); err != nil {
-		slog.Warn("revoke tokens after password change failed", "user", adminID, "err", err)
+		slog.ErrorContext(ctx, "revoke tokens after password change failed", "user", adminID, "err", err)
+		return nil, fuego.HTTPError{Status: http.StatusServiceUnavailable, Title: "Failed to revoke user sessions; retry"}
 	}
 	return map[string]any{"message": "Password updated"}, nil
 }
@@ -274,6 +276,7 @@ func (h *AuthHandler) Register(c fuego.ContextWithBody[RegisterRequest]) (any, e
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
+	body.Email = strings.ToLower(strings.TrimSpace(body.Email))
 	if body.Email == "" || body.Password == "" || body.Name == "" {
 		return nil, fuego.BadRequestError{Title: "Name, email, and password are required"}
 	}

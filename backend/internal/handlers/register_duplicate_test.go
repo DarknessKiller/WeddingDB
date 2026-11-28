@@ -59,3 +59,43 @@ func TestRegister_ConcurrentDuplicateEmailIs409(t *testing.T) {
 		}
 	}
 }
+
+// Emails differing only by case or spacing are one account: register stores the
+// normalized form and rejects the variant as a duplicate.
+func TestRegister_EmailCaseInsensitive(t *testing.T) {
+	db := newSQLite(t, adminUsersDDL,
+		`CREATE TABLE refresh_tokens (id TEXT PRIMARY KEY, admin_id TEXT, wedding_id TEXT,
+			token TEXT NOT NULL UNIQUE, expires_at DATETIME, created_at DATETIME,
+			rotated_at DATETIME, replaced_by TEXT, token_version INTEGER DEFAULT 0)`,
+		userWeddingsDDL)
+	// sqlite has no gen_random_uuid default, so the lookup sees a nil ID; the
+	// plain unique index (as in production) must then catch the normalized variant.
+	testutil.NoErr(t, db.Exec("CREATE UNIQUE INDEX idx_admin_users_email ON admin_users (email)").Error)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { testutil.NoErr(t, rdb.Close()) })
+	adminRepo := repository.NewAdminRepo(db)
+	authSvc := services.NewAuthService(adminRepo, repository.NewWeddingRepo(db), repository.NewTokenRepo(db), "secret", rdb)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Post(s, "/register", NewAuthHandler(authSvc, adminRepo).Register)
+	register := func(email string) int {
+		req := httptest.NewRequest(http.MethodPost, "/register",
+			strings.NewReader(`{"email":"`+email+`","password":"NewPassw0rd!","name":"Case"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.Mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if got := register("Case@Example.com"); got != http.StatusCreated {
+		t.Fatalf("first register: status = %d, want 201", got)
+	}
+	if got := register(" CASE@example.COM"); got != http.StatusConflict {
+		t.Fatalf("case variant: status = %d, want 409", got)
+	}
+	admin, err := adminRepo.FindByEmail(t.Context(), "cAsE@eXaMpLe.CoM")
+	testutil.NoErr(t, err)
+	if admin.Email != "case@example.com" {
+		t.Fatalf("stored email = %q, want case@example.com", admin.Email)
+	}
+}

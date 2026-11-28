@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"weddingdb/internal/models"
 
@@ -17,9 +18,11 @@ func NewAdminRepo(db *gorm.DB) *AdminRepo {
 	return &AdminRepo{db: db}
 }
 
+// FindByEmail matches case-insensitively; idx_admin_users_email_lower keeps
+// lower(email) unique, so at most one row matches.
 func (r *AdminRepo) FindByEmail(ctx context.Context, email string) (*models.AdminUser, error) {
 	var admin models.AdminUser
-	err := r.db.WithContext(ctx).Where("email = ?", email).First(&admin).Error
+	err := r.db.WithContext(ctx).Where("lower(email) = ?", strings.ToLower(strings.TrimSpace(email))).First(&admin).Error
 	return &admin, err
 }
 

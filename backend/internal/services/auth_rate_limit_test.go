@@ -86,7 +86,7 @@ func TestRateLimit_KeyAlwaysHasTTL(t *testing.T) {
 	if err := mr.Set("ratelimit:login:acct:v@x.y:9.9.9.9", "0"); err != nil {
 		t.Fatalf("seed login key: %v", err)
 	}
-	if err := mr.Set("ratelimit:cred:ip:9.9.9.9", "0"); err != nil {
+	if err := mr.Set("ratelimit:reg:ip:9.9.9.9", "0"); err != nil {
 		t.Fatalf("seed ip key: %v", err)
 	}
 	svc.RecordLoginFailure(ctx, "V@x.y ", "9.9.9.9")
@@ -96,7 +96,7 @@ func TestRateLimit_KeyAlwaysHasTTL(t *testing.T) {
 	if err := svc.CheckCredentialIPRate(ctx, "9.9.9.9"); err != nil {
 		t.Fatal(err)
 	}
-	if ttl := mr.TTL("ratelimit:cred:ip:9.9.9.9"); ttl <= 0 {
+	if ttl := mr.TTL("ratelimit:reg:ip:9.9.9.9"); ttl <= 0 {
 		t.Fatalf("ip counter TTL = %v, want > 0", ttl)
 	}
 }
@@ -147,5 +147,36 @@ func TestLoginIPRate_CountsFailuresOnly(t *testing.T) {
 	}
 	if err := svc.CheckLoginIPRate(ctx, "8.8.8.8"); err == nil {
 		t.Fatal("IP must be limited after 10 failures in a minute")
+	}
+}
+
+// Register attempts must not share the login failure key: staff behind the
+// venue NAT would be locked out of login by guests registering.
+func TestCredentialIPRate_DoesNotBlockLogin(t *testing.T) {
+	svc, _ := newTestAuthService(t, "test-secret")
+	ctx := context.Background()
+	for range 11 {
+		_ = svc.CheckCredentialIPRate(ctx, "4.4.4.4")
+	}
+	if err := svc.CheckLoginIPRate(ctx, "4.4.4.4"); err != nil {
+		t.Fatalf("register attempts must not limit login: %v", err)
+	}
+}
+
+func TestPublicRate_200PerSecond(t *testing.T) {
+	svc, mr := newTestAuthService(t, "test-secret")
+	ctx := context.Background()
+	// Retry if the wall-clock second ticks between seeding and the check.
+	ok := false
+	for attempt := 0; attempt < 3 && !ok; attempt++ {
+		bucket := fmt.Sprintf("ratelimit:public:ip:1.2.3.4:%d", time.Now().Unix())
+		if err := mr.Set(bucket, "199"); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		mr.SetTTL(bucket, time.Second)
+		ok = svc.CheckPublicRate(ctx, "1.2.3.4") == nil && svc.CheckPublicRate(ctx, "1.2.3.4") != nil
+	}
+	if !ok {
+		t.Fatal("200th request must pass and 201st in the same second must be limited")
 	}
 }

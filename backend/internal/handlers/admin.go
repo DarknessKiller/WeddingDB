@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/mail"
+	"slices"
+	"strings"
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
 	"weddingdb/internal/services"
@@ -46,7 +48,7 @@ type AdminRequest struct {
 func (h *AdminHandler) List(c fuego.ContextNoBody) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	return h.adminRepo.List(ctx)
 }
@@ -54,12 +56,13 @@ func (h *AdminHandler) List(c fuego.ContextNoBody) (any, error) {
 func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
+	body.Email = strings.ToLower(strings.TrimSpace(body.Email))
 	if _, err := mail.ParseAddress(body.Email); err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid email format"}
 	}
@@ -109,7 +112,7 @@ func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error
 func (h *AdminHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	adminID := AdminIDFromContext(ctx)
 	id, err := DecodeID(c.PathParam("id"))
@@ -149,7 +152,7 @@ type AssignWeddingsRequest struct {
 func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -188,17 +191,23 @@ func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequ
 	if err != nil {
 		return nil, err
 	}
+	removed := slices.ContainsFunc(oldWeddings, func(w models.WeddingEvent) bool { return !kept[w.ID] })
+	// Refresh re-checks access, so the scoped token would die at its next
+	// refresh; until then it still works. Revoke before the write so a failed
+	// revoke can be retried: once the grants change, a retry sees no removal.
+	if removed {
+		if err := h.revokeUserTokens(ctx, admin.ID); err != nil {
+			return nil, err
+		}
+	}
 	if err := h.adminRepo.SetUserWeddings(ctx, admin.ID, ids); err != nil {
 		return nil, fuego.InternalServerError{Title: "Failed to assign weddings"}
 	}
-	for _, w := range oldWeddings {
-		if !kept[w.ID] {
-			// Refresh re-checks access, so the scoped token would die at its next
-			// refresh; until then it still works. Report a revoke failure.
-			if err := h.revokeUserTokens(ctx, admin.ID); err != nil {
-				return nil, err
-			}
-			break
+	// Revoke again: a session scoped to the removed wedding between the first
+	// revoke and the write would otherwise survive until its next refresh.
+	if removed {
+		if err := h.revokeUserTokens(ctx, admin.ID); err != nil {
+			return nil, err
 		}
 	}
 	return admin, nil
@@ -207,7 +216,7 @@ func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequ
 func (h *AdminHandler) GetUserWeddings(c fuego.ContextNoBody) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	id, err := DecodeID(c.PathParam("id"))
 	if err != nil {
@@ -232,7 +241,7 @@ type ResetPasswordRequest struct {
 func (h *AdminHandler) ResetPassword(c fuego.ContextWithBody[ResetPasswordRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -285,7 +294,7 @@ type UpdateRoleRequest struct {
 func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -333,7 +342,7 @@ func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (a
 // RevokeUser bumps the target user's token version in Redis, invalidating all their active tokens.
 func (h *AdminHandler) RevokeUser(c fuego.ContextNoBody) (any, error) {
 	if err := requireAdmin(c.Context()); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 
 	callerID := AdminIDFromContext(c.Context())

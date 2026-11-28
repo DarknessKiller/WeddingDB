@@ -78,3 +78,32 @@ func TestTokenRepo_DeleteChainFollowsSuccessors(t *testing.T) {
 		t.Fatalf("tokens left = %v, want [other]", left)
 	}
 }
+
+// A wedding selection that commits after Refresh read the row must reach the
+// successor; Rotate copies the scope as of the claim.
+func TestTokenRepo_RotateCarriesCurrentWeddingScope(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE refresh_tokens (
+		id TEXT PRIMARY KEY, admin_id TEXT, wedding_id TEXT, token TEXT,
+		expires_at DATETIME, created_at DATETIME, rotated_at DATETIME,
+		replaced_by TEXT, token_version INTEGER)`).Error)
+	repo := NewTokenRepo(db)
+	ctx := t.Context()
+	adminID := uuid.New()
+	testutil.NoErr(t, db.Create(&models.RefreshToken{ID: uuid.New(), AdminID: adminID, Token: "t0", ExpiresAt: time.Now().Add(time.Hour)}).Error)
+	wid := uuid.New()
+	testutil.NoErr(t, repo.UpdateWeddingScope(ctx, adminID, "t0", wid))
+
+	// The replacement was built from a read taken before the selection.
+	next := &models.RefreshToken{ID: uuid.New(), AdminID: adminID, Token: "t1", ExpiresAt: time.Now().Add(time.Hour)}
+	testutil.NoErr(t, repo.Rotate(ctx, "t0", next))
+	if next.WeddingID == nil || *next.WeddingID != wid {
+		t.Fatalf("replacement scope = %v, want %s", next.WeddingID, wid)
+	}
+	got, err := repo.FindByToken(ctx, "t1")
+	testutil.NoErr(t, err)
+	if got.WeddingID == nil || *got.WeddingID != wid {
+		t.Fatalf("stored successor scope = %v, want %s", got.WeddingID, wid)
+	}
+}

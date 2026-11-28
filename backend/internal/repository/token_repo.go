@@ -24,9 +24,13 @@ func (r *TokenRepo) Save(ctx context.Context, token *models.RefreshToken) error 
 // conditional update lets exactly one concurrent caller win; the loser gets
 // ErrTokenClaimed and falls back to the replay path. Any failure rolls back, so
 // a token is never consumed without its successor being stored.
+// The replacement takes the consumed row's wedding_id as of the claim, so a
+// wedding selection that commits after the caller read the row is kept.
 func (r *TokenRepo) Rotate(ctx context.Context, token string, replacement *models.RefreshToken) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&models.RefreshToken{}).
+		var consumed models.RefreshToken
+		res := tx.Model(&consumed).
+			Clauses(clause.Returning{Columns: []clause.Column{{Name: "wedding_id"}}}).
 			Where("token = ? AND rotated_at IS NULL", token).
 			Updates(map[string]any{"rotated_at": time.Now(), "replaced_by": replacement.Token})
 		if res.Error != nil {
@@ -35,6 +39,7 @@ func (r *TokenRepo) Rotate(ctx context.Context, token string, replacement *model
 		if res.RowsAffected != 1 {
 			return ErrTokenClaimed
 		}
+		replacement.WeddingID = consumed.WeddingID
 		return tx.Create(replacement).Error
 	})
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/go-fuego/fuego"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -84,5 +85,95 @@ func TestAdminResetPassword_RevokeFailureReturns503(t *testing.T) {
 	mr.Close()
 	if rec := serveResetPassword(t, s, h, callerID, targetID); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A failed revoke on unassign must stay retryable: the grants change only after
+// sessions are revoked, so the retry still sees the removal and revokes.
+func TestAssignWeddings_RevokeFailureIsRetryable(t *testing.T) {
+	h, s, db, callerID, targetID, mr := newResetPasswordHarness(t)
+	testutil.NoErr(t, db.Exec(userWeddingsDDL).Error)
+	testutil.NoErr(t, db.Exec(weddingEventsDDL).Error)
+	wid := uuid.New()
+	testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: wid, Name: "W"}).Error)
+	testutil.NoErr(t, db.Create(&models.UserWedding{ID: uuid.New(), UserID: targetID, WeddingID: wid}).Error)
+	assign := func() int {
+		req := httptest.NewRequest(http.MethodPut, "/admin/users/"+targetID.String()+"/weddings", strings.NewReader(`{"weddings":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.SetPathValue("id", targetID.String())
+		ctx := context.WithValue(req.Context(), middleware.AdminIDKey, callerID)
+		req = req.WithContext(context.WithValue(ctx, middleware.RoleKey, "admin"))
+		rec := httptest.NewRecorder()
+		fuego.HTTPHandler[any, AssignWeddingsRequest, any](s, h.AssignWeddings,
+			fuego.BaseRoute{Path: "/admin/users/{id}/weddings", Method: http.MethodPut})(rec, req)
+		return rec.Code
+	}
+	grants := func() int64 {
+		var n int64
+		testutil.NoErr(t, db.Model(&models.UserWedding{}).Where("user_id = ?", targetID).Count(&n).Error)
+		return n
+	}
+
+	mr.Close()
+	if got := assign(); got != http.StatusServiceUnavailable {
+		t.Fatalf("revoke down: status = %d, want 503", got)
+	}
+	if n := grants(); n != 1 {
+		t.Fatalf("grants after failed revoke = %d, want 1 (kept for retry)", n)
+	}
+	testutil.NoErr(t, mr.Restart())
+	if got := assign(); got != http.StatusOK {
+		t.Fatalf("retry: status = %d, want 200", got)
+	}
+	if n := grants(); n != 0 {
+		t.Fatalf("grants after retry = %d, want 0", n)
+	}
+	if tv, _ := mr.Get("user:" + targetID.String() + ":tv"); tv == "" {
+		t.Fatal("retry did not bump token version")
+	}
+}
+
+// Role denial is 403, not 401: a 401 makes the client refresh and retry.
+func TestAdminRoute_NonAdminIs403(t *testing.T) {
+	h, s, _, callerID, _, _ := newResetPasswordHarness(t)
+	req := httptest.NewRequest(http.MethodGet, "/admin/users", nil)
+	ctx := context.WithValue(req.Context(), middleware.AdminIDKey, callerID)
+	req = req.WithContext(context.WithValue(ctx, middleware.RoleKey, "user"))
+	rec := httptest.NewRecorder()
+	fuego.HTTPHandler[any, any, any](s, h.List, fuego.BaseRoute{Path: "/admin/users", Method: http.MethodGet})(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A password change that cannot end old sessions is 503. The retry must prove
+// the new password, since the hash is already stored.
+func TestChangePassword_RevokeFailureReturns503(t *testing.T) {
+	h, s, db, _, targetID, mr := newResetPasswordHarness(t)
+	hash, err := bcrypt.GenerateFromPassword([]byte("OldPassw0rd!"), bcrypt.MinCost)
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Model(&models.AdminUser{}).Where("id = ?", targetID).Update("password", string(hash)).Error)
+	ah := NewAuthHandler(h.authService, h.adminRepo)
+	change := func(current string) int {
+		req := httptest.NewRequest(http.MethodPost, "/cp",
+			strings.NewReader(`{"currentPassword":"`+current+`","password":"NewPassw0rd!x"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(context.WithValue(req.Context(), middleware.AdminIDKey, targetID))
+		rec := httptest.NewRecorder()
+		fuego.HTTPHandler[any, ChangePasswordRequest, any](s, ah.ChangePassword,
+			fuego.BaseRoute{Path: "/cp", Method: http.MethodPost})(rec, req)
+		return rec.Code
+	}
+
+	mr.Close()
+	if got := change("OldPassw0rd!"); got != http.StatusServiceUnavailable {
+		t.Fatalf("revoke down: status = %d, want 503", got)
+	}
+	testutil.NoErr(t, mr.Restart())
+	if got := change("OldPassw0rd!"); got != http.StatusUnauthorized {
+		t.Fatalf("retry with old password: status = %d, want 401", got)
+	}
+	if got := change("NewPassw0rd!x"); got != http.StatusOK {
+		t.Fatalf("retry with new password: status = %d, want 200", got)
 	}
 }

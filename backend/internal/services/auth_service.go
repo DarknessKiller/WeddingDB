@@ -245,6 +245,17 @@ func (s *AuthService) Refresh(ctx context.Context, refreshTokenStr string, oldAc
 
 	err = s.tokenRepo.Rotate(ctx, refreshTokenStr, replacement)
 	if err == nil {
+		// Rotate copied the scope as of the claim. If a wedding selection
+		// committed after our read, mint for that scope; a failure here is
+		// retried through the grace window, which re-reads the successor.
+		if old, cur := token.WeddingID, replacement.WeddingID; (old == nil) != (cur == nil) || (old != nil && *old != *cur) {
+			if weddingID, err = s.activeWeddingScope(ctx, admin.ID, cur); err != nil {
+				return nil, err
+			}
+			if accessToken, err = s.signAccessToken(admin, weddingID, tv); err != nil {
+				return nil, err
+			}
+		}
 		if err := s.discardIfRevoked(ctx, admin.ID, replacement.Token, replacement.TokenVersion); err != nil {
 			return nil, err
 		}
@@ -340,9 +351,10 @@ func loginFailKey(email, ip string) string {
 }
 
 // CheckCredentialIPRate caps register attempts at 10 per minute per IP; every
-// attempt counts.
+// attempt counts. Its own key keeps registrations from locking staff logins
+// that share a venue NAT out of the login cap.
 func (s *AuthService) CheckCredentialIPRate(ctx context.Context, ip string) error {
-	return s.rateLimit(ctx, "cred:ip:"+ip, 10, time.Minute)
+	return s.rateLimit(ctx, "reg:ip:"+ip, 10, time.Minute)
 }
 
 // CheckLoginIPRate blocks an IP after 10 failed credential attempts per minute.
@@ -358,10 +370,11 @@ func (s *AuthService) RecordLoginFailure(ctx context.Context, email, ip string) 
 	s.recordFailure(ctx, "cred:ip:"+ip, time.Minute)
 }
 
-// CheckPublicRate caps public kiosk endpoints at 25 req/s per client IP.
+// CheckPublicRate caps public kiosk endpoints at 200 req/s per client IP. Many
+// guest phones share one venue NAT, and one kiosk load is about 5 requests.
 func (s *AuthService) CheckPublicRate(ctx context.Context, ip string) error {
 	key := fmt.Sprintf("public:ip:%s:%d", ip, time.Now().Unix())
-	return s.rateLimit(ctx, key, 25, time.Second)
+	return s.rateLimit(ctx, key, 200, time.Second)
 }
 
 // incrWindow atomically bumps key and sets its TTL on first hit (MULTI/EXEC),
