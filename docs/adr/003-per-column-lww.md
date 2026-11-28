@@ -35,7 +35,8 @@ stored time. Online and offline writes use this same rule.
   client payload never touches the rest of the row. Patches built in Go rather
   than decoded carry every group.
 - Online writes stamp server time on each column they change. Offline writes
-  stamp `clientUpdatedAt`, clamped to server time when it is in the future.
+  stamp `clientUpdatedAt`, clamped when in the future to 1µs after
+  `baseUpdatedAt` (or server time without one), so a replay keeps its time.
 - Column groups: `name`, `email`, `pax`, `tableId`+`seatNum`, `rsvp`,
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   - `tableId` and `seatNum` form one group with one time. A seat only means

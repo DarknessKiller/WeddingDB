@@ -307,7 +307,7 @@ device wrote last.
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   `tableId` and `seatNum` share one time; every other column has its own.
 - Online writes stamp server time. Offline writes stamp `clientUpdatedAt`, clamped
-  to server time when it is in the future, and a missing timestamp fails.
+  when in the future (invariant 6), and a missing timestamp fails.
 - A create stamps every group with its operation time.
 - Online and offline writes call one merge function. Create-existing-id and the
   online put both take the guest row lock and merge the carried groups.
@@ -344,12 +344,13 @@ list does not cover is a question for the owner, not a bug to fix.
 5. **Replay is a no-op.** A mutation already applied reports `applied` and changes
    nothing, notes included. Tests: `TestSync_ReplayOfAppliedBatchIsApplied`,
    `TestSync_CheckInReplayDoesNotDuplicateNotes`, `TestSync_CheckOutReplayIsApplied`.
-6. **Clocks never run ahead.** A future `clientUpdatedAt` is clamped to server time.
+6. **Clocks never run ahead.** A future `clientUpdatedAt` is clamped to server time,
+   or to 1µs after `baseUpdatedAt` when sent, so a replay gets the same time.
    A missing one fails. Tests: `TestSync_FutureClockClamped`,
-   `TestSync_ZeroClientTimeFails`.
+   `TestSync_FutureClockReplayIsNoOp`, `TestSync_ZeroClientTimeFails`.
 7. **Offline validates like online.** A field the online API refuses fails the
    mutation without retry. Test: `TestSync_UpdateValidatesLikeOnline`,
-   `TestSync_CheckInRejectsNegativeAngbao`. A full guest cap or a taken seat stays
+   `TestSync_CheckInRejectsNegativeAngbao`. A full guest cap, a full table or a taken seat stays
    retryable: another guest may be deleted or move off the seat while the edit
    waits. Test: `TestSyncErrorRetryable_TransientConflicts`.
 8. **One bad mutation fails alone.** A body item that cannot be decoded is
@@ -428,7 +429,8 @@ Files: `backend/internal/services/auth_service.go`, `backend/internal/middleware
 - Admin revoke deletes the user's refresh tokens in Postgres, then increments `tv`.
 - Refresh tokens rotate in one Postgres transaction (`TokenRepo.Rotate`). A
   conditional update on `rotated_at IS NULL` lets exactly one concurrent caller win.
-  The loser gets the successor token.
+  The loser gets the successor token. The claim reads `wedding_id` back, so a
+  wedding selected mid-refresh carries to the successor.
 - A consumed refresh token returns the same successor for 60 seconds
   (`refreshGraceWindow`). After that it is rejected as replayed. The family is not revoked.
 - Expired refresh token rows are removed by the cleanup in the migrate job
@@ -460,8 +462,9 @@ Files: `backend/internal/services/auth_service.go`, `backend/internal/middleware
   their `user_weddings` grants in one transaction. Revoking first keeps the action
   retryable: once the row is gone, a failed revoke cannot be retried here.
 - Admin actions that end a session (account delete, wedding unassign, role change,
-  password reset) return 503 when revocation fails, instead of reporting success
-  while the old session still works. Logout stays best-effort.
+  password reset) and self-service change-password return 503 when revocation
+  fails, instead of reporting success while the old session still works. Logout
+  stays best-effort.
 - An admin password reset sets `ForcePasswordChange`. The next change-password call
   skips the current-password proof once, clears the flag, and revokes sessions.
 - Access tokens carry the flag as the `fpc` claim, set at mint. While it is set,
@@ -496,7 +499,8 @@ Files: `frontend/src/lib/stores/index.ts`, `frontend/src/lib/api/client.ts`,
   shown and not cached (`seedGuests(list, wid)`).
 - One queue drain at a time: `syncQueue` keeps one in-flight promise per
   wedding, so the mount drain, the SSE reconnect, `online` and the manual retry
-  join the drain already running instead of replaying the same mutations.
+  join the drain already running instead of replaying the same mutations. Across
+  tabs the drain runs under the `offline_sync_{wid}` Web Lock.
 - Revocation and refresh rotation apply to every tab through the 401 path in
   `client.ts`. A tab that retries a consumed refresh token gets the successor
   inside the grace window.
