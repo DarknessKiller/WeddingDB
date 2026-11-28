@@ -157,7 +157,9 @@ func Init(env config.Env, version string) *App {
 
 	// Seed default admin if none exists
 	var count int64
-	db.Model(&models.AdminUser{}).Count(&count)
+	if err := db.Model(&models.AdminUser{}).Count(&count).Error; err != nil {
+		log.Fatalf("count admin users: %v", err)
+	}
 	if count == 0 {
 		password := os.Getenv("ADMIN_BOOTSTRAP_PASSWORD")
 		if password == "" {
