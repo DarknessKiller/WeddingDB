@@ -56,6 +56,13 @@ func closeLogged(c io.Closer) {
 	}
 }
 
+// removeLogged deletes a partly written upload, which is not in the index.
+func removeLogged(path string) {
+	if err := os.Remove(path); err != nil {
+		slog.Warn("remove partial upload failed", "path", path, "err", err)
+	}
+}
+
 func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 	if RoleFromContext(c.Context()) != "admin" && WeddingIDFromContext(c.Context()) == nil {
 		return nil, fuego.ForbiddenError{Title: "no wedding scope"}
@@ -134,9 +141,11 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 
 	// Reset file pointer to beginning for writing
 	if _, err := file.Seek(0, 0); err != nil {
+		removeLogged(filePath)
 		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
 	if _, err := dst.ReadFrom(file); err != nil {
+		removeLogged(filePath)
 		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
 

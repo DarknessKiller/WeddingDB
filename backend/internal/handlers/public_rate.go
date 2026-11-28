@@ -18,3 +18,16 @@ func PublicRateMiddleware(as *services.AuthService) func(http.Handler) http.Hand
 		})
 	}
 }
+
+// UploadRateMiddleware caps uploads per account, so one account cannot fill the disk.
+func UploadRateMiddleware(as *services.AuthService) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := as.CheckUploadRate(r.Context(), AdminIDFromContext(r.Context())); err != nil {
+				http.Error(w, `{"error":"Too many uploads"}`, http.StatusTooManyRequests)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

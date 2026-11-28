@@ -382,6 +382,11 @@ func (s *AuthService) CheckPublicRate(ctx context.Context, ip string) error {
 	return s.rateLimit(ctx, key, 200, time.Second)
 }
 
+// CheckUploadRate caps uploads at 60 per hour per account; files are kept forever.
+func (s *AuthService) CheckUploadRate(ctx context.Context, userID uuid.UUID) error {
+	return s.rateLimit(ctx, "upload:user:"+userID.String(), 60, time.Hour)
+}
+
 // incrWindow atomically bumps key and sets its TTL on first hit (MULTI/EXEC),
 // so a key can never be left without expiry.
 func (s *AuthService) incrWindow(ctx context.Context, key string, window time.Duration) (int64, error) {
