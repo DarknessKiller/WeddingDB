@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -1081,10 +1082,13 @@ func TestSync_CreateRetryOfExistingGuestMerges(t *testing.T) {
 	}
 }
 
-// TestSyncErrorRetryable_TransientConflicts pins that a full guest cap or a taken
-// seat stays queued: both can clear while the edit waits offline.
+// TestSyncErrorRetryable_TransientConflicts pins that a full guest cap, a full
+// table or a taken seat stays queued: each can clear while the edit waits offline.
 func TestSyncErrorRetryable_TransientConflicts(t *testing.T) {
-	for _, err := range []error{ErrGuestCapExceeded, ErrSeatOverlap} {
+	if !errors.Is(ErrTableFull, ErrSeatRange) {
+		t.Fatal("ErrTableFull must wrap ErrSeatRange for the HTTP mapping")
+	}
+	for _, err := range []error{ErrGuestCapExceeded, ErrSeatOverlap, ErrTableFull} {
 		if !syncErrorRetryable(err) {
 			t.Fatalf("%v must be retryable", err)
 		}
@@ -1148,5 +1152,152 @@ func TestSync_ReplayedCreateAfterDeleteIsSkipped(t *testing.T) {
 	}
 	if _, err := svc.Get(ctx, gid, wid); err == nil {
 		t.Fatal("replayed create brought the deleted guest back")
+	}
+}
+
+// An edit queued behind a create that failed retryably reaches the server
+// before its guest exists. It must stay queued, not be dropped as skipped.
+func TestSync_EditOfNotYetCreatedGuestStaysQueued(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	at := time.Now().Add(-time.Minute)
+	checkin := SyncMutation{Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: at}
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{checkin})
+	testutil.NoErr(t, err)
+	if res[0].Status != "failed" || res[0].Retryable != nil {
+		t.Fatalf("checkin before create = %+v, want retryable failed", res[0])
+	}
+	res, err = svc.Sync(ctx, wid, []SyncMutation{
+		{Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: at.Add(-time.Second), Payload: &SyncPayload{Name: "Late", Pax: 1}},
+		checkin,
+	})
+	testutil.NoErr(t, err)
+	if res[1].Status != "applied" {
+		t.Fatalf("checkin after create = %+v, want applied", res[1])
+	}
+}
+
+// A delete that reaches the server before its guest's create must tombstone
+// the id, so the later create cannot bring the guest back.
+func TestSync_DeleteBeforeCreateBlocksCreate(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	at := time.Now().Add(-time.Minute)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{
+		{Op: SyncOpDelete, GuestID: gid.String(), ClientUpdatedAt: at},
+		{Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: at.Add(-time.Second), Payload: &SyncPayload{Name: "Ghost", Pax: 1}},
+		{Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: at.Add(-time.Second)},
+	})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("delete = %+v, want applied", res[0])
+	}
+	if res[1].Status != "skipped" || res[1].Reason != "deleted" {
+		t.Fatalf("create = %+v, want skipped/deleted", res[1])
+	}
+	if res[2].Status != "skipped" || res[2].Reason != "deleted" {
+		t.Fatalf("checkin = %+v, want skipped/deleted", res[2])
+	}
+	if _, err := svc.Get(ctx, gid, wid); err == nil {
+		t.Fatal("create resurrected a deleted guest")
+	}
+}
+
+// A check-in note that would push notes past the cap is dropped; the check-in
+// and its angbao still apply.
+func TestSync_CheckInNoteOverflowKeepsAngbao(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	base := time.Now().Add(-10 * time.Minute)
+	full := strings.Repeat("n", MaxNotesLen)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Full", Pax: 1, Notes: full, CreatedAt: base, UpdatedAt: base})
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: base.Add(time.Minute),
+		Payload: &SyncPayload{Notes: "late note", AngbaoAmt: new(100)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("checkin = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.CheckedInAt == nil || g.AngbaoAmt == nil || *g.AngbaoAmt != 100 || g.Notes != full {
+		t.Fatalf("guest = checkedIn %v angbao %v notesLen %d", g.CheckedInAt, g.AngbaoAmt, len(g.Notes))
+	}
+}
+
+// A future-dated mutation replayed after a newer edit must not win again
+// (invariant 5): its clamped time is the same on every attempt.
+func TestSync_FutureClockReplayIsNoOp(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	base := time.Now().Add(-10 * time.Minute)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Skewy", Pax: 1, CreatedAt: base, UpdatedAt: base})
+	skewed := SyncMutation{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: time.Now().Add(time.Hour), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "FromSkewed", Pax: 1},
+	}
+	res, err := svc.Sync(ctx, wid, []SyncMutation{skewed})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("first attempt = %+v, want applied", res[0])
+	}
+	res, err = svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: time.Now(),
+		Payload: &SyncPayload{Name: "Newer", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("newer edit = %+v, want applied", res[0])
+	}
+	if _, err = svc.Sync(ctx, wid, []SyncMutation{skewed}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Newer" {
+		t.Fatalf("replay overwrote newer edit: name %q", g.Name)
+	}
+}
+
+// Two import rows with one client id are a bad request, not "ID in use".
+func TestBulkCreate_DuplicateIDRejected(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	id := uuid.New()
+	_, err := svc.BulkCreate(context.Background(), []models.GuestRecord{
+		{ID: id, WeddingID: wid, Name: "A", Pax: 1},
+		{ID: id, WeddingID: wid, Name: "B", Pax: 1},
+	})
+	if !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("err = %v, want ErrGuestPatchInvalid", err)
+	}
+}
+
+// A delete for an id tombstoned in another wedding must not move that
+// tombstone, or the other wedding's stale creates could bring the guest back.
+func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid, other := uuid.New(), uuid.New()
+	at := time.Now().Add(-time.Hour).UTC()
+	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: gid, WeddingID: other, DeletedAt: at}).Error)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{Op: SyncOpDelete, GuestID: gid.String(), ClientUpdatedAt: time.Now().Add(-time.Minute)}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("delete = %+v, want applied", res[0])
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", gid).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
 	}
 }

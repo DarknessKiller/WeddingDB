@@ -216,6 +216,7 @@ func (h *SSEHub) Subscribe(ctx context.Context, weddingID, userID uuid.UUID) (*S
 	}
 	client.deadline = start.Add(sseLeaseDuration)
 	if !time.Now().Before(client.deadline) {
+		h.Unsubscribe(client) // release the leases the script just took
 		return nil, fmt.Errorf("SSE lease expired during acquisition")
 	}
 	h.mu.Lock()

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
@@ -352,7 +353,7 @@ func (t *tableSeats) check(guestID uuid.UUID, pax int, seatNum *int) error {
 		}
 	}
 	if total > t.capacity {
-		return fmt.Errorf("%w: the table holds %d, its guests would total %d", ErrSeatRange, t.capacity, total)
+		return fmt.Errorf("%w: the table holds %d, its guests would total %d", ErrTableFull, t.capacity, total)
 	}
 	if seatNum == nil {
 		return nil
@@ -517,6 +518,7 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 	}
 	weddingID := guests[0].WeddingID
 	ids := make([]uuid.UUID, len(guests))
+	seen := make(map[uuid.UUID]bool, len(guests))
 	for i := range guests {
 		if guests[i].Pax < 1 {
 			guests[i].Pax = 1
@@ -532,6 +534,11 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 		if guests[i].ID == uuid.Nil {
 			guests[i].ID = uuid.New()
 		}
+		// Two rows with one ID would otherwise fail on the primary key as "ID in use".
+		if seen[guests[i].ID] {
+			return 0, fmt.Errorf("%w: guest ID %s appears in more than one row", ErrGuestPatchInvalid, guests[i].ID)
+		}
+		seen[guests[i].ID] = true
 		ids[i] = guests[i].ID
 		stampCreateFieldTimes(&guests[i])
 	}
@@ -748,13 +755,13 @@ func syncErrorReason(ctx context.Context, err error) string {
 
 // syncErrorRetryable reports whether re-sending a failed mutation could ever
 // succeed. Validation rejects the same input every time, so the client drops
-// those instead of retrying them forever. Guest-cap and seat-overlap conflicts
-// are retryable: another guest may be deleted or move off the seat meanwhile.
+// those instead of retrying them forever. Guest-cap, seat-overlap and full-table
+// conflicts are retryable: another guest may be deleted or move off the seat meanwhile.
 func syncErrorRetryable(err error) bool {
 	if !syncErrorKnown(err) {
 		return true
 	}
-	return errors.Is(err, ErrGuestCapExceeded) || errors.Is(err, ErrSeatOverlap)
+	return errors.Is(err, ErrGuestCapExceeded) || errors.Is(err, ErrSeatOverlap) || errors.Is(err, ErrTableFull)
 }
 
 // failedSync builds a failed result, marking the mutation non-retryable when
@@ -786,8 +793,16 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 	// Skew clamp: never trust a client clock in the future, or a skewed device
 	// would win every LWW comparison from then on.
 	opTime := m.ClientUpdatedAt
-	if opTime.After(time.Now()) {
-		opTime = time.Now()
+	if now := time.Now(); opTime.After(now) {
+		opTime = now
+		// Server now differs on every attempt, so a replay would win again
+		// (invariant 5). Just after the server time the device last saw is the
+		// same on every attempt; 1µs covers updated_at rounding.
+		if m.BaseUpdatedAt != nil {
+			if b := m.BaseUpdatedAt.Add(time.Microsecond); b.Before(now) {
+				opTime = b
+			}
+		}
 	}
 
 	switch m.Op {
@@ -890,8 +905,11 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 
 	case SyncOpUpdate:
 		merged, applied, err := s.syncMerge(ctx, weddingID, gid, m.Payload, opTime)
-		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, ErrGuestNotFound) || errors.Is(err, ErrWeddingNotFound) {
+		if errors.Is(err, ErrWeddingNotFound) {
 			return SyncResult{GuestID: m.GuestID, Status: "skipped", Reason: "not found"}
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, ErrGuestNotFound) {
+			return s.syncGuestMissing(ctx, weddingID, gid, m.GuestID)
 		}
 		if err != nil {
 			return failedSync(ctx, m.GuestID, err)
@@ -911,7 +929,27 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			repo := repository.NewGuestRepo(tx)
 			locked, err := repo.FindByIDForUpdate(ctx, gid, weddingID)
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
+				// The create may still be queued behind a retryable failure:
+				// tombstone the id so that create cannot bring the guest back.
+				// An id owned by another wedding (live or tombstoned) can never be
+				// created here, and upserting its tombstone would move it to us.
+				var foreign int64
+				if err := tx.Raw(`SELECT (SELECT count(*) FROM guest_records WHERE id = ?) +
+					(SELECT count(*) FROM guest_tombstones WHERE guest_id = ? AND wedding_id <> ?)`,
+					gid, gid, weddingID).Scan(&foreign).Error; err != nil {
+					return err
+				}
+				if foreign > 0 {
+					return nil
+				}
+				deletedAt, err := repo.DeletedAt(ctx, gid, weddingID)
+				if err == nil && !deletedAt.Before(opTime) {
+					return nil
+				}
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+				return repo.Delete(ctx, gid, weddingID, opTime)
 			}
 			if err != nil {
 				return err
@@ -986,8 +1024,12 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 					if err := checkLen("Check-in notes", notes, MaxCheckInNoteLen); err != nil {
 						return err
 					}
-					candidate.Notes = appendNote(locked.Notes, notes)
-					carried = append(carried, groupNotes)
+					// A note that would overflow the notes cap is dropped, so it
+					// cannot fail the whole check-in and lose its angbao.
+					if joined := appendNote(locked.Notes, notes); utf8.RuneCountInString(joined) <= MaxNotesLen {
+						candidate.Notes = joined
+						carried = append(carried, groupNotes)
+					}
 				}
 			}
 			if won := mergeGuestWrite(locked, &candidate, opTime, carried); len(won) == 0 {
@@ -999,8 +1041,11 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			applied = true
 			return repo.Update(ctx, locked)
 		})
-		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, ErrWeddingNotFound) {
+		if errors.Is(err, ErrWeddingNotFound) {
 			return SyncResult{GuestID: m.GuestID, Status: "skipped", Reason: "not found"}
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return s.syncGuestMissing(ctx, weddingID, gid, m.GuestID)
 		}
 		if err != nil {
 			return failedSync(ctx, m.GuestID, err)
@@ -1020,7 +1065,7 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 		applied := false
 		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := repository.LockWedding(tx, weddingID); err != nil {
-				return err
+				return weddingLockError(err)
 			}
 			repo := repository.NewGuestRepo(tx)
 			locked, err := repo.FindByIDForUpdate(ctx, gid, weddingID)
@@ -1036,8 +1081,11 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			applied = true
 			return repo.Update(ctx, locked)
 		})
-		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, ErrWeddingNotFound) {
+		if errors.Is(err, ErrWeddingNotFound) {
 			return SyncResult{GuestID: m.GuestID, Status: "skipped", Reason: "not found"}
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return s.syncGuestMissing(ctx, weddingID, gid, m.GuestID)
 		}
 		if err != nil {
 			return failedSync(ctx, m.GuestID, err)
@@ -1051,6 +1099,20 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 	default:
 		return SyncResult{GuestID: m.GuestID, Status: "skipped", Reason: "unknown op"}
 	}
+}
+
+// syncGuestMissing answers an edit of a guest with no row. A tombstone means
+// the guest was deleted. Without one, its create may still be queued behind a
+// retryable failure, so the edit stays queued instead of being dropped.
+func (s *GuestService) syncGuestMissing(ctx context.Context, weddingID, gid uuid.UUID, guestID string) SyncResult {
+	_, err := repository.NewGuestRepo(s.db).DeletedAt(ctx, gid, weddingID)
+	if err == nil {
+		return SyncResult{GuestID: guestID, Status: "skipped", Reason: "deleted"}
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return SyncResult{GuestID: guestID, Status: "failed", Reason: "not found"}
+	}
+	return failedSync(ctx, guestID, err)
 }
 
 // syncMerge runs the shared locked merge for one sync payload.
