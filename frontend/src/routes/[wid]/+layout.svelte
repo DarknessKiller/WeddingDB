@@ -12,7 +12,7 @@
   import { getQueue, syncQueue } from '#lib/offline/queue.ts';
   import { getWedding } from '#lib/api/weddings.ts';
   import { listTables } from '#lib/api/tables.ts';
-  import { guestList, initializeSSE, readCachedGuests, refreshGuests } from '#lib/stores/guestEvents.ts';
+  import { guestList, initializeSSE, keepQueuedRows, readCachedGuests, refreshGuests } from '#lib/stores/guestEvents.ts';
   import { toGuest } from '#lib/utils/guestTransform.ts';
 
   let { children } = $props();
@@ -86,6 +86,9 @@
       return list;
     };
 
+    // Retryable edits still queued keep their optimistic rows; the rest reseed.
+    const loadKeepingQueued = async () => keepQueuedRows(await loadThis(), getQueue(forWid));
+
     // Queue drains before reseed, on SSE reconnect too.
     const syncThenLoad = async () => {
       try {
@@ -97,9 +100,7 @@
         syncError = true;
         throw e;
       }
-      // Retryable edits are still queued: a reseed would hide their optimistic values.
-      if (getQueue(forWid).length) throw new Error('edits still queued');
-      return loadThis();
+      return loadKeepingQueued();
     };
 
     let syncing = false;
@@ -120,12 +121,11 @@
         }
         // Reseeding after a failed drain would overwrite the optimistic editing
         // that is still queued; the next drain retries and reseeds.
-        // Same when retryable edits stayed queued: keep the optimistic list.
-        if (!drained || getQueue(forWid).length) return;
+        if (!drained) return;
         try {
           // Refresh inside the syncing window so SSE events arriving mid-fetch
           // are queued and replayed after the seed instead of being clobbered.
-          await refreshGuests(loadThis, forWid);
+          await refreshGuests(loadKeepingQueued, forWid);
           if (cancelled) return;
           loadError = false;
           refreshQueued();

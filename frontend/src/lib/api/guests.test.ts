@@ -186,3 +186,52 @@ describe('wedding switch', () => {
 		expect(get(guestMap).has('gA')).toBe(false);
 	});
 });
+
+describe('online success after the SSE echo', () => {
+	const row = (over: Record<string, unknown> = {}) => ({ id: 'g1', weddingId: 'w1', name: 'A', email: '', pax: 1, rsvp: 'pending', isVip: false, notes: 'old', dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: null, giftItem: null, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', ...over });
+
+	it('check-in applies the server row instead of appending the note again', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { setWeddingId } = await import('#lib/stores/weddingId.ts');
+		const { seedGuests, applyGuestResponse, guestMap } = await import('#lib/stores/guestEvents.ts');
+		const { checkInGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		const { toGuest } = await import('#lib/utils/guestTransform.ts');
+		setWeddingId('w1');
+		seedGuests([toGuest(row())], 'w1');
+		const checkedIn = row({ notes: 'old\nlate', rsvp: 'confirmed', checkedInAt: '2026-01-01T10:00:00Z', updatedAt: '2026-01-01T10:00:00Z' });
+		vi.mocked(apiFetch).mockImplementation(async () => {
+			// The server publishes before it answers: the echo lands first.
+			applyGuestResponse(checkedIn);
+			return { ok: true, status: 200, json: async () => checkedIn } as Response;
+		});
+
+		await checkInGuest('w1', 'g1', 'late');
+		expect(get(guestMap).get('g1')).toMatchObject({ notes: 'old\nlate', checkedIn: true });
+	});
+
+	it('check-out keeps a newer server row that landed mid-request', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { setWeddingId } = await import('#lib/stores/weddingId.ts');
+		const { seedGuests, applyGuestResponse, guestMap } = await import('#lib/stores/guestEvents.ts');
+		const { checkOutGuest, assignSeat } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		const { toGuest } = await import('#lib/utils/guestTransform.ts');
+		setWeddingId('w1');
+		seedGuests([toGuest(row({ checkedInAt: '2026-01-01T09:00:00Z' }))], 'w1');
+		const newer = row({ name: 'Renamed', checkedInAt: null, updatedAt: '2026-01-01T10:00:00Z' });
+		vi.mocked(apiFetch).mockImplementation(async () => {
+			applyGuestResponse(newer);
+			return { ok: true, status: 204 } as Response;
+		});
+
+		await checkOutGuest('w1', 'g1');
+		// No optimistic re-stamp with the local clock over the server row.
+		expect(get(guestMap).get('g1')?.updatedAt?.toISOString()).toBe('2026-01-01T10:00:00.000Z');
+
+		// Nothing landed during this one: the optimistic patch still applies.
+		vi.mocked(apiFetch).mockResolvedValue({ ok: true, status: 204 } as Response);
+		await assignSeat('w1', 'g1', 't1', 2);
+		expect(get(guestMap).get('g1')).toMatchObject({ tableId: 't1', seatNumber: 2 });
+	});
+});

@@ -19,31 +19,52 @@ export const tableOccupancy = writable<Map<string, number>>(new Map());
 // guest row: an offline optimistic patch stamps the local clock, and a fast
 // clock there must not make every later server event look stale.
 const serverUpdatedAt = new Map<string, Date>();
+// Guests the server confirmed deleted. A PUT answered after the delete must not
+// bring the row back. An offline delete is not listed: a losing one is restored.
+const deleted = new Set<string>();
 
 const CACHE_PREFIX = 'offline_cache_';
 
 let initialized = false;
 // Keyed by wedding: a slow fetch for wedding A must not open or close the
 // seeding window of the wedding the user switched to.
-const syncing = new Set<string>();
+// Counts reloads in flight: the window closes when the last one lands, so an
+// older fetch landing second cannot overwrite events applied after the first.
+const syncing = new Map<string, number>();
 const queuedEvents = new Map<string, GuestEvent[]>();
 let resync: (() => Promise<Guest[]>) | undefined;
+// Bumped by clearGuestStores: a reload begun before it must not close a window
+// opened after it.
+let epoch = 0;
+// Order of reload starts, and the newest start seeded per wedding.
+let fetchSeq = 0;
+const seededSeq = new Map<string, number>();
 
 function beginSync(wid: string) {
-	syncing.add(wid);
+	syncing.set(wid, (syncing.get(wid) ?? 0) + 1);
 	queuedEvents.set(wid, queuedEvents.get(wid) ?? []);
 }
 
-function endSync(wid: string) {
+/** Close one reload; true when it was the last one in flight. */
+function leaveSync(wid: string): boolean {
+	const left = (syncing.get(wid) ?? 1) - 1;
+	if (left > 0) {
+		syncing.set(wid, left);
+		return false;
+	}
 	syncing.delete(wid);
+	return true;
+}
+
+function endSync(wid: string) {
+	if (!leaveSync(wid)) return;
 	const pending = queuedEvents.get(wid) ?? [];
 	queuedEvents.delete(wid);
 	pending.forEach(handleGuestEvent);
 }
 
 function dropSync(wid: string) {
-	syncing.delete(wid);
-	queuedEvents.delete(wid);
+	if (leaveSync(wid)) queuedEvents.delete(wid);
 }
 
 /**
@@ -60,14 +81,12 @@ export function initializeSSE(onResync?: () => Promise<Guest[]>): (() => void) |
 		initialized = false;
 		return undefined;
 	}
-	beginSync(wid);
 
 	const client = connectSSE(wid);
-	const unsubscribeStatus = client.onStatus((status, reconnect) => {
-		if (status === 'connected' && reconnect && resync) {
-			beginSync(wid);
-			resync().then((list) => seedGuests(list, wid)).catch(() => endSync(wid));
-		}
+	const unsubscribeStatus = client.onStatus((status) => {
+		// The first connect too: events published between the list fetch and
+		// this subscription never reach the stream, only a fresh fetch has them.
+		if (status === 'connected' && resync) refreshGuests(resync, wid).catch(() => {});
 	});
 	const unsubscribe = client.onEvent((event: GuestEvent) => {
 		if (syncing.has(wid)) {
@@ -96,13 +115,22 @@ export function initializeSSE(onResync?: () => Promise<Guest[]>): (() => void) |
  */
 export async function refreshGuests(fetchFn: () => Promise<Guest[]>, wid = get(weddingId)): Promise<Guest[]> {
 	beginSync(wid);
+	const started = ++fetchSeq;
+	const startEpoch = epoch;
 	try {
 		const guests = await fetchFn();
-		seedGuests(guests, wid);
+		// The stores were cleared meanwhile, and this reload's window with them.
+		if (startEpoch !== epoch) return guests;
+		// A reload that started before the last seeded one holds an older snapshot.
+		if (started < (seededSeq.get(wid) ?? 0)) endSync(wid);
+		else {
+			seededSeq.set(wid, started);
+			seedGuests(guests, wid);
+		}
 		return guests;
 	} catch (e) {
 		// Abandon the window; replay anything that queued up meanwhile.
-		endSync(wid);
+		if (startEpoch === epoch) endSync(wid);
 		throw e;
 	}
 }
@@ -123,6 +151,7 @@ export function seedGuests(guests: Guest[], wid = get(weddingId)) {
 	guestList.set(guests);
 	const map = new Map<string, Guest>();
 	serverUpdatedAt.clear();
+	deleted.clear();
 	for (const g of guests) {
 		map.set(g.id, g);
 		if (g.updatedAt) serverUpdatedAt.set(g.id, g.updatedAt);
@@ -150,9 +179,12 @@ export function readCachedGuests(wid: string): Guest[] | null {
 
 /** Empty the guest stores without touching the offline cache. Used when leaving a wedding. */
 export function clearGuestStores() {
+	epoch++;
 	syncing.clear();
 	queuedEvents.clear();
+	seededSeq.clear();
 	serverUpdatedAt.clear();
+	deleted.clear();
 	guestList.set([]);
 	guestMap.set(new Map());
 	tableOccupancy.set(new Map());
@@ -182,7 +214,7 @@ function handleGuestEvent(event: GuestEvent) {
 	// A delete is published with the row fetched before deletion, so its
 	// timestamp can trail an update already applied here. Deletes win anyway:
 	// comparing first would drop the delete and leave a ghost row.
-	if (type === 'delete') return removeGuest(incoming.id);
+	if (type === 'delete') return removeGuest(incoming.id, true);
 	// The server's per-column rule already picked the winner; an event older
 	// than the newest server row this device has seen is a late or replayed one
 	// and must not undo it. Compare server time, never the local optimistic stamp.
@@ -222,12 +254,40 @@ function adjustOccupancy(previous: Guest | undefined, next: Guest | undefined) {
  */
 export function applyGuestResponse(resp: GuestResponse) {
 	const guest = toGuest(resp);
+	if (deleted.has(guest.id)) return;
 	// A slow PUT response can land after a newer SSE event or response. Skip it
 	// so it cannot regress the row or the watermark.
 	const seen = serverUpdatedAt.get(guest.id);
 	if (seen && guest.updatedAt && guest.updatedAt < seen) return;
 	if (guest.updatedAt) serverUpdatedAt.set(guest.id, guest.updatedAt);
 	upsertGuest(guest);
+}
+
+/** The newest server updatedAt seen for a guest, in ms. Lets a 204 mutation tell
+ * whether an SSE echo already landed while it was in flight. */
+export function serverStamp(id: string): number | undefined {
+	return serverUpdatedAt.get(id)?.getTime();
+}
+
+/**
+ * A reseed list where guests with queued offline edits keep their optimistic
+ * row from the store, so a reseed does not hide edits that have not synced.
+ * The server updatedAt is kept for the staleness check, never the local stamp.
+ */
+export function keepQueuedRows(list: Guest[], queue: { op: string; guestId: string }[]): Guest[] {
+	if (!queue.length) return list;
+	const ids = new Set(queue.map((m) => m.guestId));
+	const deletes = new Set(queue.filter((m) => m.op === 'delete').map((m) => m.guestId));
+	const server = new Map(list.map((g) => [g.id, g]));
+	const current = get(guestMap);
+	const rows = list.filter((g) => !ids.has(g.id));
+	for (const id of ids) {
+		const local = current.get(id);
+		const fetched = server.get(id);
+		if (local) rows.push({ ...local, updatedAt: fetched?.updatedAt });
+		else if (fetched && !deletes.has(id)) rows.push(fetched);
+	}
+	return rows;
 }
 
 /** Patch a guest through the store so guestList and guestMap keep the same
@@ -264,7 +324,9 @@ export function upsertGuest(guest: Guest) {
 	if (current?.id === guest.id) selectedGuest.set(guest);
 }
 
-export function removeGuest(id: string) {
+/** `confirmed`: the server deleted it, so a late response must not restore it. */
+export function removeGuest(id: string, confirmed = false) {
+	if (confirmed) deleted.add(id);
 	const previous = get(guestMap).get(id);
 	if (!previous) return;
 	guestList.update((list) => {

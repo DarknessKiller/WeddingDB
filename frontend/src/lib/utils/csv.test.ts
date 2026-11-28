@@ -20,6 +20,13 @@ describe('parseCsv', () => {
 		expect(parseCsv('\uFEFF"Name","Pax"\n"Tan",2')[0]).toEqual(['Name', 'Pax']);
 	});
 
+	it('ends a row on a bare CR (old Mac line endings)', () => {
+		expect(parseCsv('a,b\r1,2\r')).toEqual([
+			['a', 'b'],
+			['1', '2']
+		]);
+	});
+
 	it('reads a newline inside a quoted field', () => {
 		expect(parseCsv('a\n"line1\nline2"')[1][0]).toBe('line1\nline2');
 	});
@@ -81,11 +88,26 @@ describe('csvToGuests dietary and table resolution', () => {
 				{ table: 'Gone', seat: 4 },
 				{ seat: 5 }
 			],
-			[{ id: 't1', name: 'table 1' }]
+			[{ id: 't1', name: 'table 1', capacity: 10 }]
 		);
 		expect(rows[0]).toMatchObject({ tableId: 't1', seat: 3 });
 		expect(rows[1]).toMatchObject({ tableId: undefined, seat: undefined });
 		expect(rows[2].seat).toBeUndefined();
+		expect(unresolved).toBe(2);
+	});
+
+	it('drops a seat range the table cannot hold, keeping the table', () => {
+		const { rows, unresolved } = resolveImportTables(
+			[
+				{ table: 'T1', seat: 9, pax: 2 },
+				{ table: 'T1', seat: 9, pax: 3 },
+				{ table: 'T1', seat: 11 }
+			],
+			[{ id: 't1', name: 't1', capacity: 10 }]
+		);
+		expect(rows[0]).toMatchObject({ tableId: 't1', seat: 9 });
+		expect(rows[1]).toMatchObject({ tableId: 't1', seat: undefined });
+		expect(rows[2]).toMatchObject({ tableId: 't1', seat: undefined });
 		expect(unresolved).toBe(2);
 	});
 });

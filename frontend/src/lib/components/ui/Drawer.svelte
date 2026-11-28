@@ -218,8 +218,8 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         onClose();
       } else {
         const updated = await updateGuest(wid, guest!.id, guestPatch(guest!, form));
+        // updateGuest already wrote the row to the store, which refreshes `guest`.
         if (updated) {
-          Object.assign(guest!, toGuest(updated));
           Object.assign(form, {
             angbaoAmt: updated.angbaoAmt != null ? String(updated.angbaoAmt) : '',
             giftItem: updated.giftItem ?? '',

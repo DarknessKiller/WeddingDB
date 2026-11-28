@@ -213,8 +213,9 @@ describe('stale wedding data', () => {
 	});
 
 	it('a stale fetch for another wedding does not close the current seed window', async () => {
-		const { initializeSSE, seedGuests, guestList } = await freshModule();
+		const { initializeSSE, refreshGuests, seedGuests, guestList } = await freshModule();
 		initializeSSE(() => Promise.resolve([]));
+		void refreshGuests(() => new Promise(() => {}), 'w1');
 		// Late rows for the wedding we already left: only w0's window may close.
 		seedGuests([makeGuest({ id: 'late' })], 'w0');
 
@@ -302,5 +303,98 @@ describe('offline guest cache', () => {
 		} finally {
 			vi.unstubAllGlobals();
 		}
+	});
+});
+
+describe('reload window', () => {
+	const row = (name: string, at: string) => ({ id: 'g1', name, email: '', pax: 2, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: 't1', seatNum: 1, checkedInAt: null, angbaoAmt: null, giftItem: null, updatedAt: at });
+	function deferred() {
+		let resolve!: (v: Guest[]) => void;
+		const promise = new Promise<Guest[]>((r) => (resolve = r));
+		return { promise, resolve };
+	}
+
+	it('keeps events queued until the last of two concurrent reloads lands', async () => {
+		const { initializeSSE, refreshGuests, guestList } = await freshModule();
+		initializeSSE();
+		const first = deferred(), second = deferred();
+		const a = refreshGuests(() => first.promise, 'w1');
+		const b = refreshGuests(() => second.promise, 'w1');
+
+		first.resolve([makeGuest({ name: 'Snap A', updatedAt: new Date('2026-01-01T10:00:00Z') })]);
+		await a;
+		// The second reload is still in flight: this event must wait for it.
+		sseState.eventHandler!(makeEvent({ guest: row('Live', '2026-01-01T11:00:00Z') }));
+		expect(get(guestList)[0].name).toBe('Snap A');
+
+		second.resolve([makeGuest({ name: 'Snap B', updatedAt: new Date('2026-01-01T10:30:00Z') })]);
+		await b;
+		expect(get(guestList)[0].name).toBe('Live');
+	});
+
+	it('an older reload landing after a newer one does not overwrite it', async () => {
+		const { refreshGuests, guestList } = await freshModule();
+		const first = deferred(), second = deferred();
+		const a = refreshGuests(() => first.promise, 'w1');
+		const b = refreshGuests(() => second.promise, 'w1');
+
+		second.resolve([makeGuest({ name: 'Newer' })]);
+		await b;
+		first.resolve([makeGuest({ name: 'Older' })]);
+		await a;
+		expect(get(guestList)[0].name).toBe('Newer');
+	});
+
+	it('resyncs on the first connect too, not only on reconnects', async () => {
+		const { initializeSSE, guestList } = await freshModule();
+		initializeSSE(() => Promise.resolve([makeGuest({ name: 'Fresh' })]));
+
+		sseState.statusHandler!('connected', false);
+		await vi.waitFor(() => expect(get(guestList)[0]?.name).toBe('Fresh'));
+	});
+});
+
+describe('deleted guests', () => {
+	const resp = (name: string, at: string) => ({ id: 'g1', weddingId: 'w1', name, email: '', pax: 2, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: null, giftItem: null, createdAt: '2026-01-01T00:00:00Z', updatedAt: at });
+
+	it('a late response cannot bring back a guest the server deleted', async () => {
+		const { seedGuests, removeGuest, applyGuestResponse, guestList } = await freshModule();
+		seedGuests([makeGuest({ id: 'g1', updatedAt: new Date('2026-01-01T10:00:00Z') })]);
+
+		removeGuest('g1', true);
+		applyGuestResponse(resp('Late PUT', '2026-01-01T10:05:00Z'));
+		expect(get(guestList)).toHaveLength(0);
+
+		// A reseed starts fresh.
+		seedGuests([]);
+		applyGuestResponse(resp('Back', '2026-01-01T10:06:00Z'));
+		expect(get(guestList).map((g) => g.name)).toEqual(['Back']);
+	});
+
+	it('an offline delete can still be restored from a skipped sync', async () => {
+		const { seedGuests, removeGuest, applyGuestResponse, guestList } = await freshModule();
+		seedGuests([makeGuest({ id: 'g1' })]);
+
+		removeGuest('g1');
+		applyGuestResponse(resp('Restored', '2026-01-01T10:05:00Z'));
+		expect(get(guestList).map((g) => g.name)).toEqual(['Restored']);
+	});
+});
+
+describe('keepQueuedRows', () => {
+	it('keeps optimistic rows for queued guests with the server updatedAt, reseeds the rest', async () => {
+		const { seedGuests, patchGuest, removeGuest, keepQueuedRows } = await freshModule();
+		seedGuests([makeGuest({ id: 'g1', name: 'A' }), makeGuest({ id: 'g2', name: 'B' }), makeGuest({ id: 'g3', name: 'C' })]);
+		patchGuest('g1', { name: 'A local', updatedAt: new Date('2030-01-01T00:00:00Z') });
+		removeGuest('g3');
+
+		const serverAt = new Date('2026-01-01T10:00:00Z');
+		const rows = keepQueuedRows(
+			[makeGuest({ id: 'g1', name: 'A server', updatedAt: serverAt }), makeGuest({ id: 'g2', name: 'B server' }), makeGuest({ id: 'g3', name: 'C server' })],
+			[{ op: 'update', guestId: 'g1' }, { op: 'delete', guestId: 'g3' }]
+		);
+
+		expect(rows.map((g) => g.name).sort()).toEqual(['A local', 'B server']);
+		expect(rows.find((g) => g.id === 'g1')?.updatedAt).toEqual(serverAt);
 	});
 });

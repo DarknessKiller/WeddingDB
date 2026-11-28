@@ -30,12 +30,14 @@ export function parseCsv(text: string): string[][] {
 		} else if (ch === ',') {
 			row.push(field);
 			field = '';
-		} else if (ch === '\n') {
+		} else if (ch === '\n' || ch === '\r') {
+			// A bare \r (old Mac) ends a row too; the \n of a \r\n pair is skipped.
+			if (ch === '\r' && text[i + 1] === '\n') i++;
 			row.push(field);
 			rows.push(row);
 			row = [];
 			field = '';
-		} else if (ch !== '\r') {
+		} else {
 			field += ch;
 		}
 	}
@@ -87,9 +89,11 @@ export interface CsvGuestRow {
 
 // resolveImportTables matches a CSV table name to a known table and drops the
 // seat when the table did not resolve: the API rejects a seat without a table.
-export function resolveImportTables<T extends { table?: string; seat?: number }>(
+// A seat range past the table's capacity is dropped too: the API rejects the
+// whole import for one such row.
+export function resolveImportTables<T extends { table?: string; seat?: number; pax?: number }>(
 	rows: T[],
-	tables: { id: string; name: string }[]
+	tables: { id: string; name: string; capacity: number }[]
 ): { rows: (T & { tableId?: string; seat?: number })[]; unresolved: number } {
 	let unresolved = 0;
 	const resolved = rows.map((g) => {
@@ -99,7 +103,12 @@ export function resolveImportTables<T extends { table?: string; seat?: number }>
 		}
 		const match = tables.find((t) => t.name.toLowerCase() === g.table!.toLowerCase());
 		if (!match) unresolved++;
-		return { ...g, tableId: match?.id, seat: match ? g.seat : undefined };
+		let seat = match ? g.seat : undefined;
+		if (seat !== undefined && (seat < 1 || seat + (g.pax ?? 1) - 1 > match!.capacity)) {
+			unresolved++;
+			seat = undefined;
+		}
+		return { ...g, tableId: match?.id, seat };
 	});
 	return { rows: resolved, unresolved };
 }

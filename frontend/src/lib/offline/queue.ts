@@ -109,7 +109,14 @@ const inFlight = new Map<string, Promise<SyncSummary>>();
 export function syncQueue(wid: string): Promise<SyncSummary> {
 	const running = inFlight.get(wid);
 	if (running) return running;
-	const run = drainQueue(wid).finally(() => { inFlight.delete(wid); });
+	// inFlight is per tab. The Web Lock serializes drains across tabs, and the
+	// queue is read inside it, so a second tab never re-sends what the first
+	// already applied. Not the qkey lock: dequeueByIds takes that one mid-drain.
+	const drain = () => drainQueue(wid);
+	const locked = typeof navigator !== 'undefined' && navigator.locks
+		? navigator.locks.request(`offline_sync_${wid}`, drain)
+		: drain();
+	const run = locked.finally(() => { inFlight.delete(wid); });
 	inFlight.set(wid, run);
 	return run;
 }

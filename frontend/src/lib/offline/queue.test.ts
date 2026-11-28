@@ -171,12 +171,34 @@ describe('offline queue storage', () => {
 		const second = syncQueue('w1');
 
 		expect(second).toBe(first);
-		expect(apiFetch).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(apiFetch).toHaveBeenCalledOnce());
 
 		release(ok([{ status: 'applied' }]));
 		expect(await first).toEqual({ applied: 1, skipped: 0, dropped: 0 });
 		expect(await second).toEqual({ applied: 1, skipped: 0, dropped: 0 });
 		expect(getQueue('w1')).toEqual([]);
+	});
+
+	it('drains under a cross-tab lock and reads the queue inside it', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const names: string[] = [];
+		vi.stubGlobal('navigator', { locks: { request: (name: string, cb: () => unknown) => {
+			names.push(name);
+			// Another tab holds the drain lock; the queue lock is free.
+			return name.startsWith('offline_sync_') ? gate.then(cb) : Promise.resolve().then(cb);
+		} } });
+		const { syncQueue } = await import('./queue');
+		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
+
+		const run = syncQueue('w1');
+		// The other tab finishes its drain and empties the queue first.
+		localStorage.setItem('offline_queue_w1', '[]');
+		release();
+
+		expect(await run).toEqual({ applied: 0, skipped: 0, dropped: 0 });
+		expect(apiFetch).not.toHaveBeenCalled();
+		expect(names).toContain('offline_sync_w1');
 	});
 
 	it('drops a failed mutation only when the server marks it not retryable', async () => {

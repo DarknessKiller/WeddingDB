@@ -330,6 +330,15 @@ import Users from 'lucide-svelte/icons/users';
     }
   }
 
+  // Excel on zh-CN Windows saves CSV as GB18030, not UTF-8.
+  function decodeCsv(buf: ArrayBuffer): string {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch {
+      return new TextDecoder('gb18030').decode(buf);
+    }
+  }
+
   function parseCSV(text: string): { guests: CsvGuestRow[]; dropped: number } {
     return csvToGuests(parseCsv(text));
   }
@@ -353,7 +362,7 @@ import Users from 'lucide-svelte/icons/users';
     reader.onload = () => {
       if (readId !== importReadId) return;
       try {
-        const { guests, dropped } = parseCSV(reader.result as string);
+        const { guests, dropped } = parseCSV(decodeCsv(reader.result as ArrayBuffer));
         if (guests.length === 0) {
           importError = 'No valid guests found. Make sure CSV has a "name" column and values within the field limits.';
           importPreview = [];
@@ -373,7 +382,7 @@ import Users from 'lucide-svelte/icons/users';
     };
     // Reset so choosing the same file again fires change after a failed parse.
     input.value = '';
-    reader.readAsText(file);
+    reader.readAsArrayBuffer(file);
   }
 
   async function handleImport() {
@@ -383,7 +392,7 @@ import Users from 'lucide-svelte/icons/users';
       // Resolve table names to IDs
       const { rows: resolved, unresolved } = resolveImportTables(importPreview, tables);
       if (unresolved > 0) {
-        addToast(`${unresolved} row(s) kept unseated: table name missing or not found`, 'error');
+        addToast(`${unresolved} row(s) kept unseated: table name missing or not found, or seat past the table capacity`, 'error');
       }
       const result = await bulkImportGuests(resolved.map(g => ({
         id: g.id,

@@ -1,7 +1,7 @@
 import { apiFetch, isNetworkError } from './client';
 import { get } from 'svelte/store';
 import { weddingId as currentWeddingId } from '#lib/stores/weddingId.ts';
-import { applyGuestResponse, guestMap, removeGuest, upsertGuest } from '#lib/stores/guestEvents.ts';
+import { applyGuestResponse, guestMap, removeGuest, serverStamp, upsertGuest } from '#lib/stores/guestEvents.ts';
 import { enqueue, type SyncOp } from '#lib/offline/queue.ts';
 import { applyGuestPatch, toGuest, type GuestFields } from '#lib/utils/guestTransform.ts';
 import { LIMITS } from '#lib/utils/limits.ts';
@@ -196,7 +196,7 @@ export async function deleteGuest(weddingId: string, guestId: string): Promise<v
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'DELETE' });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to delete guest'));
 		// Don't wait for the SSE echo: the row is gone from every store now.
-		optimisticPatch('delete', guestId);
+		removeGuest(guestId, true);
 	} catch (e) {
 		if (isNetworkError(e)) { doQueue(); return; }
 		throw e;
@@ -224,7 +224,9 @@ export async function checkInGuest(weddingId: string, guestId: string, notes?: s
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkin`, { method: 'POST', body: JSON.stringify({ notes: trimmed }) });
 		if (res.status === 409) { const err = await res.json().catch(() => ({ title: 'Guest already checked in' })); throw new ConflictError(err.title || 'Guest already checked in'); }
 		if (!res.ok) throw new Error(`Failed to check in guest: ${res.status}`);
-		optimisticPatch('checkin', guestId, payload);
+		// Apply the server row: the SSE echo often lands first, and appending the
+		// note again here would show it twice.
+		applyIfCurrent(weddingId, await res.json());
 	} catch (e) {
 		if (e instanceof ConflictError) throw e;
 		if (isNetworkError(e)) { doQueue(); return; }
@@ -236,10 +238,12 @@ export async function checkOutGuest(weddingId: string, guestId: string): Promise
 	const clientUpdatedAt = nowIso();
 	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkout', guestId, clientUpdatedAt }); optimisticPatch('checkout', guestId); };
 	if (isOffline()) { doQueue(); return; }
+	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkout`, { method: 'POST' });
 		if (!res.ok) throw new Error(`Failed to check out guest: ${res.status}`);
-		optimisticPatch('checkout', guestId);
+		// A newer server row (the echo, or another device) already landed: keep it.
+		if (serverStamp(guestId) === seen) optimisticPatch('checkout', guestId);
 	} catch (e) {
 		if (isNetworkError(e)) { doQueue(); return; }
 		throw e;
@@ -251,12 +255,14 @@ export async function assignSeat(weddingId: string, guestId: string, tableId: st
 	const clientUpdatedAt = nowIso();
 	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, payload: payload as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, payload); };
 	if (isOffline()) { doQueue(); return; }
+	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'POST', body: JSON.stringify(payload) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to assign seat'));
 		// Seating maps read the shared guest store; patch it instead of relying on
-		// the SSE echo, so a save shows its new occupancy immediately.
-		optimisticPatch('update', guestId, payload);
+		// the SSE echo, so a save shows its new occupancy immediately. Skip it when
+		// a newer server row already landed mid-request.
+		if (serverStamp(guestId) === seen) optimisticPatch('update', guestId, payload);
 	} catch (e) {
 		if (isNetworkError(e)) { doQueue(); return; }
 		throw e;
@@ -267,10 +273,11 @@ export async function unassignSeat(weddingId: string, guestId: string): Promise<
 	const clientUpdatedAt = nowIso();
 	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, payload: { tableId: null, seatNum: null } }); optimisticPatch('update', guestId, { tableId: null, seatNum: null }); };
 	if (isOffline()) { doQueue(); return; }
+	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'DELETE' });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to unassign seat'));
-		optimisticPatch('update', guestId, { tableId: null, seatNum: null });
+		if (serverStamp(guestId) === seen) optimisticPatch('update', guestId, { tableId: null, seatNum: null });
 	} catch (e) {
 		if (isNetworkError(e)) { doQueue(); return; }
 		throw e;
