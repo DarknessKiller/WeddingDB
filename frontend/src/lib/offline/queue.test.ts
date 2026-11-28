@@ -6,7 +6,13 @@ vi.mock('#lib/api/client.ts', () => ({ apiFetch: (...a: unknown[]) => apiFetch(.
 vi.mock('#lib/stores/index.ts', () => ({ addToast: vi.fn() }));
 vi.mock('#lib/stores/guestEvents.ts', async () => {
 	const { writable } = await import('svelte/store');
-	return { applyGuestResponse: vi.fn(), clearGuestCaches, guestMap: writable(new Map([['g1', { updatedAt: new Date('2025-12-31T00:00:00Z') }]])) };
+	// The row carries an optimistic local-clock stamp; serverStamp is what the server last sent.
+	return {
+		applyGuestResponse: vi.fn(),
+		clearGuestCaches,
+		guestMap: writable(new Map([['g1', { updatedAt: new Date('2027-01-01T00:00:00Z') }]])),
+		serverStamp: (id: string) => (id === 'g1' ? Date.parse('2025-12-31T00:00:00Z') : undefined)
+	};
 });
 
 function memoryStorage() {
@@ -113,7 +119,7 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1')).toEqual([]);
 	});
 
-	it('stamps baseUpdatedAt from the guest this device last saw', async () => {
+	it('stamps baseUpdatedAt from the server stamp, not the optimistic row', async () => {
 		const { enqueue, getQueue } = await import('./queue');
 		enqueue('w1', mutation(1));
 		enqueue('w1', { ...mutation(2), op: 'create', guestId: 'new' });
@@ -248,6 +254,24 @@ describe('offline queue storage', () => {
 		await syncQueue('w1');
 		expect(getQueue('w1')).toHaveLength(1);
 		expect(addToast).toHaveBeenCalledWith('Offline edits still queued: seat 3 is taken', 'error');
+	});
+
+	it('splits chunks by byte size so large edits stay under the body cap', async () => {
+		const { nextChunk } = await import('./queue');
+		const big = Array.from({ length: 100 }, (_, i) => ({ ...mutation(i), payload: { notes: '\u5bb4'.repeat(4000) } }));
+		const first = nextChunk(big, 0);
+		expect(first.length).toBeGreaterThan(0);
+		expect(first.length).toBeLessThan(100);
+		expect(new TextEncoder().encode(JSON.stringify({ mutations: first })).length).toBeLessThan(1024 * 1024);
+	});
+
+	it('413 keeps the chunk instead of discarding it', async () => {
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue({ ok: false, status: 413, text: async () => 'too large' } as Response);
+
+		await expect(syncQueue('w1')).rejects.toThrow(/413/);
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m1']);
 	});
 
 	it('403 keeps the queue for the owner-change prompt instead of discarding it', async () => {

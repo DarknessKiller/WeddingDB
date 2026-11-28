@@ -1,7 +1,7 @@
 import { apiFetch } from '#lib/api/client.ts';
 import { addToast } from '#lib/stores/index.ts';
 import { get } from 'svelte/store';
-import { applyGuestResponse, clearGuestCaches, guestMap } from '#lib/stores/guestEvents.ts';
+import { applyGuestResponse, clearGuestCaches, serverStamp } from '#lib/stores/guestEvents.ts';
 import type { GuestResponse } from '#lib/api/guests.ts';
 import { weddingId as currentWeddingId } from '#lib/stores/weddingId.ts';
 
@@ -36,8 +36,10 @@ export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 	if (getQueue(wid).length >= QUEUE_CAP) {
 		throw new Error(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before making more changes`);
 	}
-	// The guest's updatedAt as this device last saw it, read before the optimistic patch. Null for a create.
-	m.baseUpdatedAt ??= get(guestMap).get(m.guestId)?.updatedAt?.toISOString() ?? null;
+	// The guest's updatedAt as the server last sent it. Not the row stamp: an
+	// earlier optimistic patch set that from the local clock. Null for a create.
+	const seen = serverStamp(m.guestId);
+	m.baseUpdatedAt ??= seen != null ? new Date(seen).toISOString() : null;
 	const write = () => {
 		const q = getQueue(wid);
 		q.push(m);
@@ -98,6 +100,21 @@ export function loadCachedGuests<T>(wid: string): T[] | null {
 
 // The backend caps request bodies at 1 MiB, so the queue goes up in chunks.
 const SYNC_CHUNK = 100;
+// UTF-8 bytes per chunk, below 1 MiB to leave room for the JSON wrapper.
+const SYNC_CHUNK_BYTES = 900_000;
+const utf8 = new TextEncoder();
+
+/** Mutations from `start`, up to SYNC_CHUNK of them and SYNC_CHUNK_BYTES; always at least one. */
+export function nextChunk(q: QueuedMutation[], start: number): QueuedMutation[] {
+	let end = start;
+	let bytes = 0;
+	while (end < q.length && end - start < SYNC_CHUNK) {
+		bytes += utf8.encode(JSON.stringify(q[end])).length + 1;
+		if (bytes > SYNC_CHUNK_BYTES && end > start) break;
+		end++;
+	}
+	return q.slice(start, end);
+}
 
 export type SyncSummary = { applied: number; skipped: number; dropped: number };
 
@@ -125,8 +142,9 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 	const q = getQueue(wid);
 	let applied = 0, skipped = 0, dropped = 0;
 	let retryReason = '';
-	for (let start = 0; start < q.length; start += SYNC_CHUNK) {
-		const chunk = q.slice(start, start + SYNC_CHUNK);
+	for (let start = 0; start < q.length; ) {
+		const chunk = nextChunk(q, start);
+		start += chunk.length;
 		const res = await apiFetch(`/api/weddings/${wid}/guests/sync`, {
 			method: 'POST',
 			body: JSON.stringify({ mutations: chunk })
@@ -137,7 +155,8 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 			// queue for good. Drop the chunk and say so.
 			// 403 means the queue belongs to another account (or lacks rights):
 			// never drop it silently; it must reach the owner-change prompt.
-			if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403 && res.status !== 429) {
+			// 413 is our chunking, not the edits: keep them for the next drain.
+			if (res.status >= 400 && res.status < 500 && ![401, 403, 413, 429].includes(res.status)) {
 				await dequeueByIds(wid, chunk.map((m) => m.mutationId));
 				addToast(`${chunk.length} offline edit${chunk.length === 1 ? '' : 's'} discarded: rejected by the server`, 'error');
 				continue;
