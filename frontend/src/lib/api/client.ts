@@ -99,7 +99,7 @@ export async function apiFetch(path: string, opts: RequestInit = {}): Promise<Re
 				...opts,
 				signal: opts.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 				headers: {
-					'Content-Type': 'application/json',
+					...(!isDelete ? { 'Content-Type': 'application/json' } : {}),
 					...opts.headers,
 					Authorization: `Bearer ${newToken}`
 				}
@@ -109,12 +109,16 @@ export async function apiFetch(path: string, opts: RequestInit = {}): Promise<Re
 	return res;
 }
 
+// A 5 MiB file on slow venue Wi-Fi needs longer than a JSON call.
+const UPLOAD_TIMEOUT_MS = 60_000;
+
 export async function uploadFile(file: File): Promise<{ url: string; filename: string }> {
 	const { accessToken } = getAuth();
 	const formData = new FormData();
 	formData.append('file', file);
 	let res = await fetch('/api/upload', {
 		method: 'POST',
+		signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
 		headers: {
 			Authorization: `Bearer ${accessToken}`
 		},
@@ -127,6 +131,7 @@ export async function uploadFile(file: File): Promise<{ url: string; filename: s
 			const { accessToken: newToken } = getAuth();
 			res = await fetch('/api/upload', {
 				method: 'POST',
+				signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
 				headers: {
 					Authorization: `Bearer ${newToken}`
 				},

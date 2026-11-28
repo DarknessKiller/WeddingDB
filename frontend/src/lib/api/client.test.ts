@@ -57,6 +57,18 @@ describe('apiFetch refresh recovery', () => {
 		expect(location.href).toBe('');
 	});
 
+	it('retries a DELETE without a JSON content type', async () => {
+		fetchMock
+			.mockResolvedValueOnce(res({}, 401))
+			.mockResolvedValueOnce(res(REFRESH_OK))
+			.mockResolvedValueOnce(res({}, 204));
+
+		const { apiFetch } = await import('./client');
+		await apiFetch('/api/guests/1', { method: 'DELETE' });
+
+		expect(fetchMock.mock.calls[2][1].headers).not.toHaveProperty('Content-Type');
+	});
+
 	it('keeps the session and throws a network error when the refresh cannot reach the server', async () => {
 		fetchMock.mockResolvedValueOnce(res({}, 401)).mockRejectedValueOnce(new TypeError('Failed to fetch'));
 
