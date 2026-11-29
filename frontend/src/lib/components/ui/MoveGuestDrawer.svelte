@@ -30,7 +30,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   const noTables = $derived(tables.length === 0);
 
-  onMount(() => registerEscape(onClose));
+  onMount(() => registerEscape(requestClose));
   let tableId = $state(untrack(() => guest.tableId != null ? String(guest.tableId) : (tables.length ? String(tables[0].id) : '')));
   let seatNum = $state(untrack(() => guest.seatNumber ?? 1));
   // Stops the auto-pick from overwriting a seat the user (or a resync) chose.
@@ -92,6 +92,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     return true;
   });
 
+  // Closing mid-save lets the save's success close a drawer opened afterwards.
+  function requestClose() {
+    if (!saving) onClose();
+  }
+
   function save() {
     if (!tableId || !rangeOk || saving) return;
     onSave(tableId, seatNum);
@@ -99,18 +104,18 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="drawer-overlay" onclick={onClose} role="presentation">
+<div class="drawer-overlay" onclick={requestClose} role="presentation">
   <div class="drawer-backdrop" aria-hidden="true"></div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title" onclick={(e) => e.stopPropagation()} use:trapFocus tabindex="-1">
-    <div class="drawer-pill flex sm:hidden" onclick={onClose} role="presentation">
+    <div class="drawer-pill flex sm:hidden" onclick={requestClose} role="presentation">
       <div class="drawer-pill-bar"></div>
     </div>
     <div class="drawer-header">
       <h2 id="drawer-title" class="drawer-title">Move Table</h2>
       <div class="drawer-actions">
-        <button onclick={onClose} class="drawer-icon-btn flex" aria-label="Close">
+        <button onclick={requestClose} disabled={saving} class="drawer-icon-btn flex disabled:opacity-50" aria-label="Close">
           <X class="w-5 h-5" />
         </button>
       </div>

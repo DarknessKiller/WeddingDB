@@ -90,6 +90,10 @@ import Users from 'lucide-svelte/icons/users';
   let importing = $state(false);
   // Declared before the weddingId subscription below: its callback runs at once.
   let importReadId = 0;
+  // Latest import run: an earlier run's cleanup must not clear the busy flag of
+  // the one that replaced it (a success resets `importing` so the modal can be
+  // reopened, and the reopened import reuses the same flag).
+  let importRun = 0;
 
   let wid = $state('');
 
@@ -99,10 +103,20 @@ import Users from 'lucide-svelte/icons/users';
       selectedIds = new Set();
       // Another wedding's parsed preview rows must not stay importable.
       importReadId++;
+      // The old import must not touch the flag of one started here.
+      importRun++;
+      importing = false;
       importPreview = [];
       importFile = null;
       importError = '';
       showImportModal = false;
+      // A delete confirmed after this switch would target the old wedding's guest.
+      showDeleteConfirm = false;
+      deleteTarget = null;
+      // The move drawer holds the old wedding's guest: saving it would write
+      // that guest id into the new wedding.
+      showMoveModal = false;
+      moveGuest = null;
     }
     wid = v;
   });
@@ -274,7 +288,6 @@ import Users from 'lucide-svelte/icons/users';
     } catch (e: any) {
       addToast(e.message ?? 'Delete failed', 'error');
     }
-    contextMenu = null;
   }
 
   function requestDelete(guest: Guest) {
@@ -287,10 +300,12 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   async function confirmDelete() {
-    if (!deleteTarget) return;
+    const target = deleteTarget;
+    if (!target) return;
     showDeleteConfirm = false;
-    await deleteGuest(deleteTarget);
-    deleteTarget = null;
+    await deleteGuest(target);
+    // A dialog reopened for the same guest while this ran must keep its target.
+    if (!showDeleteConfirm) deleteTarget = null;
   }
 
   async function unassignGuest(guest: Guest) {
@@ -301,21 +316,22 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   async function confirmUnassign() {
-    if (!unassignTarget) return;
+    const target = unassignTarget;
+    if (!target) return;
     showUnassignConfirm = false;
     // The dialog stays open across a wedding switch: the call belongs to the old one.
     const forWid = wid;
     try {
-      const status = await unassignSeat(forWid, unassignTarget.id);
+      const status = await unassignSeat(forWid, target.id);
       if (forWid !== wid) return;
       // A queued unassign is not on the server yet: do not claim it was applied.
-      if (status === 'queued') addToast(`${unassignTarget.name} unassign queued offline; not unassigned yet`, 'info');
-      else addToast(`${unassignTarget.name} unassigned from table`, 'success');
+      if (status === 'queued') addToast(`${target.name} unassign queued offline; not unassigned yet`, 'info');
+      else addToast(`${target.name} unassigned from table`, 'success');
     } catch (e: any) {
       if (forWid !== wid) return;
       addToast(e.message ?? 'Unassign failed', 'error');
     }
-    unassignTarget = null;
+    if (!showUnassignConfirm) unassignTarget = null;
   }
 
   function getMenuStyle(x: number, y: number): string {
@@ -360,7 +376,8 @@ import Users from 'lucide-svelte/icons/users';
       if (forWid !== wid) return;
       if (result === 'queued') addToast(`${guest.name} queued offline; not applied yet`, 'info');
       else addToast(`${guest.name} moved to table`, 'success');
-      showMoveModal = false;
+      // A drawer reopened for another guest meanwhile must stay open.
+      if (moveGuest === guest) showMoveModal = false;
     } catch (e: any) {
       addToast(e.message ?? 'Move failed', 'error');
     } finally {
@@ -425,9 +442,13 @@ import Users from 'lucide-svelte/icons/users';
     if (importPreview.length === 0) return;
     // A wid switch mid-import must not import this preview into another wedding.
     const forWid = wid;
+    // Which opening of the modal this import belongs to: a later open must not
+    // be closed by this import's success.
+    const readId = importReadId;
     // Snapshot: the file input stays usable, and a file picked while the requests
     // below are in flight must not change what this import sends.
     const preview = importPreview;
+    const run = ++importRun;
     importing = true;
     try {
       // Resolve against a fresh list: the layout's cached tables can be empty or
@@ -495,14 +516,20 @@ import Users from 'lucide-svelte/icons/users';
           }
           throw e;
         }
-        if (forWid !== wid) return;
+        if (forWid !== wid || run !== importRun) return;
         start += chunk.length;
       }
-      if (forWid !== wid) return;
+      if (forWid !== wid || run !== importRun) return;
       addToast(`Imported ${imported} guest(s)${imported === 0 ? ' (already-present rows skipped)' : ''}`, 'success');
-      showImportModal = false;
-      importPreview = [];
-      importFile = null;
+      // The modal may have been reopened (importReadId bumped) while this ran.
+      if (importReadId === readId) {
+        showImportModal = false;
+        // The modal is closed: nothing is left to block, and the reseed below
+        // must not leave a reopened modal frozen behind its busy flags.
+        if (run === importRun) importing = false;
+        importPreview = [];
+        importFile = null;
+      }
       // Do not wait for the SSE echo: reseed so tables and seating update even
       // when the stream is down. Queued edits must survive, as in the layout.
       try {
@@ -524,7 +551,7 @@ import Users from 'lucide-svelte/icons/users';
     } catch (e: any) {
       addToast(isNetworkError(e) ? 'Import timed out or the connection dropped; safe to retry — the rows carry ids' : e.message || 'Import failed', 'error');
     } finally {
-      importing = false;
+      if (run === importRun) importing = false;
     }
   }
 
@@ -546,7 +573,7 @@ import Users from 'lucide-svelte/icons/users';
 
   $effect(() => {
     if (!showImportModal) return;
-    return registerEscape(() => showImportModal = false);
+    return registerEscape(() => { if (!importing) showImportModal = false; });
   });
 
   function requestBulkDelete() {
@@ -1000,11 +1027,11 @@ import Users from 'lucide-svelte/icons/users';
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => showImportModal = false} role="presentation"></div>
+    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => { if (!importing) showImportModal = false; }} role="presentation"></div>
     <div use:trapFocus role="dialog" aria-modal="true" aria-label="Import guests from CSV" tabindex="-1" class="relative bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
       <div class="flex items-center justify-between p-5 border-b border-gray-100">
         <h3 class="font-bold text-gray-900">Import Guests from CSV</h3>
-        <button onclick={() => showImportModal = false} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors">
+        <button onclick={() => showImportModal = false} disabled={importing} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors disabled:opacity-50">
           <X class="w-4 h-4 text-gray-500" />
         </button>
       </div>
@@ -1075,8 +1102,8 @@ import Users from 'lucide-svelte/icons/users';
             <Upload class="w-4 h-4" /> Import {importPreview.length} Guests
           {/if}
         </button>
-        <button onclick={() => showImportModal = false}
-          class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors">
+        <button onclick={() => showImportModal = false} disabled={importing}
+          class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50">
           Cancel
         </button>
       </div>
