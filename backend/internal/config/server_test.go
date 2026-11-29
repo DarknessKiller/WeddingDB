@@ -3,10 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -191,5 +193,62 @@ func TestNewFuegoServer_TimeoutsForLongTransfers(t *testing.T) {
 	}
 	if s.ReadHeaderTimeout == 0 {
 		t.Error("ReadHeaderTimeout = 0, want non-zero (slowloris guard)")
+	}
+}
+
+// CORS used to be registered with fuego.Use, which only wraps registered
+// routes: OPTIONS got 405 with no CORS headers and raw Mux routes (uploads,
+// SSE, report) got none at all. As a global middleware it sees every request.
+func TestCORSPreflightAnsweredForFuegoAndRawMuxRoutes(t *testing.T) {
+	t.Setenv("CORS_ORIGIN", "https://app.example.com")
+
+	// Reserve a free port first so the test can dial without reading
+	// server state concurrently with Run.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	l.Close()
+
+	s := NewFuegoServer(Env{Port: port}, "test")
+	fuego.Get(s, "/ping", func(fuego.ContextNoBody) (string, error) { return "pong", nil })
+	s.Mux.HandleFunc("GET /uploads/{file}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	go func() { _ = s.Run() }()
+	t.Cleanup(func() { _ = s.Shutdown(t.Context()) })
+
+	addr := "127.0.0.1:" + port
+	for i := 0; ; i++ {
+		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if i > 300 {
+			t.Fatalf("server did not start: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	for _, path := range []string{"/ping", "/uploads/x.png"} {
+		req, err := http.NewRequest(http.MethodOptions, "http://"+addr+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "https://app.example.com")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNoContent {
+			t.Errorf("%s preflight status = %d, want 204", path, res.StatusCode)
+		}
+		if got := res.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+			t.Errorf("%s Access-Control-Allow-Origin = %q", path, got)
+		}
 	}
 }

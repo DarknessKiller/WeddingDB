@@ -112,7 +112,6 @@ func Init(env config.Env, version string) *App {
 	if tracingEnabled {
 		fuego.Use(server, tracing.Middleware)
 	}
-	fuego.Use(server, middleware.CORSMiddleware)
 
 	// Serve uploaded files (block directory listing)
 	server.Mux.HandleFunc("GET /uploads/{file}", func(w http.ResponseWriter, r *http.Request) {
