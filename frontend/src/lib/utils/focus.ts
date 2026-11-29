@@ -11,6 +11,8 @@ export function registerEscape(handler: () => void): () => void {
   escapeStack.push(token);
   function onKeydown(e: KeyboardEvent) {
     if (e.key !== 'Escape') return;
+    // An IME uses Escape to cancel its composition; that key is not ours.
+    if (e.isComposing || e.keyCode === 229) return;
     if (escapeStack[escapeStack.length - 1] !== token) return;
     // Capture phase + stopImmediatePropagation: the page's own Escape listeners
     // (window bubble) must not also close what is underneath this dialog.
