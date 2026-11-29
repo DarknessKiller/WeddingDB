@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type { Guest, BanquetTable, RSVPStatus } from '#lib/types/index.ts';
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
@@ -67,6 +68,10 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   }
 
   let dragY = $state(0);
+  let panelEl = $state<HTMLElement>();
+  let editBtnEl = $state<HTMLButtonElement>();
+  let checkInBtnEl = $state<HTMLButtonElement>();
+  let checkOutBtnEl = $state<HTMLButtonElement>();
   let dragging = $state(false);
   let pendingDrag = $state(false);
   let startY = $state(0);
@@ -211,10 +216,24 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     formStart = { ...form };
   });
 
+  // Leaving the form unmounts the focused Save button: focus the Edit button,
+  // which remounts with !editing, so Shift+Tab stays inside the trap.
+  async function exitEditing() {
+    editing = false;
+    await tick();
+    editBtnEl?.focus();
+  }
+
+  // A disabled or unmounted focused button drops focus to <body>, outside the trap.
+  function keepFocus() {
+    if (panelEl && !panelEl.contains(document.activeElement)) panelEl.focus();
+  }
+
   async function save() {
     triedSave = true;
     if (Object.keys(guestFormErrors(form)).length) return;
     saving = true;
+    let closed = false;
     try {
       const wid = get(weddingId);
       if (createMode) {
@@ -230,11 +249,12 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         if (status === 'queued') addToast(`${created.name} create queued offline; not saved yet`, 'info');
         else addToast(`${created.name} created`, 'success');
         onClose();
+        closed = true;
       } else {
         const patch = guestPatch(formBase ?? guest!, form);
         if (!Object.keys(patch).length) {
           // Nothing changed: no PUT and no GET, just leave edit mode.
-          editing = false;
+          await exitEditing();
           addToast('No changes', 'info');
           return;
         }
@@ -246,7 +266,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
             giftItem: updated.giftItem ?? '',
           });
         }
-        editing = false;
+        await exitEditing();
         if (status === 'queued') addToast('Guest update queued offline; not saved yet', 'info');
         else addToast('Guest updated', 'success');
         await refreshGuest();
@@ -255,6 +275,8 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
       addToast(e.message ?? 'Save failed', 'error');
     } finally {
       saving = false;
+      // The create path already closed the drawer: trapFocus restores its trigger.
+      if (!closed) keepFocus();
     }
   }
 
@@ -292,6 +314,9 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
       }
     } finally {
       checkingIn = false;
+      await tick();
+      if (checkOutBtnEl) checkOutBtnEl.focus();
+      else keepFocus();
     }
   }
 
@@ -310,6 +335,9 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
       addToast(e.message ?? 'Check-out failed', 'error');
     } finally {
       checkingOut = false;
+      await tick();
+      if (checkInBtnEl) checkInBtnEl.focus();
+      else keepFocus();
     }
   }
 
@@ -340,6 +368,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title" onclick={(e) => e.stopPropagation()}
+    bind:this={panelEl}
     use:trapFocus
     tabindex="-1"
     ontouchstart={onTouchStart}
@@ -354,9 +383,16 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     <div class="drawer-header">
       <h2 id="drawer-title" class="drawer-title">{createMode ? 'New Guest' : editing ? 'Edit Guest' : 'Guest Details'}</h2>
       <div class="drawer-actions">
-        <button onclick={() => editing = true} class="drawer-icon-btn flex" aria-label="Edit">
-          <Pencil class="w-5 h-5" />
-        </button>
+        {#if !editing}
+          <button onclick={async () => {
+            editing = true;
+            // The button unmounts; focus must not fall to <body> outside the trap.
+            await tick();
+            panelEl?.querySelector<HTMLInputElement>('.drawer-body input, .drawer-body textarea, .drawer-body select')?.focus();
+          }} bind:this={editBtnEl} class="drawer-icon-btn flex" aria-label="Edit">
+            <Pencil class="w-5 h-5" />
+          </button>
+        {/if}
         <button onclick={requestClose} class="drawer-icon-btn flex" aria-label="Close">
           <X class="w-5 h-5" />
         </button>
@@ -526,11 +562,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
         <div class="pt-1 pb-3 sm:pb-4">
           {#if localGuest.checkedIn}
-            <button onclick={handleCheckOut} disabled={checkingOut} class="w-full py-2.5 sm:py-3 bg-emerald-50 text-emerald-700 rounded-xl text-sm font-semibold border border-emerald-200 hover:bg-emerald-100 transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
+            <button onclick={handleCheckOut} disabled={checkingOut} bind:this={checkOutBtnEl} class="w-full py-2.5 sm:py-3 bg-emerald-50 text-emerald-700 rounded-xl text-sm font-semibold border border-emerald-200 hover:bg-emerald-100 transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
               <CheckCircle2 class="w-4 h-4" /> Checked In — Tap to Check Out
             </button>
           {:else}
-            <button onclick={() => showCheckInModal = true} class="w-full py-2.5 sm:py-3 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-2">
+            <button onclick={() => showCheckInModal = true} bind:this={checkInBtnEl} class="w-full py-2.5 sm:py-3 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-2">
               <UserCheck class="w-4 h-4" /> Check In
             </button>
           {/if}
