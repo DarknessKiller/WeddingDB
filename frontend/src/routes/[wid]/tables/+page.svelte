@@ -150,10 +150,22 @@ import Map from 'lucide-svelte/icons/map';
 
   let wid = $derived(page.params.wid ?? '');
 
+  // Seated pax per table from the SSE-backed guest list, so a seat move on
+  // another device updates the cards without a reload (same as the dashboard).
+  let livePax = $derived.by(() => {
+    const map: Record<string, number> = {};
+    for (const g of $guestList) if (g.tableId) map[g.tableId] = (map[g.tableId] ?? 0) + g.pax;
+    return map;
+  });
+  let guestListSeeded = $derived($guestList.length > 0);
+
   function getOcc(tableId: string): { occupied: number; percentage: number; highestSeat: number } {
     const occ = occupancy[tableId];
-    if (occ) return { ...occ, highestSeat: occ.highestSeat ?? 0 };
-    return { occupied: 0, percentage: 0, highestSeat: 0 };
+    const highestSeat = occ?.highestSeat ?? 0;
+    const capacity = occ?.capacity ?? 0;
+    // A cold or failed guest seed leaves the store empty: trust the snapshot.
+    const occupied = guestListSeeded ? (livePax[tableId] ?? 0) : (occ?.occupied ?? 0);
+    return { occupied, percentage: capacity > 0 ? Math.round((occupied / capacity) * 100) : 0, highestSeat };
   }
 
   function openCreate() {
