@@ -14,5 +14,6 @@ export async function exportAngpaoReport(weddingId: string, format: 'csv' | 'xls
 	a.href = url;
 	a.download = filename;
 	a.click();
-	URL.revokeObjectURL(url);
+	// Revoking at once cancels the download in Firefox and Safari.
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

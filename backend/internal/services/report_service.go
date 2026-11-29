@@ -100,7 +100,11 @@ func (s *ReportService) GenerateCSV(ctx context.Context, weddingID uuid.UUID) ([
 
 	// Data rows
 	for _, r := range rows {
-		w.Write([]string{csvSafe(r.GuestName), csvSafe(r.TableName), r.SeatStr, r.AngbaoStr, csvSafe(r.GiftItem), r.CheckedIn})
+		gift := r.GiftItem
+		if gift != "-" { // "-" is the no-gift placeholder, not user text
+			gift = csvSafe(gift)
+		}
+		w.Write([]string{csvSafe(r.GuestName), csvSafe(r.TableName), r.SeatStr, r.AngbaoStr, gift, r.CheckedIn})
 	}
 
 	// Blank row separator
@@ -230,7 +234,7 @@ func (s *ReportService) GenerateXLSX(ctx context.Context, weddingID uuid.UUID) (
 		} else {
 			f.SetCellValue(detailSheet, cellName(3, rowNum), "-")
 		}
-		if r.AngbaoAmt > 0 {
+		if r.AngbaoStr != "-" {
 			f.SetCellValue(detailSheet, cellName(4, rowNum), r.AngbaoAmt)
 			f.SetCellStyle(detailSheet, cellName(4, rowNum), cellName(4, rowNum), currencyStyle)
 		} else {
