@@ -36,6 +36,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     canUndo = false,
     canRedo = false,
     dirty = false,
+    saving = false,
     onUndo,
     onRedo,
     onSave,
@@ -61,6 +62,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     canUndo?: boolean;
     canRedo?: boolean;
     dirty?: boolean;
+    saving?: boolean;
     onUndo?: () => void;
     onRedo?: () => void;
     onSave: () => void;
@@ -105,15 +107,6 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     });
   }
 
-  let saving = $state(false);
-  async function handleSave() {
-    saving = true;
-    try {
-      await onSave();
-    } finally {
-      saving = false;
-    }
-  }
 </script>
 
 <div class="flex flex-wrap items-center gap-2 px-3 py-2 bg-white border-b border-gray-200 text-xs">
@@ -121,7 +114,8 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
   {#each (['stage', 'dj_counter', 'entrance', 'tv', 'walkway', 'box'] as ElementType[]) as type}
     <button
       onclick={() => addElement(type)}
-      class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors"
+      disabled={saving}
+      class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
     >
       {type === 'dj_counter' ? 'DJ' : type.charAt(0).toUpperCase() + type.slice(1)}
     </button>
@@ -130,7 +124,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
   <div class="flex items-center gap-1">
     <button
       onclick={() => onUndo?.()}
-      disabled={!canUndo}
+      disabled={!canUndo || saving}
       class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
       title="Undo (Ctrl+Z)"
       aria-label="Undo"
@@ -139,7 +133,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     </button>
     <button
       onclick={() => onRedo?.()}
-      disabled={!canRedo}
+      disabled={!canRedo || saving}
       class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
       title="Redo (Ctrl+Shift+Z)"
       aria-label="Redo"
@@ -151,7 +145,8 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
   {#if elementCount > 0}
     <button
       onclick={() => onDelete(selectedId!)}
-      class="px-2 py-1 border border-red-200 text-red rounded-lg hover:bg-red-50 font-medium transition-colors flex items-center gap-1"
+      disabled={saving}
+      class="px-2 py-1 border border-red-200 text-red rounded-lg hover:bg-red-50 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
     >
       <Trash2 class="w-3 h-3" /> Delete{elementCount > 1 ? ` (${elementCount})` : ''}
     </button>
@@ -161,14 +156,16 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     <div class="flex items-center gap-1">
       <button
         onclick={() => onReorder?.('front')}
-        class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1"
+        disabled={saving}
+        class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
         title="Bring to front"
       >
         <ChevronsUp class="w-3 h-3" /> Front
       </button>
       <button
         onclick={() => onReorder?.('back')}
-        class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1"
+        disabled={saving}
+        class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
         title="Send to back"
       >
         <ChevronsDown class="w-3 h-3" /> Back
@@ -179,28 +176,28 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
   {#if selectedCount > 1}
     <div class="flex items-center gap-0.5" role="group" aria-label="Align and distribute">
       <span class="text-gray-500 mr-1">{selectedCount} selected</span>
-      <button onclick={() => onAlign?.('left')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Align left" aria-label="Align left">
+      <button disabled={saving} onclick={() => onAlign?.('left')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Align left" aria-label="Align left">
         <AlignStartVertical class="w-3.5 h-3.5" />
       </button>
-      <button onclick={() => onAlign?.('centerX')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Align centres horizontally" aria-label="Align centres horizontally">
+      <button disabled={saving} onclick={() => onAlign?.('centerX')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Align centres horizontally" aria-label="Align centres horizontally">
         <AlignCenterVertical class="w-3.5 h-3.5" />
       </button>
-      <button onclick={() => onAlign?.('right')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Align right" aria-label="Align right">
+      <button disabled={saving} onclick={() => onAlign?.('right')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Align right" aria-label="Align right">
         <AlignEndVertical class="w-3.5 h-3.5" />
       </button>
-      <button onclick={() => onAlign?.('top')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Align top" aria-label="Align top">
+      <button disabled={saving} onclick={() => onAlign?.('top')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Align top" aria-label="Align top">
         <AlignStartHorizontal class="w-3.5 h-3.5" />
       </button>
-      <button onclick={() => onAlign?.('middle')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Align centres vertically" aria-label="Align centres vertically">
+      <button disabled={saving} onclick={() => onAlign?.('middle')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Align centres vertically" aria-label="Align centres vertically">
         <AlignCenterHorizontal class="w-3.5 h-3.5" />
       </button>
-      <button onclick={() => onAlign?.('bottom')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Align bottom" aria-label="Align bottom">
+      <button disabled={saving} onclick={() => onAlign?.('bottom')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Align bottom" aria-label="Align bottom">
         <AlignEndHorizontal class="w-3.5 h-3.5" />
       </button>
-      <button onclick={() => onAlign?.('distX')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Distribute horizontally" aria-label="Distribute horizontally">
+      <button disabled={saving} onclick={() => onAlign?.('distX')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Distribute horizontally" aria-label="Distribute horizontally">
         <AlignHorizontalDistributeCenter class="w-3.5 h-3.5" />
       </button>
-      <button onclick={() => onAlign?.('distY')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors" title="Distribute vertically" aria-label="Distribute vertically">
+      <button disabled={saving} onclick={() => onAlign?.('distY')} class="p-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title="Distribute vertically" aria-label="Distribute vertically">
         <AlignVerticalDistributeCenter class="w-3.5 h-3.5" />
       </button>
     </div>
@@ -227,6 +224,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
         e.currentTarget.value = String(v);
         onWidthChange(v);
       }}
+      disabled={saving}
       class="w-16 px-1.5 py-1 border border-gray-200 rounded-lg text-center"
       min={HALL_MIN}
       max={HALL_MAX}
@@ -241,6 +239,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
         e.currentTarget.value = String(v);
         onHeightChange(v);
       }}
+      disabled={saving}
       class="w-16 px-1.5 py-1 border border-gray-200 rounded-lg text-center"
       min={HALL_MIN}
       max={HALL_MAX}
@@ -254,7 +253,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
   {/if}
 
   <button
-    onclick={handleSave}
+    onclick={onSave}
     disabled={saving || !dirty}
     class="px-3 py-1.5 bg-red text-white rounded-lg font-semibold hover:bg-red-light transition-colors disabled:opacity-50 flex items-center gap-1"
   >
@@ -279,7 +278,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     <div class="flex items-center gap-1">
       <RotateCw class="w-3 h-3 text-gray-500" />
       <label for="sel-degree" class="text-gray-500">°</label>
-      <input
+      <input disabled={saving}
         id="sel-degree"
         type="number"
         value={selectedItem.degree ?? 0}
@@ -296,7 +295,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <div class="flex items-center gap-1">
         <Maximize2 class="w-3 h-3 text-gray-500" />
         <label for="sel-w" class="text-gray-500">W</label>
-        <input
+        <input disabled={saving}
           id="sel-w"
           type="number"
           value={selectedItem.width ?? 10}
@@ -311,7 +310,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
           max={ELEMENT_MAX}
         />
         <label for="sel-h" class="text-gray-500 ml-1">H</label>
-        <input
+        <input disabled={saving}
           id="sel-h"
           type="number"
           value={selectedItem.height ?? 10}
@@ -329,7 +328,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <!-- Label -->
       <div class="flex items-center gap-1">
         <label for="sel-name" class="text-gray-500">Name</label>
-        <input
+        <input disabled={saving}
           id="sel-name"
           type="text"
           value={selectedItem.name ?? ''}
@@ -341,7 +340,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <!-- Fill Color -->
       <div class="flex items-center gap-1">
         <label for="sel-color" class="text-gray-500">Fill</label>
-        <input
+        <input disabled={saving}
           id="sel-color"
           type="color"
           value={selectedItem.color || '#6B7280'}
@@ -352,7 +351,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <!-- Stroke Color -->
       <div class="flex items-center gap-1">
         <label for="sel-stroke" class="text-gray-500">Outline</label>
-        <input
+        <input disabled={saving}
           id="sel-stroke"
           type="color"
           value={selectedItem.strokeColor || '#9CA3AF'}
@@ -363,7 +362,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <!-- Text Color -->
       <div class="flex items-center gap-1">
         <label for="sel-text-color" class="text-gray-500">Text</label>
-        <input
+        <input disabled={saving}
           id="sel-text-color"
           type="color"
           value={selectedItem.textColor || '#374151'}
@@ -374,7 +373,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <!-- Opacity -->
       <div class="flex items-center gap-1">
         <label for="sel-opacity" class="text-gray-500">α</label>
-        <input
+        <input disabled={saving}
           id="sel-opacity"
           type="range"
           min="0"
@@ -392,7 +391,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     {#if selectedItem.kind === 'table'}
       <div class="flex items-center gap-1">
         <label for="sel-cap" class="text-gray-500">Seats</label>
-        <input
+        <input disabled={saving}
           id="sel-cap"
           type="number"
           value={selectedItem.capacity ?? 10}
@@ -409,7 +408,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       </div>
       <div class="flex items-center gap-1">
         <label for="sel-vip" class="text-gray-500">VIP</label>
-        <input
+        <input disabled={saving}
           id="sel-vip"
           type="checkbox"
           checked={selectedItem.isVip ?? false}

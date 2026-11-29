@@ -95,6 +95,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   let snapEnabled = $state(true);
   let transformerEl = $state<any>(null);
   let nodeRefs = $state<Record<string, any>>({});
+  // True while a save is in flight: the parent may leave edit mode as it lands,
+  // so every edit mutation is refused until it returns.
+  let saving = $state(false);
 
   function getTransformerNode() {
     return transformerEl?.node ?? transformerEl?.getNode?.() ?? transformerEl;
@@ -148,13 +151,13 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function undo() {
-    if (historyIndex <= 0) return;
+    if (saving || historyIndex <= 0) return;
     historyIndex--;
     restore(history[historyIndex]);
   }
 
   function redo() {
-    if (historyIndex >= history.length - 1) return;
+    if (saving || historyIndex >= history.length - 1) return;
     historyIndex++;
     restore(history[historyIndex]);
   }
@@ -411,6 +414,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleDragStart(id: string, e: any) {
+    if (saving) return;
     dragStart = { id, x: e.target.x(), y: e.target.y() };
     dragCancelled = false;
     // Whichever node you drag becomes the selection, so the transformer tracks it.
@@ -463,7 +467,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   type AlignOp = 'left' | 'centerX' | 'right' | 'top' | 'middle' | 'bottom' | 'distX' | 'distY';
 
   function alignSelection(op: AlignOp) {
-    if (selectedIds.length < 2) return;
+    if (saving || selectedIds.length < 2) return;
 
     const items = selectedIds.flatMap((id) => {
       const t = editTables.find((x) => x.id === id);
@@ -585,6 +589,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleDragEnd(id: string, e: any) {
+    if (saving) return;
     if (dragCancelled) {
       dragCancelled = false;
       dragStart = null;
@@ -644,6 +649,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleTransformEnd(id: string, e: any) {
+    if (saving) return;
     const node = e.target;
     const rotation = node.rotation();
     const idx = editTables.findIndex((t) => t.id === id);
@@ -675,6 +681,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleAddElement(el: HallElement) {
+    if (saving) return;
     // Mirror of the backend's MaxLayoutElements: a save over the cap is rejected.
     if (editElements.length >= LIMITS.maxLayoutElements) {
       addToast(`A layout holds at most ${LIMITS.maxLayoutElements} elements`, 'error');
@@ -685,7 +692,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleUpdateSelected(props: Record<string, any>) {
-    if (!selectedId) return;
+    if (saving || !selectedId) return;
     const tidx = editTables.findIndex((t) => t.id === selectedId);
     if (tidx >= 0) {
       editTables[tidx] = { ...editTables[tidx], ...props };
@@ -702,6 +709,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleDeleteSelected(id: string) {
+    if (saving) return;
     const ids = selectedIds.includes(id) ? selectedIds : [id];
     editElements = editElements.filter((el) => !ids.includes(el.id));
     selectedIds = selectedIds.filter((sid) => !ids.includes(sid));
@@ -709,7 +717,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleReorder(dir: 'front' | 'back') {
-    if (!selectedId) return;
+    if (saving || !selectedId) return;
     const edge = editElements[dir === 'front' ? editElements.length - 1 : 0];
     const ordered = reorderElements(editElements, selectedId, dir);
     if (ordered === editElements) return;
@@ -726,7 +734,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function nudgeSelected(dx: number, dy: number) {
-    if (!selectedIds.length) return;
+    if (saving || !selectedIds.length) return;
     // Snapping each member of a group separately would eat the spacing between them.
     const snap = selectedIds.length === 1 ? snapGrid : (v: number) => v;
     const clamp = (v: number) => Math.max(0, Math.min(100, snap(v)));
@@ -799,6 +807,16 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   async function handleSave() {
+    if (saving) return;
+    saving = true;
+    try {
+      await saveNow();
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function saveNow() {
     let elements = editElements;
     let width = editHallWidth;
     let height = editHallHeight;
@@ -853,6 +871,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     canUndo={canUndo}
     canRedo={canRedo}
     dirty={dirty}
+    saving={saving}
     onUndo={undo}
     onRedo={redo}
     onSave={handleSave}
@@ -863,8 +882,8 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     onAlign={alignSelection}
     onAddElement={handleAddElement}
     onUpdateSelected={handleUpdateSelected}
-    onWidthChange={(w) => { editHallWidth = w; commit(); }}
-    onHeightChange={(h) => { editHallHeight = h; commit(); }}
+    onWidthChange={(w) => { if (saving) return; editHallWidth = w; commit(); }}
+    onHeightChange={(h) => { if (saving) return; editHallHeight = h; commit(); }}
     onSnapToggle={() => snapEnabled = !snapEnabled}
     onReorder={handleReorder}
   />
@@ -962,7 +981,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
               hallWidth={displayHallWidth}
               hallHeight={displayHallHeight}
               dark={dark}
-              mode={mode}
+              mode={saving ? 'view' : mode}
               isSelected={mode === 'edit' && selectedIds.includes(el.id)}
             onrefready={(node: any) => { nodeRefs[el.id] = node; }}
               ondragstart={(e: any) => handleDragStart(el.id, e)}
@@ -981,7 +1000,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
               dark={dark}
               hallWidth={displayHallWidth}
               hallHeight={displayHallHeight}
-              mode={mode}
+              mode={saving ? 'view' : mode}
               onrefready={(node: any) => {
                 nodeRefs[t.id] = node;
               }}
@@ -997,7 +1016,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
               ontransformend={(e: any) => handleTransformEnd(t.id, e)}
             />
           {/each}
-          {#if KTransformer && mode === 'edit'}
+          {#if KTransformer && mode === 'edit' && !saving}
             <KTransformer
               bind:this={transformerEl}
               rotateEnabled={true}
