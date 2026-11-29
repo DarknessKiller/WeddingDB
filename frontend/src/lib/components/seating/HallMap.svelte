@@ -767,10 +767,19 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
       el.tagName === 'SELECT' || el.isContentEditable;
   }
 
+  // Keyboard selection: [ and ] walk the hall's tables and elements, so the map
+  // is usable without a pointer.
+  function cycleSelection(step: number) {
+    const ids = [...displayTables.map((t) => t.id), ...displayElements.map((el) => el.id)];
+    if (!ids.length) return;
+    const current = selectedId ? ids.indexOf(selectedId) : -1;
+    selectedIds = [ids[(current + step + ids.length) % ids.length]];
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     // A dialog or drawer owns the keyboard while open: deleting elements behind
     // it would hit something the user cannot see.
-    if (mode !== 'edit' || isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
+    if (mode !== 'edit' || saving || isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
@@ -785,6 +794,11 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     if (e.key === 'Escape') {
       if (dragStart) cancelDrag();
       else selectedIds = [];
+      return;
+    }
+    if (e.key === '[' || e.key === ']') {
+      e.preventDefault();
+      cycleSelection(e.key === '[' ? -1 : 1);
       return;
     }
     if (!selectedId) return;
@@ -891,13 +905,20 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
 
 <svelte:window onkeydown={handleKeydown}></svelte:window>
 
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -- a canvas app: the map itself takes focus for [ / ] selection -->
 <div
   bind:this={containerEl}
   class="relative flex-1 z-10 overflow-hidden select-none {dark ? 'bg-gray-950' : ''}"
   style="touch-action: none;"
   role="application"
   aria-label="Banquet hall seating map"
+  tabindex="0"
 >
+  <span class="sr-only" role="status">
+    {selectedItem
+      ? `Selected ${selectedItem.kind === 'table' ? selectedItem.name : selectedItem.type}`
+      : 'Nothing selected'}
+  </span>
   <!-- Zoom controls -->
   <div class="absolute top-3 right-3 sm:top-4 sm:right-4 z-40 flex flex-col gap-1.5" style="position: absolute !important;">
     <button onclick={() => zoomAt(zoom + 0.15, stageW / 2, stageH / 2)} class="w-8 h-8 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Zoom in">
