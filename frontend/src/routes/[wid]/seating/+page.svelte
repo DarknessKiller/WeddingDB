@@ -267,7 +267,6 @@ import Pencil from 'lucide-svelte/icons/pencil';
         knownElementIds,
       });
       addToast('Layout saved', 'success');
-      editMode = false;
       // Guests bulk move and the drawer read $weddingTables: publish the saved
       // capacities or they validate against the old numbers. The save already
       // landed, so a failed reload must not report the save as failed.
@@ -276,6 +275,8 @@ import Pencil from 'lucide-svelte/icons/pencil';
       } catch {
         addToast('Layout saved; table list will refresh on the next load', 'info');
       }
+      // After the reload: leaving edit mode first shows the stale layout.
+      editMode = false;
     } catch (e: any) {
       addToast(e.message ?? 'Save failed', 'error');
     }

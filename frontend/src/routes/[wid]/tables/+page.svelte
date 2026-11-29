@@ -347,13 +347,14 @@ import Map from 'lucide-svelte/icons/map';
       return;
     }
     addToast('Layout saved', 'success');
-    editMode = false;
     // The layout is already saved: a refresh failure must not read as a failed save.
     try {
       await loadData();
     } catch (e: any) {
       addToast('Layout saved; refresh failed', 'error');
     }
+    // After the reload: leaving edit mode first shows the stale layout.
+    editMode = false;
   }
 
   function handleCancelEdit() {
