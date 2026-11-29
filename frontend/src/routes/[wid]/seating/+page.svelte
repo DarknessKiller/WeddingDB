@@ -533,6 +533,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
             </div>
           </div>
         </div>
+        <button onclick={closePanel} aria-label="Close panel" class="ml-auto -mr-2 min-w-11 min-h-11 flex items-center justify-center rounded-lg hover:bg-gray-100 text-gray-500 hover:text-gray-600 transition-colors">
+          <X class="w-5 h-5" />
+        </button>
       </div>
 
       <!-- Occupancy -->
