@@ -184,11 +184,14 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   // Reset the form when the drawer switches guest or enters edit mode. An SSE
   // upsert replaces the guest object mid-edit, and that must not wipe typed fields.
+  // formBase is what the form started from, so a save patches only what this user edited.
   let formKey: { id: string | undefined; editing: boolean } | undefined;
+  let formBase: Guest | undefined;
   $effect(() => {
     if (!guest) return;
     if (formKey?.id === guest.id && formKey.editing === editing) return;
     formKey = { id: guest.id, editing };
+    formBase = { ...guest };
     triedSave = false;
     form.name = guest.name;
     form.email = guest.email ?? '';
@@ -217,7 +220,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         addToast(`${created.name} created`, 'success');
         onClose();
       } else {
-        const updated = await updateGuest(wid, guest!.id, guestPatch(guest!, form));
+        const updated = await updateGuest(wid, guest!.id, guestPatch(formBase ?? guest!, form));
         // updateGuest already wrote the row to the store, which refreshes `guest`.
         if (updated) {
           Object.assign(form, {

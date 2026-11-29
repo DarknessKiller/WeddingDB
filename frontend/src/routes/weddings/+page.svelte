@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { goto } from '$app/navigation';
   import { addToast, getAuth, setAuth } from '#lib/stores/index.ts';
+  import { clearGuestCaches } from '#lib/stores/guestEvents.ts';
   import { weddingId, setWeddingId } from '#lib/stores/weddingId.ts';
   import { listWeddings, createWedding, updateWedding, deleteWedding, type Wedding } from '#lib/api/weddings.ts';
   import Plus from 'lucide-svelte/icons/plus';
@@ -120,6 +121,8 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
     try {
       await deleteWedding(w.id);
       weddings = weddings.filter(x => x.id !== w.id);
+      // The remembered wedding is gone: reopening it would 404 every load.
+      if (w.id === currentWeddingId) { setWeddingId(''); clearGuestCaches(); }
       addToast(`${w.name} deleted`, 'info');
     } catch (e: any) { addToast(e.message ?? 'Delete failed', 'error'); }
   }
