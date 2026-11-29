@@ -139,14 +139,22 @@ func (r *GuestRepo) Update(ctx context.Context, g *models.GuestRecord) error {
 }
 
 // Delete removes the guest and records a tombstone at at. Call it inside the
-// delete transaction so the row and its tombstone commit together.
+// delete transaction so the row and its tombstone commit together. An existing
+// tombstone on the id keeps its wedding and its delete time: guest ids are
+// global, so a delete here must not move another wedding's tombstone and lose
+// that wedding's pending offline create.
 func (r *GuestRepo) Delete(ctx context.Context, id, weddingID uuid.UUID, at time.Time) error {
 	db := r.db.WithContext(ctx)
 	if err := db.Where("id = ? AND wedding_id = ?", id, weddingID).Delete(&models.GuestRecord{}).Error; err != nil {
 		return err
 	}
-	return db.Clauses(clause.OnConflict{UpdateAll: true}).
-		Create(&models.GuestTombstone{GuestID: id, WeddingID: weddingID, DeletedAt: at}).Error
+	return db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "guest_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"deleted_at"}),
+		Where: clause.Where{Exprs: []clause.Expression{
+			clause.Expr{SQL: "guest_tombstones.wedding_id = excluded.wedding_id"},
+		}},
+	}).Create(&models.GuestTombstone{GuestID: id, WeddingID: weddingID, DeletedAt: at}).Error
 }
 
 // DeletedAt returns when the guest was deleted, or gorm.ErrRecordNotFound when
