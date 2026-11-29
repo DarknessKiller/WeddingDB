@@ -4,6 +4,7 @@
   import { weddingId, setWeddingId } from '#lib/stores/weddingId.ts';
   import { get } from 'svelte/store';
   import { LIMITS } from '#lib/utils/limits.ts';
+  import { parseWeddingDate } from '#lib/utils/date.ts';
   import { claimQueues } from '#lib/offline/queue.ts';
   import Eye from 'lucide-svelte/icons/eye';
 import EyeOff from 'lucide-svelte/icons/eye-off';
@@ -277,7 +278,7 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
                 </div>
                 <div class="wedding-info">
                   <div class="wedding-name">{w.name}</div>
-                  <div class="wedding-date">{w.date ? new Date(w.date).toLocaleDateString() : 'No date'}</div>
+                  <div class="wedding-date">{parseWeddingDate(w.date)?.toLocaleDateString() ?? 'No date'}</div>
                 </div>
                 <ChevronRight class="wedding-chevron" />
               </button>

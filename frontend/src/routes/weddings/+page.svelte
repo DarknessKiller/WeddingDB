@@ -17,6 +17,7 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
   import dayjs from 'dayjs';
   import { LIMITS } from '#lib/utils/limits.ts';
   import { validateToken } from '#lib/utils/auth.ts';
+  import { parseWeddingDate } from '#lib/utils/date.ts';
   import { apiFetch } from '#lib/api/client.ts';
 
   let weddings = $state<Wedding[]>([]);
@@ -198,7 +199,7 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
                 </div>
                 <div class="flex-1 min-w-0">
                   <div class="font-semibold text-gray-900 text-sm">{w.name}</div>
-                  <div class="text-xs text-gray-500">{w.date ? new Date(w.date).toLocaleDateString() : 'No date'}</div>
+                  <div class="text-xs text-gray-500">{parseWeddingDate(w.date)?.toLocaleDateString() ?? 'No date'}</div>
                 </div>
                 {#if selecting === w.id}
                   <div class="w-4 h-4 border-2 border-deep-red/30 border-t-deep-red rounded-full animate-spin"></div>

@@ -89,11 +89,24 @@ import Users from 'lucide-svelte/icons/users';
   let importPreview = $state<GuestImportData[]>([]);
   let importError = $state('');
   let importing = $state(false);
+  // Declared before the weddingId subscription below: its callback runs at once.
+  let importReadId = 0;
 
   let wid = $state('');
 
   // Another wedding's guest ids must not stay selected for bulk delete or move.
-  const unsubscribeWedding = weddingId.subscribe(v => { if (v !== wid) selectedIds = new Set(); wid = v; });
+  const unsubscribeWedding = weddingId.subscribe(v => {
+    if (v !== wid) {
+      selectedIds = new Set();
+      // Another wedding's parsed preview rows must not stay importable.
+      importReadId++;
+      importPreview = [];
+      importFile = null;
+      importError = '';
+      showImportModal = false;
+    }
+    wid = v;
+  });
   onDestroy(unsubscribeWedding);
 
   // A guest deleted on another device leaves the store; drop it from the selection
@@ -287,12 +300,16 @@ import Users from 'lucide-svelte/icons/users';
   async function confirmUnassign() {
     if (!unassignTarget) return;
     showUnassignConfirm = false;
+    // The dialog stays open across a wedding switch: the call belongs to the old one.
+    const forWid = wid;
     try {
-      const status = await unassignSeat(wid, unassignTarget.id);
+      const status = await unassignSeat(forWid, unassignTarget.id);
+      if (forWid !== wid) return;
       // A queued unassign is not on the server yet: do not claim it was applied.
       if (status === 'queued') addToast(`${unassignTarget.name} unassign queued offline; not unassigned yet`, 'info');
       else addToast(`${unassignTarget.name} unassigned from table`, 'success');
     } catch (e: any) {
+      if (forWid !== wid) return;
       addToast(e.message ?? 'Unassign failed', 'error');
     }
     unassignTarget = null;
@@ -307,10 +324,13 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   async function openMoveTable(guest: Guest) {
+    const forWid = wid;
     moveGuest = guest;
     contextMenu = null;
     try {
-      moveTables = await listTables(wid);
+      const loaded = await listTables(forWid);
+      if (forWid !== wid) return;
+      moveTables = loaded;
     } catch (e: any) {
       addToast(e.message ?? 'Failed to load tables', 'error');
       return;
@@ -320,6 +340,7 @@ import Users from 'lucide-svelte/icons/users';
 
   async function confirmMoveTable(tableId: string, seatNum: number) {
     if (!moveGuest) return;
+    const forWid = wid;
     // Capture the guest: closing the drawer clears moveGuest while the request runs.
     const guest = moveGuest;
     const target = moveTables.find(t => String(t.id) === tableId);
@@ -330,8 +351,9 @@ import Users from 'lucide-svelte/icons/users';
     }
     moveSaving = true;
     try {
-      const result = await assignSeat(wid, guest.id, tableId, seatNum);
+      const result = await assignSeat(forWid, guest.id, tableId, seatNum);
       // SSE will update the store automatically.
+      if (forWid !== wid) return;
       if (result === 'queued') addToast(`${guest.name} queued offline; not applied yet`, 'info');
       else addToast(`${guest.name} moved to table`, 'success');
       showMoveModal = false;
@@ -354,8 +376,6 @@ import Users from 'lucide-svelte/icons/users';
   function parseCSV(text: string): { guests: CsvGuestRow[]; dropped: number } {
     return csvToGuests(parseCsv(text));
   }
-
-  let importReadId = 0;
 
   function hasQueuedEdits(w: string): boolean {
     return getQueue(w).length > 0;
@@ -399,33 +419,51 @@ import Users from 'lucide-svelte/icons/users';
 
   async function handleImport() {
     if (importPreview.length === 0) return;
+    // A wid switch mid-import must not import this preview into another wedding.
+    const forWid = wid;
     importing = true;
     try {
       // Resolve against a fresh list: the layout's cached tables can be empty or
       // stale, and resolving against them would silently drop every seat.
       let currentTables: BanquetTable[];
       try {
-        currentTables = await listTables(wid);
+        currentTables = await listTables(forWid);
       } catch {
         addToast('Could not load tables; import cancelled so seating is not lost', 'error');
         return;
       }
+      if (forWid !== wid) return;
       // Resolve table names to IDs
       // The store can be empty because its own load failed; the server would then
-      // reject the whole import. Fetch a fresh list for the headcount.
+      // reject the whole import. Fetch an unshared fresh list for the headcount.
       let headcountGuests = allGuests;
       try {
-        headcountGuests = (await fetchAllGuests(wid)).map(toGuest);
+        const freshRows = (await fetchAllGuests(forWid, { shared: false })).map(toGuest);
+        // A queued edit can be ahead of the server (unassign, delete, move). Keep
+        // both the server row and the optimistic row for a queued guest: seats and
+        // headcount may overcount, which leaves a CSV row unseated instead of
+        // failing the whole import, but they never undercount.
+        const queuedGuestIds = new Set(getQueue(forWid).map((m) => m.guestId));
+        headcountGuests = [...freshRows, ...allGuests.filter((g) => queuedGuestIds.has(g.id))];
       } catch {
         addToast('Could not load current guests; import cancelled so seating is not lost', 'error');
         return;
       }
+      if (forWid !== wid) return;
       const existingPax = Object.fromEntries(currentTables.map(t => [t.id, tableHeadcount(headcountGuests, t.id)]));
-      const { rows: resolved, unresolved } = resolveImportTables(importPreview, currentTables, existingPax);
+      // Seats already held by guests on a table block a CSV row reusing them.
+      const existingSeats: Record<string, Set<number>> = {};
+      for (const g of headcountGuests) {
+        if (!g.tableId || g.seatNumber == null) continue;
+        const seats = existingSeats[g.tableId] ?? new Set<number>();
+        for (let i = 0; i < g.pax; i++) seats.add(g.seatNumber + i);
+        existingSeats[g.tableId] = seats;
+      }
+      const { rows: resolved, unresolved } = resolveImportTables(importPreview, currentTables, existingPax, existingSeats);
       if (unresolved > 0) {
         addToast(`${unresolved} row(s) kept unseated: table name missing or not found, seat already taken, or table capacity exceeded`, 'error');
       }
-      const result = await bulkImportGuests(wid, resolved.map(g => ({
+      const result = await bulkImportGuests(forWid, resolved.map(g => ({
         id: g.id,
         name: g.name,
         email: g.email,
@@ -437,6 +475,7 @@ import Users from 'lucide-svelte/icons/users';
         tableId: g.tableId,
         seatNum: g.seat,
       })));
+      if (forWid !== wid) return;
       addToast(`Imported ${result.imported} guest(s)${result.imported === 0 ? ' (already-present rows skipped)' : ''}`, 'success');
       showImportModal = false;
       importPreview = [];
@@ -447,14 +486,15 @@ import Users from 'lucide-svelte/icons/users';
         // Mirror the layout: drain queued edits before reseeding. A drain that
         // leaves retryable mutations queued must not lose their optimistic
         // values, so keep the current list and tell the user.
-        if (hasQueuedEdits(wid)) {
-          await syncQueue(wid);
-          if (hasQueuedEdits(wid)) {
+        if (hasQueuedEdits(forWid)) {
+          await syncQueue(forWid);
+          if (forWid !== wid) return;
+          if (hasQueuedEdits(forWid)) {
             addToast('Imported guests; the list refreshes after queued edits sync', 'error');
             return;
           }
         }
-        await refreshGuests(async () => (await fetchAllGuests(wid)).map(toGuest), wid);
+        await refreshGuests(async () => (await fetchAllGuests(forWid)).map(toGuest), forWid);
       } catch {
         addToast('Imported guests; the list refreshes after queued edits sync', 'error');
       }
@@ -497,15 +537,19 @@ import Users from 'lucide-svelte/icons/users';
 
   async function bulkDelete() {
     if (selectedIds.size === 0) return;
+    // Every call and every selection write belongs to the wedding the delete started in.
+    const forWid = wid;
     const ids = [...selectedIds];
     // Offline every delete only queues: one queue write and one toast for the
     // batch, instead of 300 of each.
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       try {
-        const queued = await queueDeleteGuests(wid, ids);
+        const queued = await queueDeleteGuests(forWid, ids);
+        if (forWid !== wid) return;
         addToast(`${queued} delete${queued === 1 ? '' : 's'} queued offline, not deleted yet`, 'info');
         selectedIds = new Set();
       } catch (e: any) {
+        if (forWid !== wid) return;
         // The batch was refused (full queue): keep the selection so it can retry.
         addToast(e.message ?? 'Delete failed', 'error');
       }
@@ -520,7 +564,8 @@ import Users from 'lucide-svelte/icons/users';
     for (let i = 0; i < ids.length; i += BULK_DELETE_BATCH) {
       const batch = ids.slice(i, i + BULK_DELETE_BATCH);
       // allSettled: one refused guest must not hide the ones that did delete.
-      const results = await Promise.allSettled(batch.map(id => apiDeleteGuest(wid, id)));
+      const results = await Promise.allSettled(batch.map(id => apiDeleteGuest(forWid, id)));
+      if (forWid !== wid) return;
       results.forEach((r, j) => {
         if (r.status === 'rejected') { failedIds.push(batch[j]); reason ??= r.reason; }
         else if (r.value === 'queued') queued++;
@@ -573,6 +618,8 @@ import Users from 'lucide-svelte/icons/users';
 
   async function confirmBulkMove() {
     if (!bulkMoveTableId || selectedIds.size === 0) return;
+    // Every call targets the wedding the batch was built from.
+    const forWid = wid;
     // Clearing the number input leaves this null/undefined: seat 0 would unassign
     // the batch before the first assignSeat failed.
     if (!Number.isInteger(bulkMoveSeatStart) || bulkMoveSeatStart < 1) {
@@ -617,15 +664,16 @@ import Users from 'lucide-svelte/icons/users';
       // bulkOccupiedSeats ignores selected guests, so free those already in the target
       // table first or a sequential assign collides with a seat they still hold.
       for (const g of moving) {
-        if (g.tableId === bulkMoveTableId && g.seatNumber != null) { await unassignSeat(wid, g.id); touched.add(g); }
+        if (g.tableId === bulkMoveTableId && g.seatNumber != null) { await unassignSeat(forWid, g.id); touched.add(g); }
       }
       let seat = bulkMoveSeatStart;
       for (const g of moving) {
-        if (await assignSeat(wid, g.id, bulkMoveTableId, seat) === 'queued') queued++;
+        if (await assignSeat(forWid, g.id, bulkMoveTableId, seat) === 'queued') queued++;
         else applied++;
         touched.add(g);
         seat += g.pax;
       }
+      if (forWid !== wid) return;
       if (applied) addToast(`Moved ${applied} guest${applied === 1 ? '' : 's'} to table`, 'success');
       if (queued) addToast(`${queued} guest${queued === 1 ? '' : 's'} queued offline; not applied yet`, 'info');
       selectedIds = new Set();
@@ -635,13 +683,13 @@ import Users from 'lucide-svelte/icons/users';
       // touched guest took, then restore each in its own try so one failure cannot
       // strand the rest. Table-only guests go back to their table with no seat.
       for (const g of touched) {
-        try { await unassignSeat(wid, g.id); } catch { /* best effort: the toast below tells the user the move failed */ }
+        try { await unassignSeat(forWid, g.id); } catch { /* best effort: the toast below tells the user the move failed */ }
       }
       for (const g of touched) {
         if (!g.tableId) continue;
         try {
-          if (g.seatNumber != null) await assignSeat(wid, g.id, g.tableId, g.seatNumber);
-          else await updateGuest(wid, g.id, { tableId: g.tableId });
+          if (g.seatNumber != null) await assignSeat(forWid, g.id, g.tableId, g.seatNumber);
+          else await updateGuest(forWid, g.id, { tableId: g.tableId });
         } catch { /* best effort */ }
       }
       addToast(e.message ?? 'Bulk move failed', 'error');

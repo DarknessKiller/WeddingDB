@@ -12,7 +12,7 @@
   import { getQueue, syncQueue } from '#lib/offline/queue.ts';
   import { getWedding } from '#lib/api/weddings.ts';
   import { listTables } from '#lib/api/tables.ts';
-  import { guestList, guestLoadState, initializeSSE, keepQueuedRows, readCachedGuests, refreshGuests } from '#lib/stores/guestEvents.ts';
+  import { guestList, guestLoadState, initializeSSE, keepQueuedRows, readCachedGuests, refreshGuests, bumpTablesRevision } from '#lib/stores/guestEvents.ts';
   import { get } from 'svelte/store';
   import { toGuest } from '#lib/utils/guestTransform.ts';
 
@@ -112,6 +112,10 @@
       }
       // The list is up: a banner from an earlier failed load is stale now.
       if (!cancelled) { loadError = false; refreshQueued(); }
+      // A resync means the stream was down: those table/layout events were not
+      // replayed, so reload the meta and let the pages reload their own data.
+      // loadMeta publishes nothing, so this cannot feed itself.
+      if (!cancelled) { loadMeta(forWid); bumpTablesRevision(); }
       return list;
     };
 
@@ -227,7 +231,7 @@
 
       if (cancelled) return;
       // Subscribe before the snapshot; guestEvents queues mutations until seeding completes.
-      localCleanupSSE = initializeSSE(syncThenLoad);
+      localCleanupSSE = initializeSSE(syncThenLoad, () => loadMeta(forWid));
       try {
         // refreshGuests keeps the syncing window open across fetch+seed even if
         // initializeSSE early-returned, so mid-fetch SSE events can't be clobbered.

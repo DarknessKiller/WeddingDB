@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"weddingdb/internal/middleware"
 	"weddingdb/internal/repository"
@@ -82,6 +83,9 @@ func TestChangePassword_RequiresCurrentPassword(t *testing.T) {
 		if got := do(guessed, `{"currentPassword":"wrong","password":"NewPassw0rd!x"}`); got != http.StatusUnauthorized {
 			t.Fatalf("guess %d: got %d, want 401", i+1, got)
 		}
+		// Each guess is a separate second, so the per-IP auth burst limit does
+		// not fire before the account lockout under test.
+		mr.FastForward(time.Second)
 	}
 	if got := do(guessed, `{"currentPassword":"OldPassw0rd!","password":"NewPassw0rd!x"}`); got != http.StatusTooManyRequests {
 		t.Fatalf("after 25 wrong guesses: got %d, want 429", got)

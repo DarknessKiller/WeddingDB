@@ -623,3 +623,35 @@ describe('guest load state', () => {
 		expect(get(guestLoadState)).toBe('loading');
 	});
 });
+
+describe('tables event', () => {
+	it('bumps tablesRevision and calls the tables callback without adding a guest', async () => {
+		const { initializeSSE, seedGuests, tablesRevision, guestList } = await freshModule();
+		const onTablesChanged = vi.fn();
+		initializeSSE(() => Promise.resolve([]), onTablesChanged);
+		seedGuests([makeGuest({ id: 'g1' })]);
+		const before = get(tablesRevision);
+
+		sseState.eventHandler!({ type: 'tables', weddingId: WID });
+
+		expect(get(tablesRevision)).toBe(before + 1);
+		expect(onTablesChanged).toHaveBeenCalledTimes(1);
+		expect(get(guestList)).toHaveLength(1);
+	});
+
+	it('lands while a guest seed is in flight instead of queueing as a guest event', async () => {
+		const { initializeSSE, refreshGuests, tablesRevision } = await freshModule();
+		const onTablesChanged = vi.fn();
+		initializeSSE(() => Promise.resolve([]), onTablesChanged);
+		let land: (guests: Guest[]) => void = () => {};
+		const pending = refreshGuests(() => new Promise<Guest[]>((resolve) => { land = resolve; }), WID);
+
+		const before = get(tablesRevision);
+		sseState.eventHandler!({ type: 'tables', weddingId: WID });
+		expect(get(tablesRevision)).toBe(before + 1);
+		expect(onTablesChanged).toHaveBeenCalledTimes(1);
+
+		land([]);
+		await pending;
+	});
+});

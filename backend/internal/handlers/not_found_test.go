@@ -92,7 +92,7 @@ func TestLayoutGet_MissingWeddingIs404(t *testing.T) {
 			stroke_color TEXT, opacity REAL, z_index INTEGER, created_at DATETIME, updated_at DATETIME)`,
 	)
 	h := NewLayoutHandler(
-		services.NewLayoutService(repository.NewLayoutRepo(db)),
+		services.NewLayoutService(repository.NewLayoutRepo(db), nil),
 		services.NewTableService(repository.NewTableRepo(db), nil, db),
 		services.NewWeddingService(repository.NewWeddingRepo(db)),
 	)

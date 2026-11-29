@@ -156,6 +156,9 @@ func (h *AuthHandler) SelectWedding(c fuego.ContextWithBody[SelectWeddingRequest
 	if err != nil {
 		return SelectWeddingResponse{}, fuego.BadRequestError{Title: "Invalid request"}
 	}
+	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
+		return SelectWeddingResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
+	}
 	weddingID, err := middleware.DecodeWIDString(body.WeddingID)
 	if err != nil {
 		return SelectWeddingResponse{}, fuego.BadRequestError{Title: "Invalid wedding ID"}
@@ -206,6 +209,10 @@ func (h *AuthHandler) Logout(c fuego.ContextWithBody[RefreshRequest]) (any, erro
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
+	// Public entry point taking an arbitrary refresh token: shares the per-IP auth burst.
+	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
+		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
+	}
 
 	// Extract access token from Authorization header for blacklisting
 	accessToken := middleware.ExtractBearer(c.Request())
@@ -226,6 +233,10 @@ func (h *AuthHandler) ChangePassword(c fuego.ContextWithBody[ChangePasswordReque
 	body, err := c.Body()
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
+	}
+	// Before the bcrypt work below: a forced change skips the current-password proof.
+	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
+		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
 	if err := validatePassword(body.Password); err != nil {
 		return nil, err

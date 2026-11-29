@@ -3,7 +3,7 @@
   import { goto } from '$app/navigation';
   import { cn } from '#lib/utils/index.ts';
   import { addToast, isDrawerOpen } from '#lib/stores/index.ts';
-  import { guestList } from '#lib/stores/guestEvents.ts';
+  import { guestList, tablesRevision } from '#lib/stores/guestEvents.ts';
   import { groupGuestsByTable } from '#lib/utils/seat.ts';
   import TableDrawer from '#lib/components/ui/TableDrawer.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
@@ -133,6 +133,16 @@ import Map from 'lucide-svelte/icons/map';
     occupancy = occMap;
   }
 
+  // Another device changed a table or the layout: reload, but not while the
+  // layout editor or the drawer save holds state (the effect re-runs after).
+  let lastTablesRevision = $tablesRevision;
+  $effect(() => {
+    const rev = $tablesRevision;
+    if (rev === lastTablesRevision || editMode || saving) return;
+    lastTablesRevision = rev;
+    loadData().catch((e: any) => addToast(e.message ?? 'Failed to reload tables', 'error'));
+  });
+
   // ponytail: previously the modal's live preview; no longer rendered
 
   let wid = $derived(page.params.wid ?? '');
@@ -172,6 +182,8 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   async function handleSave() {
+    // A route switch mid-save must not write this form into the new wedding.
+    const forWid = wid;
     saving = true;
     // The drawer may close (nulling editingTable) while the request is in flight.
     const id = editingTable?.id;
@@ -186,6 +198,7 @@ import Map from 'lucide-svelte/icons/map';
           addToast('Could not refresh the table; save cancelled. Retry.', 'error');
           return;
         }
+        if (forWid !== wid) return;
         target = tables.find(t => t.id === id) ?? null;
         if (!target) {
           addToast('Table no longer exists', 'error');
@@ -203,14 +216,16 @@ import Map from 'lucide-svelte/icons/map';
         isVip: formVip,
       };
       if (target) {
-        const updated = await updateTable(wid, target.id, data);
+        const updated = await updateTable(forWid, target.id, data);
+        if (forWid !== wid) return;
         tables = tables.map(t => t.id === updated.id ? updated : t);
-        publishTables();
+        publishTables(forWid);
         addToast('Table updated', 'success');
       } else {
-        const created = await createTable(wid, data);
+        const created = await createTable(forWid, data);
+        if (forWid !== wid) return;
         tables = [...tables, created];
-        publishTables();
+        publishTables(forWid);
         addToast('Table created', 'success');
       }
       drawerSaved = true;
@@ -236,10 +251,13 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   async function handleDelete(table: BanquetTable) {
+    // The delete belongs to the wedding it started in, as does the list it updates.
+    const forWid = wid;
     try {
-      await deleteTable(wid, table.id);
+      await deleteTable(forWid, table.id);
+      if (forWid !== wid) return;
       tables = tables.filter(t => t.id !== table.id);
-      publishTables();
+      publishTables(forWid);
       addToast(`Table ${table.name} deleted`, 'info');
     } catch (e: any) {
       addToast(e.message ?? 'Delete failed', 'error');
@@ -294,13 +312,14 @@ import Map from 'lucide-svelte/icons/map';
     return `left: ${Math.max(0, left)}px; top: ${Math.max(0, top)}px;`;
   }
 
-  async function handleSaveLayout(editTables: BanquetTable[], editElements: HallElement[], hw: number, hh: number) {
+  async function handleSaveLayout(editTables: BanquetTable[], editElements: HallElement[], hw: number, hh: number, knownElementIds: string[] | undefined) {
     try {
       await saveLayout(wid, {
         hallWidth: hw,
         hallHeight: hh,
         tables: editTables.map(t => ({ id: t.id, x: t.x, y: t.y, degree: t.degree, capacity: t.capacity, isVip: t.isVip })),
         elements: editElements,
+        knownElementIds,
       });
       addToast('Layout saved', 'success');
       editMode = false;

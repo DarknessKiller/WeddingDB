@@ -36,20 +36,16 @@ func (h *WeddingHandler) List(c fuego.ContextNoBody) (any, error) {
 	if role == "admin" {
 		return h.weddingService.List(ctx)
 	}
-	// user: only return their own wedding from JWT
-	wid := WeddingIDFromContext(ctx)
-	if wid == nil {
+	// user: every wedding they hold a grant for, as Login returns
+	weddings, err := h.adminRepo.GetUserWeddings(ctx, AdminIDFromContext(ctx))
+	if err != nil {
+		slog.ErrorContext(ctx, "load user weddings failed", "user", AdminIDFromContext(ctx), "err", err)
+		return nil, fuego.InternalServerError{Title: "Failed to load weddings"}
+	}
+	if weddings == nil {
 		return []models.WeddingEvent{}, nil
 	}
-	w, err := h.weddingService.Get(ctx, *wid)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, fuego.NotFoundError{Title: "Wedding not found"}
-	}
-	if err != nil {
-		slog.ErrorContext(ctx, "load wedding failed", "wedding", *wid, "err", err)
-		return nil, fuego.InternalServerError{Title: "Failed to load wedding"}
-	}
-	return []models.WeddingEvent{*w}, nil
+	return weddings, nil
 }
 
 func (h *WeddingHandler) Get(c fuego.ContextNoBody) (any, error) {

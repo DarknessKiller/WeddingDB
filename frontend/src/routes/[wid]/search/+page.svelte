@@ -3,7 +3,7 @@
   import { getLayout } from '#lib/api/layout.ts';
   import { listTables } from '#lib/api/tables.ts';
   import { addToast, selectedGuest, isDrawerOpen, weddingTables } from '#lib/stores/index.ts';
-  import { guestList, guestLoadState } from '#lib/stores/guestEvents.ts';
+  import { guestList, guestLoadState, tablesRevision } from '#lib/stores/guestEvents.ts';
   import Badge from '#lib/components/ui/Badge.svelte';
   import { getInitials, cn } from '#lib/utils/index.ts';
   import { formatPartySize } from '#lib/utils/seat.ts';
@@ -93,6 +93,17 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
     errored = false;
     dataLoading = true;
     void init(wid);
+  });
+
+  // A table element change elsewhere must reload the hall layout.
+  let lastTablesRev: number | undefined;
+  $effect(() => {
+    const rev = $tablesRevision;
+    if (lastTablesRev === undefined) lastTablesRev = rev;
+    else if (rev > lastTablesRev) {
+      lastTablesRev = rev;
+      if (wid) void init(wid);
+    }
   });
 
   async function init(forWid: string) {

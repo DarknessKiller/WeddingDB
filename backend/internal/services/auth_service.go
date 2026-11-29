@@ -517,6 +517,19 @@ func (s *AuthService) ValidateToken(ctx context.Context, tokenStr string) (*Acce
 		return nil, fmt.Errorf("token version is stale: %w", ErrTokenRejected)
 	}
 
+	// Redis is a cache that can be restored from a snapshot older than a revoke;
+	// the durable primary-key read is deliberate so a restored snapshot cannot revive a revoked token.
+	// No repo only in Redis-only unit tests; production always wires one.
+	if s.adminRepo != nil {
+		durableTV, err := s.adminRepo.TokenVersion(ctx, claims.AdminID)
+		if err != nil {
+			return nil, lookupErr("load durable token version", err)
+		}
+		if claims.TokenVersion < durableTV {
+			return nil, fmt.Errorf("token version is stale in database: %w", ErrTokenRejected)
+		}
+	}
+
 	return claims, nil
 }
 

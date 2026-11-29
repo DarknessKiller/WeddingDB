@@ -157,7 +157,7 @@ func (s *GuestService) mergeGuestUpdate(ctx context.Context, tx *gorm.DB, weddin
 			return nil, false, err
 		}
 	}
-	if err := ValidateGuestText(locked); err != nil {
+	if err := validateGuestGroups(locked, won); err != nil {
 		return nil, false, err
 	}
 	if err := repo.Update(ctx, locked); err != nil {
@@ -470,12 +470,13 @@ func (s *GuestService) CheckIn(ctx context.Context, id, weddingID uuid.UUID, not
 			candidate.Notes = joined
 			carried = append(carried, groupNotes)
 		}
-		if err := ValidateGuestText(&candidate); err != nil {
-			return err
-		}
 		merged = locked
-		if won := mergeGuestWrite(locked, &candidate, now, carried); len(won) == 0 {
+		won := mergeGuestWrite(locked, &candidate, now, carried)
+		if len(won) == 0 {
 			return nil
+		}
+		if err := validateGuestGroups(locked, won); err != nil {
+			return err
 		}
 		applied = true
 		return repo.Update(ctx, locked)
@@ -1158,8 +1159,7 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			}
 			if won := mergeGuestWrite(locked, &candidate, opTime, carried); len(won) == 0 {
 				return nil
-			}
-			if err := ValidateGuestText(locked); err != nil {
+			} else if err := validateGuestGroups(locked, won); err != nil {
 				return err
 			}
 			applied = true

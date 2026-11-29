@@ -94,29 +94,35 @@ export interface CsvGuestRow {
 // resolveImportTables matches a CSV table name to a known table and drops the
 // seat when the table did not resolve: the API rejects a seat without a table.
 // A seat range past the table's capacity is dropped too: the API rejects the
-// whole import for one such row, so a duplicate seat or a table past its pax cap
-// leaves only the bad row unassigned instead of failing the file.
+// whole import for one such row, so a duplicate seat (already taken, held by an
+// earlier row, or occupied by a guest already on the table) or a table past its
+// pax cap leaves only the bad row unassigned instead of failing the file.
+// A name shared by several tables is ambiguous, so it resolves to no table.
 export function resolveImportTables<T extends { table?: string; seat?: number; pax?: number }>(
 	rows: T[],
 	tables: { id: string; name: string; capacity: number }[],
-	existingPax: Record<string, number> = {}
+	existingPax: Record<string, number> = {},
+	existingSeats: Record<string, Iterable<number>> = {}
 ): { rows: (T & { tableId?: string; seat?: number })[]; unresolved: number } {
 	let unresolved = 0;
-	// Seats claimed by earlier rows of the same file, and pax per table (seated or
-	// not): the server caps a table by total headcount, including guests already
-	// on it, so the cap starts from the current headcount.
-	const used = new Map<string, Set<number>>();
+	// Seats claimed by earlier rows of the same file or by guests already on the
+	// table, and pax per table (seated or not): the server caps a table by total
+	// headcount, including guests already on it, so the cap starts from the
+	// current headcount.
+	const used = new Map<string, Set<number>>(Object.entries(existingSeats).map(([id, seats]) => [id, new Set(seats)]));
 	const paxIn = new Map(Object.entries(existingPax));
 	const resolved = rows.map((g) => {
 		if (!g.table) {
 			if (g.seat !== undefined) unresolved++;
 			return { ...g, seat: undefined };
 		}
-		const match = tables.find((t) => t.name.toLowerCase() === g.table!.toLowerCase());
-		if (!match) {
+		const name = g.table.trim().toLowerCase();
+		const matches = tables.filter((t) => t.name.trim().toLowerCase() === name);
+		if (matches.length !== 1) {
 			unresolved++;
 			return { ...g, tableId: undefined, seat: undefined };
 		}
+		const match = matches[0];
 		const pax = g.pax ?? 1;
 		if ((paxIn.get(match.id) ?? 0) + pax > match.capacity) {
 			unresolved++;

@@ -241,7 +241,7 @@ func TestLayoutSave_OpacityAndUndecodableText(t *testing.T) {
 	testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: wid, Name: "Wedding"}).Error)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
 	fuego.Patch(s, "/api/weddings/{wid}/layout",
-		NewLayoutHandler(services.NewLayoutService(repository.NewLayoutRepo(db)), nil, nil).Save)
+		NewLayoutHandler(services.NewLayoutService(repository.NewLayoutRepo(db), nil), nil, nil).Save)
 
 	put := func(elements string) *httptest.ResponseRecorder {
 		body := `{"hallWidth":1000,"hallHeight":1000,"tables":[],"elements":[` + elements + `]}`

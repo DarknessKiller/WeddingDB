@@ -27,14 +27,23 @@ func elementsByWedding(db *gorm.DB, weddingID uuid.UUID) ([]models.HallElement, 
 // SaveLayout writes the hall size, tables and the reconciled element set in one
 // transaction. The stored elements are read inside it after the wedding row
 // lock, so a concurrent save cannot reconcile against a stale list and leave
-// duplicates behind.
+// duplicates behind. A nil knownElementIDs is the legacy full replace; a
+// non-nil one only deletes stored elements the editor had when it opened.
 func (r *LayoutRepo) SaveLayout(
 	ctx context.Context,
 	weddingID uuid.UUID,
 	hallWidth, hallHeight int,
 	tables []models.TableUpdate,
 	incoming []models.HallElement,
+	knownElementIDs []uuid.UUID,
 ) error {
+	var known map[uuid.UUID]bool
+	if knownElementIDs != nil {
+		known = make(map[uuid.UUID]bool, len(knownElementIDs))
+		for _, id := range knownElementIDs {
+			known[id] = true
+		}
+	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// One locked read: the probe is the lock, so a concurrent delete cannot
 		// land between an existence check and the lock.
@@ -53,7 +62,7 @@ func (r *LayoutRepo) SaveLayout(
 		if err != nil {
 			return err
 		}
-		toCreate, toUpdate, toDelete := models.ReconcileElements(existing, incoming)
+		toCreate, toUpdate, toDelete := models.ReconcileElements(existing, incoming, known)
 		if hallWidth > 0 && hallHeight > 0 {
 			if err := tx.Model(&models.WeddingEvent{}).Where("id = ?", weddingID).
 				Updates(map[string]any{"hall_width": hallWidth, "hall_height": hallHeight}).Error; err != nil {

@@ -20,6 +20,14 @@ export const tableOccupancy = writable<Map<string, number>>(new Map());
 // row instead of the empty state while the layout's async seed is still running.
 export const guestLoadState = writable<'loading' | 'ready' | 'error'>('loading');
 
+// Bumped when this wedding's tables or layout change on another device.
+// Layout data is not guest data: pages reload it themselves on this counter.
+export const tablesRevision = writable(0);
+
+export function bumpTablesRevision() {
+	tablesRevision.update((n) => n + 1);
+}
+
 // The newest server timestamp seen per guest. Comparisons use this, not the
 // guest row: an offline optimistic patch stamps the local clock, and a fast
 // clock there must not make every later server event look stale.
@@ -78,7 +86,7 @@ function dropSync(wid: string) {
  * Initialize the SSE connection and start handling events.
  * Call once from the wedding layout. Returns a cleanup function.
  */
-export function initializeSSE(onResync?: () => Promise<Guest[]>): (() => void) | undefined {
+export function initializeSSE(onResync?: () => Promise<Guest[]>, onTablesChanged?: () => void): (() => void) | undefined {
 	if (initialized) return undefined;
 	initialized = true;
 	resync = onResync;
@@ -99,6 +107,16 @@ export function initializeSSE(onResync?: () => Promise<Guest[]>): (() => void) |
 		if (reconnect || !seededSeq.has(wid)) refreshGuests(resync, wid).catch(() => {});
 	});
 	const unsubscribe = client.onEvent((event: GuestEvent) => {
+		// Another wedding's stream (kiosk tab, slow switch): its layout must not
+		// reload this one's pages.
+		if (event.weddingId && event.weddingId !== get(weddingId)) return;
+		// Tables and layout: no guest row to apply, and it must land even while a
+		// guest seed is in flight, so it never enters the guest queue.
+		if (event.type === 'tables') {
+			bumpTablesRevision();
+			onTablesChanged?.();
+			return;
+		}
 		if (syncing.has(wid)) {
 			const queue = queuedEvents.get(wid) ?? [];
 			queue.push(event);

@@ -558,6 +558,30 @@ func TestValidateToken_DeletedUserRejectedAfterRedisDataLoss(t *testing.T) {
 	testutil.NoErr(t, svc.RevokeUserTokens(ctx, adminID))
 }
 
+// A Redis snapshot taken before a revoke still holds the old version: the
+// durable admin_users.token_version must reject the token anyway.
+func TestValidateToken_StaleRedisSnapshotCannotReviveToken(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "user")
+	// Redis kept the pre-revoke version 1; Postgres already revoked at 2.
+	testutil.NoErr(t, mr.Set("user:"+adminID.String()+":tv", "1"))
+	testutil.NoErr(t, db.Model(&models.AdminUser{}).Where("id = ?", adminID).Update("token_version", 2).Error)
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID:      adminID,
+		Role:         "user",
+		TokenVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.New().String(),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	if _, err := svc.ValidateToken(t.Context(), tok); !errors.Is(err, ErrTokenRejected) {
+		t.Fatalf("ValidateToken err = %v, want ErrTokenRejected", err)
+	}
+}
+
 func TestRevokeUserTokens_DeleteBeforeIncrOrdering(t *testing.T) {
 	svc, _, db := newIntegrationAuthService(t, "test-secret")
 	adminID := uuid.New()

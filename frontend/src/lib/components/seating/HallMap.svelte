@@ -45,7 +45,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     legendPosition?: 'bottom-left' | 'top-left';
     onTableClick?: (id: string) => void;
     onSeatClick?: (tableId: string, seatNum: number, guest: Guest | null) => void;
-    onSaveLayout?: (tables: BanquetTableType[], elements: HallElement[], hallWidth: number, hallHeight: number) => Promise<void>;
+    onSaveLayout?: (tables: BanquetTableType[], elements: HallElement[], hallWidth: number, hallHeight: number, knownElementIds: string[] | undefined) => Promise<void>;
     onCancelEdit?: () => void;
   } = $props();
 
@@ -810,7 +810,13 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
         return;
       }
     }
-    await onSaveLayout?.(tables, elements, width, height);
+    // The baseline is the layout the editor opened, so an element another device
+    // adds meanwhile stays unknown to the server's full replace. No baseline
+    // means the client knew nothing: omit the field to keep the full replace.
+    const knownElementIds = baseline
+      ? baseline.elements.map((e) => e.id).filter((id) => !id.startsWith('new-'))
+      : undefined;
+    await onSaveLayout?.(tables, elements, width, height, knownElementIds);
   }
 
   function handleCancel() {

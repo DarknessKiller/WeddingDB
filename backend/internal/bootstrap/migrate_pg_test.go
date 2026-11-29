@@ -76,3 +76,26 @@ func TestMigrate_PostgresConcurrentRuns(t *testing.T) {
 	// A leaked advisory lock would block this run forever.
 	testutil.NoErr(t, Migrate(ctx, db))
 }
+
+// The composite cursor index replaces the single-column one AutoMigrate used to
+// create: a fresh database has only the composite, and an upgraded one loses the
+// redundant index.
+func TestMigrate_PostgresGuestWeddingIndexes(t *testing.T) {
+	db := openMigrateTestDB(t)
+	ctx := context.Background()
+	testutil.NoErr(t, Migrate(ctx, db))
+
+	for _, tc := range []struct {
+		index string
+		want  bool
+	}{
+		{"idx_guest_records_wedding_cursor", true},
+		{"idx_guest_records_wedding_id", false},
+	} {
+		var got bool
+		testutil.NoErr(t, db.Raw("SELECT to_regclass(?) IS NOT NULL", tc.index).Scan(&got).Error)
+		if got != tc.want {
+			t.Errorf("index %s exists = %v, want %v", tc.index, got, tc.want)
+		}
+	}
+}

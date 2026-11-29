@@ -258,7 +258,7 @@ Jaeger UI at `http://localhost:16686`. Request spans record the route pattern, t
 | `/reservation` | Guest registration with seat picker |
 | `/tables` | Table overview with capacity bars |
 | `/users` | Admin user management |
-| `/settings` | App settings (placeholder) |
+| `/settings` | Kiosk settings: branding, background, logo placement, idle reset |
 | `/change-password` | Change password (post-login for forced changes) |
 | `/kiosk` | Standalone guest self-service kiosk |
 | `/reports` | Report exports (CSV/XLSX) for angpao data |
@@ -317,6 +317,7 @@ Jaeger UI at `http://localhost:16686`. Request spans record the route pattern, t
 | POST | `/api/weddings/{wid}/guests/{id}/checkin` | Check in guest |
 | POST | `/api/weddings/{wid}/guests/{id}/checkout` | Check out guest |
 | POST | `/api/weddings/{wid}/guests/{id}/seat` | Assign seat |
+| DELETE | `/api/weddings/{wid}/guests/{id}/seat` | Unassign seat |
 | POST | `/api/weddings/{wid}/guests/sync` | Replay queued offline mutations (batch, per-item result) |
 | POST | `/api/weddings/{wid}/guests/import` | Bulk import guests (1,000 guests per wedding, counted per person) |
 | GET | `/api/weddings/{wid}/guests/search?q=` | Search guests |
@@ -328,12 +329,14 @@ Guest limit: 1,000 guests per wedding, counted per person. A guest entry for a c
 
 Bulk import is strict per row, matching single create: a blank name or an `rsvp` outside confirmed/pending/declined/no_response rejects the whole request with 400, and no rows are imported.
 
+The server search endpoints (`/guests/search`) exist for external clients. The SPA does not call them for type-ahead: it ranks guest and pinyin matches in the browser (`frontend/src/lib/utils/guestSearch.ts`) so search works offline. The two orderings are not identical by design.
+
 ### Reports and realtime
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/weddings/{wid}/reports/angpao?format=csv\|xlsx` | Export angpao report (CSV or Excel) |
-| GET | `/api/weddings/{wid}/events` | SSE stream for real-time guest events (auth via `?token=`) |
+| GET | `/api/weddings/{wid}/events` | SSE stream for real-time guest events (auth via `Authorization: Bearer <jwt>`; a `?token=` query parameter is rejected with 401) |
 
 ### Public endpoints (no auth required)
 

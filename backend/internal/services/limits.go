@@ -121,6 +121,62 @@ func ValidateGuestText(g *models.GuestRecord) error {
 	return nil
 }
 
+// validateGuestGroups enforces the caps for only the groups a merge actually
+// wrote. A row stored before a cap existed (notes and dietary were unbounded)
+// stays editable in the columns the write does not touch. Create and bulk
+// create validate the whole new row instead.
+func validateGuestGroups(g *models.GuestRecord, groups []string) error {
+	if len(groups) == 0 {
+		return ValidateGuestText(g)
+	}
+	for _, group := range groups {
+		switch group {
+		case groupName:
+			if err := guestGroupText("Name", g.Name, MaxNameLen); err != nil {
+				return err
+			}
+		case groupEmail:
+			// Not the address format: applyTo checks that when it is carried.
+			if err := guestGroupText("Email", g.Email, MaxEmailLen); err != nil {
+				return err
+			}
+		case groupNotes:
+			if err := guestGroupText("Notes", g.Notes, MaxNotesLen); err != nil {
+				return err
+			}
+		case groupGiftItem:
+			if g.GiftItem != nil {
+				if err := guestGroupText("Gift item", *g.GiftItem, MaxGiftItemLen); err != nil {
+					return err
+				}
+			}
+		case groupDietary:
+			if len(g.Dietary) > MaxDietaryItems {
+				return fmt.Errorf("%w: dietary can list at most %d items", ErrGuestPatchInvalid, MaxDietaryItems)
+			}
+			for _, item := range g.Dietary {
+				if err := guestGroupText("Dietary item", item, MaxDietaryItemLen); err != nil {
+					return err
+				}
+			}
+		case groupAngbaoAmt:
+			if err := validateAngbaoAmt(g.AngbaoAmt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// guestGroupText is the text rule one column group shares: storable text, then
+// its cap.
+func guestGroupText(field, value string, max int) error {
+	if !validText(value) {
+		return fmt.Errorf("%w: %w", ErrGuestPatchInvalid, errTextInvalid)
+	}
+	return checkLen(field, value, max)
+}
+
 // validateAngbaoAmt rejects a negative or oversized angbao amount on every
 // write path.
 func validateAngbaoAmt(v *int) error {

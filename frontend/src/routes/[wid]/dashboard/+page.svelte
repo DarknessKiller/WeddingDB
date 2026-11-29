@@ -3,7 +3,7 @@
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import { addToast } from '#lib/stores/index.ts';
   import { page } from '$app/state';
-  import { guestList } from '#lib/stores/guestEvents.ts';
+  import { guestList, tablesRevision } from '#lib/stores/guestEvents.ts';
   import Users from 'lucide-svelte/icons/users';
 import UserCheck from 'lucide-svelte/icons/user-check';
 import Clock from 'lucide-svelte/icons/clock';
@@ -109,6 +109,17 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
 
   $effect(() => {
     if (wid) void loadDashboard();
+  });
+
+  // A table rename or capacity change elsewhere must refresh the occupancy rows.
+  let lastTablesRev: number | undefined;
+  $effect(() => {
+    const rev = $tablesRevision;
+    if (lastTablesRev === undefined) lastTablesRev = rev;
+    else if (rev > lastTablesRev) {
+      lastTablesRev = rev;
+      if (wid) void loadDashboard();
+    }
   });
 
   const activityIcons: Record<string, typeof CheckCircle> = {

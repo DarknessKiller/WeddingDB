@@ -72,7 +72,7 @@ export async function resetPassword(userId: string, password: string): Promise<v
 export async function updateRole(userId: string, role: string): Promise<User> {
 	const res = await apiFetch(`/api/users/${userId}/role`, {
 		method: 'PUT',
-		body: JSON.stringify({ role }),
+		body: JSON.stringify({ role, revokeSessions: true }),
 	});
 	if (!res.ok) throw new Error((await res.json().catch(() => null))?.title || 'Failed to update role');
 	return res.json();

@@ -95,6 +95,13 @@ func (r *TokenRepo) UpdateWeddingScope(ctx context.Context, adminID uuid.UUID, t
 	return nil
 }
 
+// DeleteExpired deletes refresh tokens that expired before the given cutoff.
+// The migrate job runs the initial cleanup; the server repeats it on a timer.
+func (r *TokenRepo) DeleteExpired(ctx context.Context, before time.Time) (int64, error) {
+	res := r.db.WithContext(ctx).Where("expires_at < ?", before).Delete(&models.RefreshToken{})
+	return res.RowsAffected, res.Error
+}
+
 // DeleteByAdminID deletes all refresh tokens for the given admin user.
 func (r *TokenRepo) DeleteByAdminID(ctx context.Context, adminID uuid.UUID) error {
 	return r.db.WithContext(ctx).Where("admin_id = ?", adminID).Delete(&models.RefreshToken{}).Error

@@ -3,11 +3,12 @@
   import { publicListGuests, isKioskRefusal } from '#lib/api/public.ts';
   import { getPublicLayout } from '#lib/api/layout.ts';
   import { withTimeout, useCachedFallback } from '#lib/api/client.ts';
-  import { cacheGuests, loadCachedGuests } from '#lib/offline/queue.ts';
+  import { cacheGuests, loadCachedGuests, removeKioskCache } from '#lib/offline/queue.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
   import { cn, getInitials } from '#lib/utils/index.ts';
   import { formatSeatRange, formatPartySize } from '#lib/utils/seat.ts';
   import { tableName } from '#lib/utils/tableName.ts';
+  import { parseWeddingDate } from '#lib/utils/date.ts';
   import Maximize from 'lucide-svelte/icons/maximize';
 import Minimize from 'lucide-svelte/icons/minimize';
 import Monitor from 'lucide-svelte/icons/monitor';
@@ -99,6 +100,9 @@ import X from 'lucide-svelte/icons/x';
         selectedGuest = null;
         guestsLoaded = false;
         showingCachedGuests = false;
+        // The stored copy outlives the in-memory clears: a later network
+        // failure would restore this refused wedding's names from it.
+        removeKioskCache(wid);
         return;
       }
       showingCachedGuests = guestsLoaded;
@@ -228,6 +232,8 @@ import X from 'lucide-svelte/icons/x';
   let selectedTableLabel = $derived(selectedTableName ? withTablePrefix(selectedTableName) : 'Table');
   // The card header already prints "TABLE", so the value drops the word.
   let selectedTableValue = $derived(selectedTableName.replace(/^table\s+/i, '') || 'your table');
+  // An invalid stored date renders nothing rather than today's date.
+  let weddingDateText = $derived(formatWeddingDate(weddingDate));
 
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   function armIdleReset() {
@@ -310,9 +316,8 @@ import X from 'lucide-svelte/icons/x';
   }
 
   function formatWeddingDate(dateStr: string) {
-    if (!dateStr) return formatDate(new Date());
-    const d = new Date(dateStr);
-    return isNaN(d.getTime()) ? formatDate(new Date()) : formatDate(d);
+    const d = parseWeddingDate(dateStr);
+    return d ? formatDate(d) : '';
   }
 
   const SPRING_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
@@ -616,8 +621,8 @@ import X from 'lucide-svelte/icons/x';
             <div class="hero-icon">囍</div>
           {/if}
           <h1 class="hero-title">{weddingName || 'Wedding'}</h1>
-          {#if weddingDate}
-            <p class="hero-date">{formatWeddingDate(weddingDate)}</p>
+          {#if weddingDateText}
+            <p class="hero-date">{weddingDateText}</p>
           {/if}
           {#if venueName || venueAddress}
             <div class="hero-venue">

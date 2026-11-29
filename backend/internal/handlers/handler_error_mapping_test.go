@@ -153,7 +153,7 @@ func TestLayoutSave_MissingTableIs404(t *testing.T) {
 			degree REAL, width REAL, height REAL, name TEXT, color TEXT, text_color TEXT,
 			stroke_color TEXT, opacity REAL, z_index INTEGER, created_at DATETIME, updated_at DATETIME)`)
 	h := NewLayoutHandler(
-		services.NewLayoutService(repository.NewLayoutRepo(db)),
+		services.NewLayoutService(repository.NewLayoutRepo(db), nil),
 		services.NewTableService(repository.NewTableRepo(db), nil, db),
 		services.NewWeddingService(repository.NewWeddingRepo(db)),
 	)
@@ -180,7 +180,7 @@ func TestLayoutSave_MissingTableIs404(t *testing.T) {
 func TestLayoutSave_MissingWeddingNamesWedding(t *testing.T) {
 	db := newSQLite(t, weddingEventsDDL)
 	h := NewLayoutHandler(
-		services.NewLayoutService(repository.NewLayoutRepo(db)),
+		services.NewLayoutService(repository.NewLayoutRepo(db), nil),
 		services.NewTableService(repository.NewTableRepo(db), nil, db),
 		services.NewWeddingService(repository.NewWeddingRepo(db)),
 	)

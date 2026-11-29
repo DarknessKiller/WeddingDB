@@ -90,6 +90,7 @@ func Init(env config.Env, version string) *App {
 	tableRepo := repository.NewTableRepo(db)
 	guestRepo := repository.NewGuestRepo(db)
 	tokenRepo := repository.NewTokenRepo(db)
+	startTokenCleanup(tokenRepo)
 	layoutRepo := repository.NewLayoutRepo(db)
 
 	sseHub := services.NewSSEHub(rdb)
@@ -98,7 +99,7 @@ func Init(env config.Env, version string) *App {
 	tableService := services.NewTableService(tableRepo, sseHub, db)
 	guestService := services.NewGuestService(guestRepo, sseHub, db)
 	weddingService := services.NewWeddingService(weddingRepo)
-	layoutService := services.NewLayoutService(layoutRepo)
+	layoutService := services.NewLayoutService(layoutRepo, sseHub)
 	reportService := services.NewReportService(guestRepo, tableRepo, weddingRepo)
 
 	server := config.NewFuegoServer(env, version)
@@ -139,13 +140,17 @@ func Init(env config.Env, version string) *App {
 	sseHandler := handlers.NewSSEHandler(sseHub, authService)
 	server.Mux.HandleFunc("GET /api/weddings/{wid}/events", sseHandler.StreamHandler())
 
-	// Liveness for the compose healthcheck: a hung process or dead DB pool fails it.
+	// Liveness for the compose healthcheck: a hung process, a dead DB pool or a
+	// dead Redis (needed for auth and SSE) fails it.
 	server.Mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		sqlDB, err := db.DB()
 		if err == nil {
 			err = sqlDB.PingContext(ctx)
+		}
+		if err == nil {
+			err = rdb.Ping(ctx).Err()
 		}
 		if err != nil {
 			http.Error(w, "unhealthy", http.StatusServiceUnavailable)
@@ -202,7 +207,26 @@ const (
 	migrateAdvisoryLockID = 8421337
 	// pinyinBackfillPageSize bounds rows held in memory and updated per batch.
 	pinyinBackfillPageSize = 500
+	// tokenCleanupInterval repeats the migrate job's expired-token delete, so a
+	// deployment that never runs the job again does not grow the table forever.
+	tokenCleanupInterval = 24 * time.Hour
+	// tokenRetention keeps a week of expired tokens for debugging.
+	tokenRetention = 7 * 24 * time.Hour
 )
+
+// startTokenCleanup deletes expired refresh tokens once a day. The first run is
+// the first tick: the migrate job already did the initial cleanup.
+func startTokenCleanup(tokenRepo *repository.TokenRepo) {
+	go func() {
+		ticker := time.NewTicker(tokenCleanupInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := tokenRepo.DeleteExpired(context.Background(), time.Now().Add(-tokenRetention)); err != nil {
+				log.Printf("Warning: delete expired refresh tokens failed: %v", err)
+			}
+		}
+	}()
+}
 
 // Migrate applies schema changes and one-off data backfills. Run it as a
 // separate job before the server starts, not on every boot.
@@ -320,7 +344,10 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		"CREATE EXTENSION IF NOT EXISTS pg_trgm",
 		"CREATE INDEX IF NOT EXISTS idx_guest_records_name_trgm ON guest_records USING gin (name gin_trgm_ops)",
 		"CREATE INDEX IF NOT EXISTS idx_guest_records_name_pinyin_trgm ON guest_records USING gin (name_pinyin gin_trgm_ops)",
-		"CREATE INDEX IF NOT EXISTS idx_guest_records_wedding_id ON guest_records (wedding_id, id)",
+		"CREATE INDEX IF NOT EXISTS idx_guest_records_wedding_cursor ON guest_records (wedding_id, id)",
+		// The composite cursor index covers the single-column lookup; drop the
+		// redundant one AutoMigrate used to create.
+		"DROP INDEX IF EXISTS idx_guest_records_wedding_id",
 		"CREATE INDEX IF NOT EXISTS idx_guest_records_wedding_name ON guest_records (wedding_id, name)",
 		// ponytail: FK lookup indexes
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users (email)",

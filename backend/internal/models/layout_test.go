@@ -40,7 +40,7 @@ func TestReconcileElements(t *testing.T) {
 	fresh := HallElement{WeddingID: wid, Type: "box", X: 10, Y: 10, Width: 20, Height: 20}
 	incoming := []HallElement{updated, fresh}
 
-	toCreate, toUpdate, toDelete := ReconcileElements(existing, incoming)
+	toCreate, toUpdate, toDelete := ReconcileElements(existing, incoming, nil)
 	if len(toCreate) != 1 || toCreate[0].Type != "box" {
 		t.Errorf("create: %+v", toCreate)
 	}
@@ -49,5 +49,26 @@ func TestReconcileElements(t *testing.T) {
 	}
 	if len(toDelete) != 1 || toDelete[0] != drop.ID {
 		t.Errorf("delete: %+v", toDelete)
+	}
+}
+
+// With a baseline, a stored element the editor never had is another device's
+// addition and must survive the full replace.
+func TestReconcileElements_KeepsUnknownStoredElement(t *testing.T) {
+	wid := uuid.New()
+	keep := HallElement{ID: uuid.New(), WeddingID: wid, Type: "stage"}
+	known := HallElement{ID: uuid.New(), WeddingID: wid, Type: "tv"}
+	remote := HallElement{ID: uuid.New(), WeddingID: wid, Type: "box"}
+	existing := []HallElement{keep, known, remote}
+	incoming := []HallElement{keep}
+
+	_, _, toDelete := ReconcileElements(existing, incoming, map[uuid.UUID]bool{keep.ID: true, known.ID: true})
+	if len(toDelete) != 1 || toDelete[0] != known.ID {
+		t.Errorf("delete: %+v, want only the known tv %s", toDelete, known.ID)
+	}
+
+	// An empty (non-nil) baseline deletes nothing.
+	if _, _, none := ReconcileElements(existing, incoming, map[uuid.UUID]bool{}); len(none) != 0 {
+		t.Errorf("delete: %+v, want nothing", none)
 	}
 }

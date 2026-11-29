@@ -331,6 +331,10 @@ func (h *AdminHandler) ResetPassword(c fuego.ContextWithBody[ResetPasswordReques
 
 type UpdateRoleRequest struct {
 	Role string `json:"role"`
+	// RevokeSessions lets a retry finish a role change whose post-write revoke
+	// failed: the role is already stored, so only a revoke can close a session
+	// minted with the old role in between.
+	RevokeSessions bool `json:"revokeSessions"`
 }
 
 func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (any, error) {
@@ -364,9 +368,22 @@ func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (a
 		return nil, fuego.InternalServerError{Title: "Failed to load user"}
 	}
 	if admin.Role == body.Role {
-		// Nothing changes, so skip the write and the revoke: re-sending the same
-		// role must not end the target's sessions.
+		// Nothing changes, so skip the write: re-sending the same role must not
+		// end the target's sessions unless the caller asks for the retry revoke.
+		if !body.RevokeSessions {
+			return admin, nil
+		}
+		if err := h.revokeUserTokens(ctx, id); err != nil {
+			return nil, err
+		}
 		return admin, nil
+	}
+	// Revoke before the write: a failed revoke must leave the stored role
+	// untouched so the retry still sees a change and revokes. A revoke failure
+	// after the write would make the retry a no-op and keep the old role claim
+	// alive in a live token.
+	if err := h.revokeUserTokens(ctx, id); err != nil {
+		return nil, err
 	}
 	if err := h.adminRepo.UpdateRole(ctx, id, body.Role); err != nil {
 		if errors.Is(err, repository.ErrLastAdmin) {
@@ -378,8 +395,8 @@ func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (a
 		return nil, fuego.InternalServerError{Title: "Failed to update role"}
 	}
 	admin.Role = body.Role
-	// Force re-login so role claims in live tokens update. Report a revoke
-	// failure so the admin retries; the role is already stored.
+	// Revoke again so a login between the write and this response is closed too.
+	// Report a revoke failure so the admin retries; the role is already stored.
 	if err := h.revokeUserTokens(ctx, id); err != nil {
 		return nil, err
 	}

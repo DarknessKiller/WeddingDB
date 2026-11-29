@@ -185,6 +185,17 @@ describe('check-in note length', () => {
 		await checkInGuest('w1', 'g1', 'y'.repeat(199));
 		expect(JSON.parse(store.get('offline_queue_w1')!)).toHaveLength(1);
 	});
+
+	it('lets a guest stored past the cap check in, dropping nothing locally', async () => {
+		const { seedGuests, guestMap } = await import('#lib/stores/guestEvents.ts');
+		const { checkInGuest } = await import('./guests');
+		const { toGuest } = await import('#lib/utils/guestTransform.ts');
+		seedGuests([toGuest({ id: 'g1', name: 'A', email: '', pax: 1, rsvp: 'pending', isVip: false, notes: 'x'.repeat(2500), dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: null, giftItem: null })]);
+
+		await expect(checkInGuest('w1', 'g1', 'late')).resolves.toBe('queued');
+		expect(JSON.parse(store.get('offline_queue_w1')!)).toHaveLength(1);
+		expect(get(guestMap).get('g1')?.checkedIn).toBe(true);
+	});
 });
 
 describe('wedding switch', () => {
@@ -201,6 +212,28 @@ describe('wedding switch', () => {
 
 		await updateGuest('wA', 'gA', { name: 'From A' });
 		expect(get(guestMap).has('gA')).toBe(false);
+	});
+
+	it('queues a timed-out create for its own wedding but inserts no guest into the new one', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { setWeddingId } = await import('#lib/stores/weddingId.ts');
+		const { seedGuests, guestMap } = await import('#lib/stores/guestEvents.ts');
+		const { createGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		setWeddingId('wA');
+		seedGuests([], 'wA');
+		let failRequest: (e: unknown) => void = () => {};
+		vi.mocked(apiFetch).mockReturnValue(new Promise((_, reject) => { failRequest = reject; }) as Promise<Response>);
+
+		const pending = createGuest('wA', { name: 'From A', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [] });
+		// The user switches wedding while the POST is still out.
+		setWeddingId('wB');
+		seedGuests([], 'wB');
+		failRequest(new TypeError('Failed to fetch'));
+		const { guest } = await pending;
+
+		expect(JSON.parse(store.get('offline_queue_wA')!)[0].guestId).toBe(guest.id);
+		expect(get(guestMap).has(guest.id)).toBe(false);
 	});
 });
 
@@ -288,6 +321,18 @@ describe('shared list fetch', () => {
 		await Promise.all([fetchAllGuests('w1'), fetchAllGuests('w1')]);
 
 		expect(apiFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('starts its own chain when shared is false', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { fetchAllGuests } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockClear();
+		vi.mocked(apiFetch).mockResolvedValue(page);
+
+		await Promise.all([fetchAllGuests('w3', { shared: false }), fetchAllGuests('w3', { shared: false })]);
+
+		expect(apiFetch).toHaveBeenCalledTimes(2);
 	});
 
 	it('rejects both callers on failure and refetches on the next call', async () => {

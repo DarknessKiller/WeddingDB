@@ -9,7 +9,7 @@
   import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
 import AlertCircle from 'lucide-svelte/icons/alert-circle';
   import { createGuest } from '#lib/api/guests.ts';
-  import { guestList } from '#lib/stores/guestEvents.ts';
+  import { guestList, tablesRevision } from '#lib/stores/guestEvents.ts';
   import { listTables } from '#lib/api/tables.ts';
   import { getLayout } from '#lib/api/layout.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
@@ -146,6 +146,16 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
 
   let errors = $state<Record<string, string>>({});
   let isSubmitting = $state(false);
+
+  // Another device changed a table or the layout: refresh the map, but never
+  // while the form is being submitted. The effect re-runs once it settles.
+  let lastTablesRevision = $tablesRevision;
+  $effect(() => {
+    const rev = $tablesRevision;
+    if (rev === lastTablesRevision || isSubmitting) return;
+    lastTablesRevision = rev;
+    void loadData();
+  });
 
   function getSeatGuestLocal(tableId: string, seatNum: number): Guest | undefined {
     return seatOccupant(apiGuests, tableId, seatNum);

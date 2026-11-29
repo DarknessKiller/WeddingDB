@@ -19,12 +19,17 @@ export interface SaveLayoutPayload {
 	hallHeight: number;
 	tables: { id: string; x: number; y: number; degree: number; capacity: number; isVip: boolean }[];
 	elements: Omit<HallElement, 'weddingId'>[];
+	// The element ids the editor had when it opened. Absent keeps the legacy
+	// full replace; the server deletes only stored elements listed here.
+	knownElementIds?: string[];
 }
 
 export async function saveLayout(wid: string, data: SaveLayoutPayload): Promise<void> {
 	// Strip extra fields AND temp IDs (new-* → "") that Fuego rejects
 	const clean = {
 		...data,
+		// Temp ids never reach the server; a nil baseline stays absent.
+		knownElementIds: data.knownElementIds?.filter((id) => !id.startsWith('new-')),
 		elements: data.elements.map(({ id, type, x, y, degree, width, height, name, color, textColor, strokeColor, opacity, zIndex }) => ({
 			id: id.startsWith('new-') ? '' : id,
 			type, x, y, degree, width, height, name,

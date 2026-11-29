@@ -134,7 +134,9 @@ async function fetchAllGuestsUnshared(weddingId: string): Promise<GuestResponse[
 // request chain per wedding serves both, so 1,000 guests cost 10 pages, not 20.
 const inflightFetches = new Map<string, Promise<GuestResponse[]>>();
 
-export function fetchAllGuests(weddingId: string): Promise<GuestResponse[]> {
+export function fetchAllGuests(weddingId: string, opts: { shared?: boolean } = {}): Promise<GuestResponse[]> {
+	// Import headcount needs the server's truth, not a chain that started earlier.
+	if (opts.shared === false) return fetchAllGuestsUnshared(weddingId);
 	const shared = inflightFetches.get(weddingId) ?? fetchAllGuestsUnshared(weddingId);
 	inflightFetches.set(weddingId, shared);
 	const clear = () => { if (inflightFetches.get(weddingId) === shared) inflightFetches.delete(weddingId); };
@@ -175,7 +177,9 @@ export async function createGuest(weddingId: string, data: GuestCreateData): Pro
 			const resp: GuestResponse = { id, weddingId, name: data.name, email: data.email || '', pax: data.pax, rsvp: data.rsvp, isVip: data.isVip, notes: data.notes, dietary: data.dietary, tableId: data.tableId ?? null, seatNum: data.seatNum ?? null, checkedInAt: null, angbaoAmt: data.angbaoAmt ?? null, giftItem: data.giftItem ?? null, createdAt: now, updatedAt: now };
 			// Local clock, not a server timestamp: insert without seeding the
 			// staleness watermark, or a fast clock would discard real server rows.
-			upsertGuest(toGuest(resp));
+			// Only into its own wedding's store: a create that timed out while the
+			// user switched weddings must not show up as a phantom guest elsewhere.
+			if (weddingId === get(currentWeddingId)) upsertGuest(toGuest(resp));
 			return { guest: resp, status: 'queued' };
 		}
 		throw e;
@@ -253,9 +257,12 @@ export async function checkInGuest(weddingId: string, guestId: string, notes?: s
 	const trimmed = (notes ?? '').trim();
 	// The server appends the note with a newline and rejects the guest if the
 	// result passes the notes cap; a queued check-in would then be dropped.
+	// Notes already past the cap (stored before it) are the server's to trim:
+	// it accepts the check-in and drops the overflowing note.
 	const existing = get(guestMap).get(guestId)?.notes ?? '';
-	if (trimmed && existing && [...existing].length + 1 + [...trimmed].length > LIMITS.guestNotes) {
-		throw new Error(`Note too long: this guest's notes can take ${Math.max(0, LIMITS.guestNotes - [...existing].length - 1)} more characters`);
+	const existingLen = [...existing].length;
+	if (trimmed && existing && existingLen < LIMITS.guestNotes && existingLen + 1 + [...trimmed].length > LIMITS.guestNotes) {
+		throw new Error(`Note too long: this guest's notes can take ${Math.max(0, LIMITS.guestNotes - existingLen - 1)} more characters`);
 	}
 	const payload = trimmed ? { notes: trimmed } : undefined;
 	// Stamped before the online attempt: if that POST landed and only the response

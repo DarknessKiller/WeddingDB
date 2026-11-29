@@ -11,6 +11,7 @@ import (
 	"weddingdb/internal/services"
 
 	"github.com/go-fuego/fuego"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -54,6 +55,9 @@ type LayoutRequest struct {
 	HallHeight int            `json:"hallHeight"`
 	Tables     []TablePos     `json:"tables"`
 	Elements   []ElementInput `json:"elements"`
+	// The element ids the editor had when it opened. Absent (nil) keeps the
+	// legacy full replace; empty deletes nothing the client did not know.
+	KnownElementIDs []string `json:"knownElementIds"`
 }
 
 type LayoutResponse struct {
@@ -189,7 +193,19 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 		}
 		elements = append(elements, el)
 	}
-	if err := h.layoutService.Save(ctx, wid, body.HallWidth, body.HallHeight, tables, elements); err != nil {
+	// nil keeps the legacy full replace; an empty (present) list must stay empty.
+	var knownElementIDs []uuid.UUID
+	if body.KnownElementIDs != nil {
+		knownElementIDs = make([]uuid.UUID, 0, len(body.KnownElementIDs))
+		for _, id := range body.KnownElementIDs {
+			known, err := middleware.DecodeWIDString(id)
+			if err != nil {
+				return nil, fuego.BadRequestError{Title: "Invalid known element id"}
+			}
+			knownElementIDs = append(knownElementIDs, known)
+		}
+	}
+	if err := h.layoutService.Save(ctx, wid, body.HallWidth, body.HallHeight, tables, elements, knownElementIDs); err != nil {
 		if errors.Is(err, repository.ErrCapacityBelowSeated) {
 			return nil, fuego.BadRequestError{Title: err.Error()}
 		}

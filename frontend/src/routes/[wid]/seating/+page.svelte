@@ -2,7 +2,7 @@
   import HallMap from '#lib/components/seating/HallMap.svelte';
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import { selectedGuest, isDrawerOpen, addToast, weddingTables } from '#lib/stores/index.ts';
-  import { guestList, tableOccupancy } from '#lib/stores/guestEvents.ts';
+  import { guestList, tableOccupancy, tablesRevision } from '#lib/stores/guestEvents.ts';
   import { goto } from '$app/navigation';
   import { assignSeat, checkInGuest, checkOutGuest, ConflictError } from '#lib/api/guests.ts';
   import { listTables } from '#lib/api/tables.ts';
@@ -135,6 +135,16 @@ import Pencil from 'lucide-svelte/icons/pencil';
     void retry();
   });
 
+  // Another device changed a table or the layout. Not while the editor holds
+  // unsaved state: the effect re-runs when editing ends and reloads then.
+  let lastTablesRevision = $tablesRevision;
+  $effect(() => {
+    const rev = $tablesRevision;
+    if (rev === lastTablesRevision || editMode) return;
+    lastTablesRevision = rev;
+    loadData().catch((e: any) => addToast(e?.message ?? 'Failed to refresh seating', 'error'));
+  });
+
   let selectedTable = $derived(selectedTableId ? allTables.find(t => t.id === selectedTableId) ?? null : null);
   let selectedTableGuests = $derived(selectedTableId ? allGuests.filter(g => g.tableId === selectedTableId) : []);
   let tableGuests = $derived.by(() => {
@@ -247,13 +257,14 @@ import Pencil from 'lucide-svelte/icons/pencil';
     }
   }
 
-  async function handleSaveLayout(editTables: BanquetTable[], editElements: HallElement[], hw: number, hh: number) {
+  async function handleSaveLayout(editTables: BanquetTable[], editElements: HallElement[], hw: number, hh: number, knownElementIds: string[] | undefined) {
     try {
       await saveLayout(wid, {
         hallWidth: hw,
         hallHeight: hh,
         tables: editTables.map(t => ({ id: t.id, x: t.x, y: t.y, degree: t.degree, capacity: t.capacity, isVip: t.isVip })),
         elements: editElements,
+        knownElementIds,
       });
       addToast('Layout saved', 'success');
       editMode = false;

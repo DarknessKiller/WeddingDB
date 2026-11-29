@@ -270,6 +270,11 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 		if _, err := fmt.Fprintf(f, "%s %s\n", hash, filename); err != nil {
 			slog.Warn("write upload index failed", "err", err)
 		}
+		// The file is already fsynced: an unsynced index line would make
+		// prune-uploads treat a live file as an orphan after 24h.
+		if err := f.Sync(); err != nil {
+			slog.Warn("sync upload index failed", "err", err)
+		}
 		closeLogged(f)
 	}
 

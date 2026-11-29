@@ -160,6 +160,33 @@ describe('csvToGuests dietary and table resolution', () => {
 		expect(unresolved).toBe(1);
 	});
 
+	it('drops a seat a guest already on the table holds', () => {
+		const { rows, unresolved } = resolveImportTables(
+			[
+				{ table: 'T1', seat: 2 },
+				{ table: 'T1', seat: 4 }
+			],
+			[{ id: 't1', name: 't1', capacity: 10 }],
+			{},
+			{ t1: [2, 3] }
+		);
+		expect(rows[0]).toMatchObject({ tableId: 't1', seat: undefined });
+		expect(rows[1]).toMatchObject({ tableId: 't1', seat: 4 });
+		expect(unresolved).toBe(1);
+	});
+
+	it('leaves a row unassigned when two tables share the name', () => {
+		const { rows, unresolved } = resolveImportTables(
+			[{ table: 'Table 5', seat: 1 }],
+			[
+				{ id: 't1', name: 'Table 5', capacity: 10 },
+				{ id: 't2', name: ' table 5 ', capacity: 10 }
+			]
+		);
+		expect(rows[0]).toMatchObject({ tableId: undefined, seat: undefined });
+		expect(unresolved).toBe(1);
+	});
+
 	it('counts guests already on the table before the CSV rows', () => {
 		const { rows, unresolved } = resolveImportTables(
 			[
