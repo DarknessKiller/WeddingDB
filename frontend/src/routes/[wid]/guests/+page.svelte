@@ -279,6 +279,9 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   function requestDelete(guest: Guest) {
+    // Focus the trigger first: the menu item that opened this goes away in the same
+    // flush, and restoring focus to a removed element lands on <body> after Cancel.
+    menuReturnFocus?.focus();
     contextMenu = null;
     deleteTarget = guest;
     showDeleteConfirm = true;
@@ -292,6 +295,7 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   async function unassignGuest(guest: Guest) {
+    menuReturnFocus?.focus();
     contextMenu = null;
     unassignTarget = guest;
     showUnassignConfirm = true;
@@ -325,6 +329,7 @@ import Users from 'lucide-svelte/icons/users';
 
   async function openMoveTable(guest: Guest) {
     const forWid = wid;
+    menuReturnFocus?.focus();
     moveGuest = guest;
     contextMenu = null;
     try {
@@ -926,7 +931,7 @@ import Users from 'lucide-svelte/icons/users';
     class="fixed z-[600] bg-white/95 backdrop-blur-xl border border-black/[0.06] rounded-xl shadow-xl py-1.5 min-w-[180px]"
     style={getMenuStyle(contextMenu.x, contextMenu.y)} onclick={(e) => e.stopPropagation()}
     onkeydown={menuKeydown}>
-    <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => { $drawerStartEditing = true; openGuest(contextMenu!.guest); contextMenu = null; }}>
+    <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => { menuReturnFocus?.focus(); $drawerStartEditing = true; openGuest(contextMenu!.guest); contextMenu = null; }}>
       <Pencil class="w-4 h-4" /> Edit
     </button>
     <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => openMoveTable(contextMenu!.guest)}>
