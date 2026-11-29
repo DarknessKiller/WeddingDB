@@ -158,6 +158,8 @@ docker compose pull migrate app && docker compose up -d
 
 New releases are tagged `v*`, and `latest` tracks the newest tag. Images are published without the `v` (tag `v0.14.6` publishes `:0.14.6`). To pin a version, use `ghcr.io/darknesskiller/weddingdb:0.14.6`. Do not upgrade on an event day.
 
+The compose network is pinned to `172.30.255.0/28` so `TRUSTED_PROXIES` can trust only its gateway. A stack created before that pin keeps its old network, and Compose stops with a network config error. Run `docker compose down` and then `docker compose up -d` once to recreate it. Named volumes survive `down`; never add `-v`, which deletes the database.
+
 ## Local development
 
 ### Frontend
@@ -193,7 +195,7 @@ Server runs at `http://localhost:8080`.
 | `PORT` | Server port | `8080` |
 | `PUBLIC_URL` | Public server URL (used in OpenAPI spec) | `http://localhost:{PORT}` |
 | `CORS_ORIGIN` | Allowed CORS origin (credentials allowed only for this origin; unset reflects request origin without credentials) | `http://localhost:5173` |
-| `TRUSTED_PROXIES` | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted | unset (header ignored) |
+| `TRUSTED_PROXIES` | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted. List proxy hops only: a client inside a trusted range can forge its address and bypass rate limits | unset (header ignored); compose sets `127.0.0.1/32,172.30.255.1/32` (loopback and the pinned `172.30.255.0/28` network gateway) |
 | `OTEL_ENABLED` | Enable OpenTelemetry tracing | `false` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP HTTP endpoint | `http://localhost:4318/v1/traces` |
 | `OTEL_LOG_SQL` | `all` records SQL text on `gorm.query` spans (may contain PII) | off |

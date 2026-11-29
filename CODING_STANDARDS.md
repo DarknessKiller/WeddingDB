@@ -344,17 +344,41 @@ list does not cover is a question for the owner, not a bug to fix.
    the guest and drops the delete, since its time can never catch up.
    Test: `TestSync_DeleteLosesLWW_Skipped`.
 5. **Replay is a no-op.** A mutation already applied reports `applied` and changes
-   nothing, notes included. Tests: `TestSync_ReplayOfAppliedBatchIsApplied`,
-   `TestSync_CheckInReplayDoesNotDuplicateNotes`, `TestSync_CheckOutReplayIsApplied`.
+   nothing, notes included. A written `mutationId` is stored per wedding in
+   `applied_mutations` in the write's transaction; a seen id answers `applied`
+   with the stored row and writes nothing, even after the clock lead that
+   clamped the first attempt has passed. Tests: `TestSync_ReplayOfAppliedBatchIsApplied`,
+   `TestSync_CheckInReplayDoesNotDuplicateNotes`, `TestSync_CheckOutReplayIsApplied`,
+   `TestSync_RetryAfterClockLeadPassedIsNoOp`.
 6. **Clocks never run ahead.** A future `clientUpdatedAt` is clamped to server time,
-   or to 1µs after `baseUpdatedAt` when sent, so a replay gets the same time.
-   A missing one fails. Tests: `TestSync_FutureClockClamped`,
-   `TestSync_FutureClockReplayIsNoOp`, `TestSync_ZeroClientTimeFails`.
+   or to 1ms after `baseUpdatedAt` cut to ms when sent, so a replay gets the same
+   time. The client cuts `baseUpdatedAt` to ms, so the next ms is the first
+   instant that beats the write it saw. A clamped create has no base: its retry
+   reuses the stored `created_at` and writes nothing, and any tombstone on its
+   id wins. A clamped update, check-in or check-out without a base takes the
+   guest's `created_at` too; such a check-in writes its note on that tie. A seen
+   mutation id is answered from `applied_mutations` before the write, so a tie
+   carrying an id writes its note; only a legacy client without one guesses
+   from the notes suffix. A slow clock with a base is raised to the same
+   1ms-after-base instant, capped at server time. The clamp sets only the
+   merge time: a check-in stores its arrival as `clientUpdatedAt` capped at
+   server time. A missing time fails. Tests: `TestSync_FutureClockClamped`,
+   `TestSync_FutureClockCheckInStoresArrivalNotBase`,
+   `TestSync_FutureClockReplayIsNoOp`, `TestSync_FutureClockClampBeatsMsCutBase`,
+   `TestSync_FutureClockCreateRetryKeepsLaterEdit`,
+   `TestSync_FutureClockCreateRetryAfterDeleteSkipped`,
+   `TestSync_FutureClockBaselessEditRetryKeepsLaterEdit`,
+   `TestSync_FutureClockBaselessCheckInKeepsNote`,
+   `TestSync_FutureClockTiedCheckInKeepsNote`, `TestSync_SlowClockEditBeatsSeenBase`,
+   `TestSync_ZeroClientTimeFails`.
 7. **Offline validates like online.** A field the online API refuses fails the
    mutation without retry. Test: `TestSync_UpdateValidatesLikeOnline`,
    `TestSync_CheckInRejectsNegativeAngbao`. A full guest cap, a full table or a taken seat stays
    retryable: another guest may be deleted or move off the seat while the edit
-   waits. Test: `TestSyncErrorRetryable_TransientConflicts`.
+   waits. Test: `TestSyncErrorRetryable_TransientConflicts`. A seat whose table
+   is gone, or that no longer fits it, is dropped instead: the guest lands
+   unseated and the rest of the create or update applies, since another device
+   deleted or shrank the table. Test: `TestSync_TableSeatValidation`.
 8. **One bad mutation fails alone.** A body item that cannot be decoded is
    answered `failed` with `retryable: false`. The rest of the batch applies.
    Test: `TestSync_MalformedMutationFailsAlone`. A `failed` mutation is dropped by
@@ -437,12 +461,30 @@ Files: `backend/internal/services/auth_service.go`, `backend/internal/middleware
   consumed token ends the session too. Test: `TestTokenRepo_DeleteChainFollowsSuccessors`.
 - Admin revoke deletes the user's refresh tokens in Postgres, loads `tv` (so INCR
   on an emptied Redis starts above the stored value), increments it, then raises
-  `admin_users.token_version` to the new value (never lowers it).
-- Login lockouts (`CheckLoginIPRate`, `CheckLoginAccountRate`) reserve a slot with
-  an atomic INCR before the password check, so parallel guesses cannot all pass.
-  Every outcome except a wrong password returns the slot (`ReleaseLoginIP`,
-  `ReleaseLoginAccount`); the release never recreates an expired key. Test:
-  `TestLoginAccountRate_ConcurrentBurstCapped`.
+  `admin_users.token_version` to the new value (never lowers it). A Redis restored
+  from an old snapshot can hold less than Postgres, so after the INCR the revoke
+  raises the key to the stored value plus one when it is not already above it.
+  Test: `TestRevokeUserTokens_StaleRedisSnapshotGoesAboveDurableVersion`.
+- The account lockout (`CheckLoginAccountRate`) reserves a slot with an atomic
+  INCR before the password check, so parallel guesses cannot all pass. Every
+  outcome except a wrong password returns the slot (`ReleaseLoginAccount`); the
+  release never recreates an expired key and runs on `context.WithoutCancel`, so
+  a client disconnect cannot keep the slot. Tests:
+  `TestLoginAccountRate_ConcurrentBurstCapped`,
+  `TestReleaseLoginAccount_CanceledContextStillReleases`. The per-IP cap
+  (`CheckLoginIPRate`) only reads the count and `RecordLoginIPFailure` counts a
+  wrong password, so logins in flight behind one venue NAT hold no slot. Test:
+  `TestLoginIPRate_CountsFailuresOnly`.
+- Every rate-limit key takes its address from `clientIP` (`handlers/auth.go`),
+  which collapses IPv6 to its /64. One subscriber owns a whole /64, so per-/128
+  keys would let it rotate addresses past every limit. Test:
+  `TestClientIP_BucketsIPv6By64`.
+- Change-password skips the current-password proof only when both the DB flag
+  and the session's `fpc` claim are set. A pre-reset session that races an admin
+  reset has no claim and must prove the password. The write is a compare-and-swap
+  on the verified hash (`AdminRepo.UpdateIfPassword`), so a reset landing during
+  bcrypt wins and change-password returns 409. Test:
+  `TestAdminRepo_UpdateIfPasswordLosesToReset`.
 - Refresh tokens rotate in one Postgres transaction (`TokenRepo.Rotate`). A
   conditional update on `rotated_at IS NULL` lets exactly one concurrent caller win.
   The loser gets the successor token. The claim reads `wedding_id` back, so a
@@ -474,13 +516,16 @@ Files: `backend/internal/services/auth_service.go`, `backend/internal/middleware
 - Revoke returns 500 on a Redis error. The admin retries.
 - Self-revoke is rejected with a bad request.
 - Blacklisting an expired token is a no-op.
-- Deleting a user revokes their sessions first, then removes the account row and
-  their `user_weddings` grants in one transaction. Revoking first keeps the action
-  retryable: once the row is gone, a failed revoke cannot be retried here.
+- Deleting a user revokes their sessions, removes the account row and their
+  `user_weddings` grants in one transaction, then revokes again. The second revoke
+  closes the window where a login between the two calls mints a token at the new
+  version. A retry that finds the row already gone revokes again and returns 404.
 - Admin actions that end a session (account delete, wedding unassign, role change,
   password reset) and self-service change-password return 503 when revocation
   fails, instead of reporting success while the old session still works. Logout
-  stays best-effort.
+  stays best-effort. Wedding assignment revokes only when it removes a grant;
+  saving an unchanged set keeps every session.
+  Test: `TestAssignWeddings_UnchangedGrantsKeepSessions`.
 - An admin password reset sets `ForcePasswordChange`. The next change-password call
   skips the current-password proof once, clears the flag, and revokes sessions.
 - Access tokens carry the flag as the `fpc` claim, set at mint. While it is set,
