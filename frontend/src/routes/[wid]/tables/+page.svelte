@@ -265,10 +265,12 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   async function confirmDelete() {
-    if (!deleteTarget) return;
+    const target = deleteTarget;
+    if (!target) return;
     showDeleteConfirm = false;
-    await handleDelete(deleteTarget);
-    deleteTarget = null;
+    await handleDelete(target);
+    // A dialog reopened for the same table while this ran must keep its target.
+    if (!showDeleteConfirm) deleteTarget = null;
   }
 
   async function handleDelete(table: BanquetTable) {
@@ -283,7 +285,6 @@ import Map from 'lucide-svelte/icons/map';
     } catch (e: any) {
       addToast(e.message ?? 'Delete failed', 'error');
     }
-    contextMenu = null;
   }
 
   function handleCtx(e: MouseEvent, table: BanquetTable) {
