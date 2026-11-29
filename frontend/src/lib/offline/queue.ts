@@ -33,7 +33,7 @@ function setQueue(wid: string, q: QueuedMutation[]) {
 	}
 }
 
-const QUEUE_CAP = 500;
+export const QUEUE_CAP = 500;
 
 // A create that keeps failing (seat taken, table full) is fixed by a later edit
 // only if the edit reaches the create itself: folded in, the next drain sends the
@@ -207,16 +207,21 @@ const SYNC_CHUNK = 100;
 const SYNC_CHUNK_BYTES = 900_000;
 const utf8 = new TextEncoder();
 
-/** Mutations from `start`, up to SYNC_CHUNK of them and SYNC_CHUNK_BYTES; always at least one. */
-export function nextChunk(q: QueuedMutation[], start: number): QueuedMutation[] {
+/** Items from `start` under the body cap, at most `max` of them; always at least one. */
+export function nextByteChunk<T>(items: T[], start: number, max = Infinity): T[] {
 	let end = start;
 	let bytes = 0;
-	while (end < q.length && end - start < SYNC_CHUNK) {
-		bytes += utf8.encode(JSON.stringify(q[end])).length + 1;
+	while (end < items.length && end - start < max) {
+		bytes += utf8.encode(JSON.stringify(items[end])).length + 1;
 		if (bytes > SYNC_CHUNK_BYTES && end > start) break;
 		end++;
 	}
-	return q.slice(start, end);
+	return items.slice(start, end);
+}
+
+/** Mutations from `start`, up to SYNC_CHUNK of them and SYNC_CHUNK_BYTES; always at least one. */
+export function nextChunk(q: QueuedMutation[], start: number): QueuedMutation[] {
+	return nextByteChunk(q, start, SYNC_CHUNK);
 }
 
 export type SyncSummary = { applied: number; skipped: number; dropped: number };

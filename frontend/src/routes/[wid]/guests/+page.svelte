@@ -8,7 +8,7 @@
   import { guestList, guestMap, guestLoadState, refreshGuests } from '#lib/stores/guestEvents.ts';
   import { goto } from '$app/navigation';
   import { deleteGuest as apiDeleteGuest, queueDeleteGuests, updateGuest, assignSeat, unassignSeat, bulkImportGuests, fetchAllGuests, genId } from '#lib/api/guests.ts';
-  import { syncQueue } from '#lib/offline/queue.ts';
+  import { syncQueue, getQueue, QUEUE_CAP, nextByteChunk } from '#lib/offline/queue.ts';
   import type { GuestImportData } from '#lib/api/guests.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
   import { parseCsv, csvToGuests, resolveImportTables, type CsvGuestRow } from '#lib/utils/csv.ts';
@@ -24,7 +24,6 @@
   import { toGuest } from '#lib/utils/guestTransform.ts';
   import { tableName } from '#lib/utils/tableName.ts';
   import { tableHeadcount } from '#lib/utils/reservation.ts';
-  import { getQueue } from '#lib/offline/queue.ts';
   import Search from 'lucide-svelte/icons/search';
 import Download from 'lucide-svelte/icons/download';
 import Upload from 'lucide-svelte/icons/upload';
@@ -426,6 +425,9 @@ import Users from 'lucide-svelte/icons/users';
     if (importPreview.length === 0) return;
     // A wid switch mid-import must not import this preview into another wedding.
     const forWid = wid;
+    // Snapshot: the file input stays usable, and a file picked while the requests
+    // below are in flight must not change what this import sends.
+    const preview = importPreview;
     importing = true;
     try {
       // Resolve against a fresh list: the layout's cached tables can be empty or
@@ -464,11 +466,11 @@ import Users from 'lucide-svelte/icons/users';
         for (let i = 0; i < g.pax; i++) seats.add(g.seatNumber + i);
         existingSeats[g.tableId] = seats;
       }
-      const { rows: resolved, unresolved } = resolveImportTables(importPreview, currentTables, existingPax, existingSeats);
+      const { rows: resolved, unresolved } = resolveImportTables(preview, currentTables, existingPax, existingSeats);
       if (unresolved > 0) {
         addToast(`${unresolved} row(s) kept unseated: table name missing or not found, seat already taken, or table capacity exceeded`, 'error');
       }
-      const result = await bulkImportGuests(forWid, resolved.map(g => ({
+      const rows = resolved.map(g => ({
         id: g.id,
         name: g.name,
         email: g.email,
@@ -479,9 +481,25 @@ import Users from 'lucide-svelte/icons/users';
         dietary: g.dietary,
         tableId: g.tableId,
         seatNum: g.seat,
-      })));
+      }));
+      // The server caps a request body at 1 MiB, so a large CSV goes up in
+      // byte-bounded chunks. Rows keep their client ids, so a retry is idempotent.
+      let imported = 0;
+      for (let start = 0; start < rows.length; ) {
+        const chunk = nextByteChunk(rows, start);
+        try {
+          imported += (await bulkImportGuests(forWid, chunk)).imported;
+        } catch (e) {
+          if (imported > 0) {
+            throw new Error(`Imported ${imported} of ${rows.length} guest(s) before the import failed; retry is safe, the rows carry ids`);
+          }
+          throw e;
+        }
+        if (forWid !== wid) return;
+        start += chunk.length;
+      }
       if (forWid !== wid) return;
-      addToast(`Imported ${result.imported} guest(s)${result.imported === 0 ? ' (already-present rows skipped)' : ''}`, 'success');
+      addToast(`Imported ${imported} guest(s)${imported === 0 ? ' (already-present rows skipped)' : ''}`, 'success');
       showImportModal = false;
       importPreview = [];
       importFile = null;
@@ -980,8 +998,8 @@ import Users from 'lucide-svelte/icons/users';
         <p class="text-sm text-gray-600">Upload a CSV file with columns: <strong>name</strong> (required), email, pax, rsvp, vip, notes, dietary, table, seat</p>
 
         <div class="border-2 border-dashed border-gray-200 rounded-xl p-6 text-center hover:border-red/50 transition-colors">
-          <input type="file" accept=".csv" onchange={handleImportFile} class="sr-only peer" id="csv-input" />
-          <label for="csv-input" class="block cursor-pointer rounded-lg peer-focus-visible:ring-2 peer-focus-visible:ring-red">
+          <input type="file" accept=".csv" onchange={handleImportFile} disabled={importing} class="sr-only peer" id="csv-input" />
+          <label for="csv-input" class="block rounded-lg peer-focus-visible:ring-2 peer-focus-visible:ring-red {importing ? 'pointer-events-none opacity-50' : 'cursor-pointer'}">
             <FileText class="w-8 h-8 text-gray-500 mx-auto mb-2" />
             {#if importFile}
               <p class="text-sm font-semibold text-gray-900">{importFile.name}</p>

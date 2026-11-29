@@ -408,6 +408,18 @@ describe('offline queue storage', () => {
 		expect(new TextEncoder().encode(JSON.stringify({ mutations: first })).length).toBeLessThan(1024 * 1024);
 	});
 
+	it('nextByteChunk splits import rows by bytes and always returns one row', async () => {
+		const { nextByteChunk } = await import('./queue');
+		const rows = Array.from({ length: 50 }, (_, i) => ({ id: `i${i}`, name: 'A', notes: '\u5bb4'.repeat(20000) }));
+		const first = nextByteChunk(rows, 0);
+		expect(first.length).toBeGreaterThan(0);
+		expect(first.length).toBeLessThan(rows.length);
+		expect(new TextEncoder().encode(JSON.stringify(first)).length).toBeLessThan(900_000);
+		// A row over the cap alone still goes out, so the loop cannot spin.
+		const huge = [{ notes: 'x'.repeat(901_000) }];
+		expect(nextByteChunk(huge, 0)).toHaveLength(1);
+	});
+
 	it('413 keeps the chunk instead of discarding it', async () => {
 		const { enqueue, getQueue, syncQueue } = await import('./queue');
 		enqueue('w1', mutation(1));
