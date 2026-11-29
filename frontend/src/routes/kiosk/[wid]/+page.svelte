@@ -31,15 +31,43 @@ import X from 'lucide-svelte/icons/x';
   let layoutLoading = $state(true);
   let layoutError = $state(false);
   let layoutLoaded = $state(false);
+  // Latest layout load: an aborted or replaced one must not report an error or
+  // clear the loading state of the load that took its place.
+  let layoutRequest = 0;
+  // A poll must not replace a layout fetch still running: the 15s poll equals
+  // the fetch timeout, so on a slow link the layout would never settle.
+  let layoutInFlight = false;
+  // A load skipped because one was in flight: rerun once the current one settles,
+  // so a guest pick that needs the layout is not dropped.
+  let layoutStale = false;
   async function loadLayout() {
+    if (layoutInFlight) {
+      layoutStale = true;
+      return; // skip while a fetch is still in flight
+    }
+    layoutInFlight = true;
+    const req = ++layoutRequest;
+    const signal = pageAbort.signal;
     // Polls must not flip the loaded layout back to loading.
     if (!layoutLoaded) layoutLoading = true;
     try {
-      const l = await getPublicLayout(page.params.wid ?? '', { signal: pageAbort.signal });
+      const l = await getPublicLayout(page.params.wid ?? '', { signal });
+      if (signal.aborted || req !== layoutRequest) return;
       tables = l.tables; elements = l.elements; hallWidth = l.hallWidth; hallHeight = l.hallHeight;
       layoutLoaded = true; layoutError = false;
-    } catch { layoutError = true; }
-    finally { layoutLoading = false; }
+    } catch {
+      if (signal.aborted || req !== layoutRequest) return;
+      layoutError = true;
+    }
+    finally {
+      if (req === layoutRequest) layoutInFlight = false;
+      if (!signal.aborted && req === layoutRequest) layoutLoading = false;
+      // Not after onDestroy aborted the page: that would fetch post-unmount.
+      if (req === layoutRequest && layoutStale && !signal.aborted) {
+        layoutStale = false;
+        loadLayout();
+      }
+    }
   }
   function retry() {
     guestsError = false; layoutError = false; // show the loading state instead of a dead-looking error
@@ -48,7 +76,9 @@ import X from 'lucide-svelte/icons/x';
     pageAbort.abort();
     pageAbort = new AbortController();
     guestsRequest++; // retire the in-flight load's finally block
+    layoutRequest++; // retire the in-flight layout load's finally block
     guestsInFlight = false;
+    layoutInFlight = false;
     loadGuests(pageAbort.signal); loadLayout(); loadKioskConfig();
   }
   let query = $state('');
