@@ -34,7 +34,9 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   let tableId = $state(untrack(() => guest.tableId != null ? String(guest.tableId) : (tables.length ? String(tables[0].id) : '')));
   let seatNum = $state(untrack(() => guest.seatNumber ?? 1));
   // Stops the auto-pick from overwriting a seat the user (or a resync) chose.
-  let pickedTable = $state('');
+  // A guest who is already seated starts on that table, so opening the drawer and
+  // saving without a change moves nobody.
+  let pickedTable = $state(untrack(() => (guest.seatNumber != null ? tableId : '')));
 
   const capacity = $derived(tables.find(t => String(t.id) === tableId)?.capacity ?? 10);
 
