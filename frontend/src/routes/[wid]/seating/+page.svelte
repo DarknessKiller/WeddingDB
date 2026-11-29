@@ -37,6 +37,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
   let showMobilePanel = $state(false);
   let guestSearch = $state('');
   let assigningSeat = $state<number | null>(null);
+  let assigning = $state(false);
 
   // Swipe-to-dismiss for mobile panel
   let panelDragY = $state(0);
@@ -192,16 +193,23 @@ import Pencil from 'lucide-svelte/icons/pencil';
   }
 
   async function assignGuestToSeat(guest: Guest, seatNum: number) {
-    if (!selectedTable) return;
+    if (!selectedTable || assigning) return;
+    assigning = true;
+    const tableId = selectedTableId;
     try {
       const result = await assignSeat(wid, guest.id, String(selectedTable.id), seatNum);
-      assigningSeat = null;
-      guestSearch = '';
+      // A newer pick while the request ran owns the panel: do not clobber it.
+      if (assigningSeat === seatNum && selectedTableId === tableId) {
+        assigningSeat = null;
+        guestSearch = '';
+      }
       // A queued seat is not assigned yet: do not claim it.
       if (result === 'queued') addToast(`${guest.name} queued offline; not applied yet`, 'info');
       else addToast(`${guest.name} assigned to seat ${seatNum}`, 'success');
     } catch (e: any) {
       addToast(e.message ?? 'Assignment failed', 'error');
+    } finally {
+      assigning = false;
     }
   }
 
@@ -415,6 +423,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
             {#each filteredUnassignedGuests as guest}
               <button
                 onclick={() => { if (assigningSeat !== null) assignGuestToSeat(guest, assigningSeat); }}
+                disabled={assigning}
                 class="w-full flex items-center gap-3 p-2 rounded-lg hover:bg-gray-50 text-left transition-colors disabled:opacity-50"
               >
                 <div class="w-8 h-8 rounded-full bg-red-50 text-red flex items-center justify-center text-xs font-bold">
@@ -538,6 +547,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
             {#each filteredUnassignedGuests as guest}
               <button
                 onclick={() => assignGuestToSeat(guest, assigningSeat!)}
+                disabled={assigning}
                 class="w-full flex items-center gap-3 p-2 min-h-11 rounded-lg hover:bg-gray-50 text-left transition-colors disabled:opacity-50"
               >
                 <div class="w-8 h-8 rounded-full bg-red-50 text-red flex items-center justify-center text-xs font-bold">
