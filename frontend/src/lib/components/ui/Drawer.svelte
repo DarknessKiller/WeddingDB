@@ -353,7 +353,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         <button onclick={() => editing = true} class="drawer-icon-btn flex" aria-label="Edit">
           <Pencil class="w-5 h-5" />
         </button>
-        <button onclick={requestClose} class="drawer-icon-btn hidden sm:flex" aria-label="Close">
+        <button onclick={requestClose} class="drawer-icon-btn flex" aria-label="Close">
           <X class="w-5 h-5" />
         </button>
       </div>
