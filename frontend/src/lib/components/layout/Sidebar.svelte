@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { cn } from '#lib/utils/index.ts';
   import { sidebarCollapsed, getAuth } from '#lib/stores/index.ts';
   import LayoutDashboard from 'lucide-svelte/icons/layout-dashboard';
@@ -53,9 +54,20 @@ import FileDown from 'lucide-svelte/icons/file-down';
   function closeOnMobile() {
     if (window.innerWidth < 1024) $sidebarCollapsed = true;
   }
+
+  // Below 1024px the collapsed sidebar is only translated off-screen, so it
+  // stays focusable; inert keeps its links out of the Tab order there.
+  let narrow = $state(false);
+  onMount(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const sync = () => { narrow = mq.matches; };
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  });
 </script>
 
-<aside class={cn(
+<aside inert={$sidebarCollapsed && narrow} class={cn(
   "sidebar-root",
   $sidebarCollapsed ? "sidebar-collapsed" : "sidebar-expanded"
 )}>
