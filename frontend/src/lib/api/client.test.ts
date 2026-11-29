@@ -40,6 +40,7 @@ beforeEach(async () => {
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
 	delete (globalThis as any).window;
 	delete (globalThis as any).localStorage;
 });
@@ -201,6 +202,18 @@ describe('apiFetch refresh recovery', () => {
 		expect(isNetworkError(new Error('Failed to list guests: 403'))).toBe(false);
 		expect(isNetworkError(new Error('Failed to list guests: 500'))).toBe(false);
 		// A stalled request cut by the timeout must queue like a dropped one.
+		expect(isNetworkError(new DOMException('timed out', 'TimeoutError'))).toBe(true);
+	});
+
+	it('does not call a rejection from a received response a network error while offline', async () => {
+		vi.stubGlobal('navigator', { onLine: false });
+		const { isNetworkError } = await import('./client');
+		// guests.ts builds these from a real 4xx body: the server answered, so the edit
+		// must fail visibly instead of being queued as offline.
+		expect(isNetworkError(new Error('Seat 3 is taken'))).toBe(false);
+		expect(isNetworkError(new Error('Failed to list guests: 403'))).toBe(false);
+		// A failed request still queues.
+		expect(isNetworkError(new TypeError('Failed to fetch'))).toBe(true);
 		expect(isNetworkError(new DOMException('timed out', 'TimeoutError'))).toBe(true);
 	});
 

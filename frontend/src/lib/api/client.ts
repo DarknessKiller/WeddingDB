@@ -22,10 +22,15 @@ export function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
 // Chrome/Firefox say "Failed to fetch"/"NetworkError"; Safari says "Load failed".
 // A failed request is a fallback-to-cache case; a 4xx is not.
 export function isNetworkError(e: unknown): boolean {
-	if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
 	const name = (e as { name?: string } | null)?.name;
+	// Only fetch itself throws these; nothing builds one from a response.
 	if (name === 'TimeoutError' || name === 'AbortError') return true;
-	return e instanceof TypeError && /failed to fetch|networkerror|load failed/i.test((e as Error).message || '');
+	if (e instanceof TypeError && /failed to fetch|networkerror|load failed/i.test((e as Error).message || '')) return true;
+	// `navigator.onLine` is a hint, not proof. A plain Error carries the server's own
+	// text because guests.ts built it from a received Response, so a stale offline
+	// flag must not turn that rejection into a queued edit.
+	if (e instanceof Error && name === 'Error') return false;
+	return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
 // The guest cache may seed the list only on a network failure, and only on the first load:
