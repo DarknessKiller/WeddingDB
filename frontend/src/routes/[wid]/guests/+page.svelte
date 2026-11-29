@@ -659,6 +659,13 @@ import Users from 'lucide-svelte/icons/users';
       return;
     }
     const seatsNeeded = moving.reduce((sum, g) => sum + g.pax, 0);
+    // Offline each guest queues a move, and one already in the target table queues
+    // two. Refuse before the loop: a full queue throws mid-loop, where the rollback
+    // cannot queue either and half the batch stays moved.
+    if (getQueue(forWid).length + 2 * moving.length > QUEUE_CAP) {
+      addToast(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before moving ${moving.length} guests`, 'error');
+      return;
+    }
     // The server caps a table by total pax (seated or not), so seat numbers alone
     // understate it: reject here instead of failing mid-loop after partial moves.
     const headcount = tableHeadcount(allGuests.filter(g => !selectedIds.has(g.id)), bulkMoveTableId);
