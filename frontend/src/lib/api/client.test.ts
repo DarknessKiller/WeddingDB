@@ -262,3 +262,43 @@ describe('apiFetch refresh recovery', () => {
 		expect(localStorage.getItem('weddingdb_refresh_token')).toBeNull();
 	});
 });
+
+// Safari < 17.4 has no AbortSignal.any: the cap must still fire there.
+describe('withTimeout without AbortSignal.any', () => {
+	it('aborts after ms with a TimeoutError the cache fallback accepts', async () => {
+		vi.useFakeTimers();
+		const any = AbortSignal.any;
+		(AbortSignal as any).any = undefined;
+		try {
+			const { withTimeout, isNetworkError } = await import('./client');
+			const caller = new AbortController();
+			const signal = withTimeout(50, caller.signal);
+
+			await vi.advanceTimersByTimeAsync(60);
+			expect(signal.aborted).toBe(true);
+			expect((signal.reason as DOMException).name).toBe('TimeoutError');
+			expect(isNetworkError(signal.reason)).toBe(true);
+		} finally {
+			(AbortSignal as any).any = any;
+			vi.useRealTimers();
+		}
+	});
+
+	it('forwards the caller abort soon, and an already-aborted signal at once', async () => {
+		const any = AbortSignal.any;
+		(AbortSignal as any).any = undefined;
+		try {
+			const { withTimeout } = await import('./client');
+			const caller = new AbortController();
+			const signal = withTimeout(60_000, caller.signal);
+			caller.abort();
+			expect(signal.aborted).toBe(true);
+
+			const done = new AbortController();
+			done.abort();
+			expect(withTimeout(60_000, done.signal).aborted).toBe(true);
+		} finally {
+			(AbortSignal as any).any = any;
+		}
+	});
+});

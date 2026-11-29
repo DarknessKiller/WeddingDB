@@ -13,10 +13,25 @@ let refreshPromise: Promise<boolean> | null = null;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 // withTimeout caps a request at ms, still honouring the caller's abort signal.
-// shortcut: without AbortSignal.any (Safari < 17.4) the caller's signal wins and the cap is dropped; fine until old kiosk tablets are retired.
 export function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
 	if (!signal) return AbortSignal.timeout(ms);
-	return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : signal;
+	if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, AbortSignal.timeout(ms)]);
+	// No AbortSignal.any (Safari < 17.4): combine both by hand. Dropping the cap
+	// instead would let one stalled fetch hang a poll forever.
+	const ctrl = new AbortController();
+	let timer: ReturnType<typeof setTimeout>;
+	const onAbort = () => {
+		clearTimeout(timer);
+		signal.removeEventListener('abort', onAbort);
+		ctrl.abort(signal.reason);
+	};
+	timer = setTimeout(() => {
+		signal.removeEventListener('abort', onAbort);
+		ctrl.abort(new DOMException('timeout', 'TimeoutError'));
+	}, ms);
+	if (signal.aborted) onAbort();
+	else signal.addEventListener('abort', onAbort, { once: true });
+	return ctrl.signal;
 }
 
 // Chrome/Firefox say "Failed to fetch"/"NetworkError"; Safari says "Load failed".
