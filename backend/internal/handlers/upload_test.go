@@ -354,6 +354,21 @@ func TestUpload_NewHashWritesOneFileAndOneIndexLine(t *testing.T) {
 	}
 }
 
+// A file that never reaches the index must not survive: prune-uploads deletes
+// unindexed files after 24h, so answering 201 would hand the client a URL that
+// dies later.
+func TestUpload_IndexWriteFailureDiscardsFile(t *testing.T) {
+	t.Chdir(t.TempDir())
+	testutil.NoErr(t, os.MkdirAll(filepath.Join("uploads", ".hash-index"), 0755))
+	rec := postUpload(t, fuego.NewServer(fuego.WithAddr(":0")), "a.png", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01})
+	if rec.Code >= 200 && rec.Code < 300 {
+		t.Fatalf("status = %d, want an error when the index cannot be written: %s", rec.Code, rec.Body.String())
+	}
+	if n := storedFileCount(t); n != 0 {
+		t.Fatalf("uploads holds %d files, want 0: an unindexed file would be pruned while still in use", n)
+	}
+}
+
 // A hash-index hit whose file was removed must not answer a dead URL: the upload
 // writes the file again and answers 201 with a path that exists.
 func TestUpload_StaleIndexEntryIsRewritten(t *testing.T) {

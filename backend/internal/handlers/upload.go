@@ -263,19 +263,20 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 
 	// Append hash to index file, under the lock taken before the lookup.
 	f, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		// Index write failure is non-critical: the file is already saved.
-		slog.Warn("upload index append unavailable", "err", err)
-	} else {
-		if _, err := fmt.Fprintf(f, "%s %s\n", hash, filename); err != nil {
-			slog.Warn("write upload index failed", "err", err)
-		}
-		// The file is already fsynced: an unsynced index line would make
-		// prune-uploads treat a live file as an orphan after 24h.
-		if err := f.Sync(); err != nil {
-			slog.Warn("sync upload index failed", "err", err)
+	if err == nil {
+		if _, err = fmt.Fprintf(f, "%s %s\n", hash, filename); err == nil {
+			// The file is already fsynced: an unsynced index line would make
+			// prune-uploads treat a live file as an orphan after 24h.
+			err = f.Sync()
 		}
 		closeLogged(f)
+	}
+	if err != nil {
+		// An unindexed file is pruned after 24h while the client still uses its
+		// URL, so the upload fails and the file goes with it.
+		slog.Warn("write upload index failed", "err", err)
+		removeLogged(filePath)
+		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
 
 	c.SetStatus(201)
