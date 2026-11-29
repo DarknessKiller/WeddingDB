@@ -1028,9 +1028,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
               onTableClick={mode === 'edit'
                 ? (e: any) => selectItem(t.id, e)
                 : () => onTableClick?.(t.id)}
-              onSeatClick={mode === 'edit'
+              onSeatClick={mode === 'edit' || !onSeatClick
                 ? undefined
-                : (seatNum, guest) => onSeatClick?.(t.id, seatNum, guest)}
+                : (seatNum, guest) => onSeatClick(t.id, seatNum, guest)}
               ondragstart={(e: any) => handleDragStart(t.id, e)}
               ondragmove={handleDragMove}
               ondragend={(e: any) => handleDragEnd(t.id, e)}
