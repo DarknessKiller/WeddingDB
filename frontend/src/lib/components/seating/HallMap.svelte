@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, onDestroy, tick, untrack } from 'svelte';
   import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
   import BanquetTableComponent from './BanquetTable.svelte';
   import HallElementNode from './HallElementNode.svelte';
@@ -197,16 +197,24 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     skipGuard = false;
   });
 
+  // Snapshot only on the transition into edit mode. A background reload changes
+  // tables/elements while editing, and re-copying them would wipe the canvas and
+  // the undo history.
+  let snapshotFor: 'view' | 'edit' = 'view';
   $effect(() => {
-    if (mode === 'edit') {
-      editTables = JSON.parse(JSON.stringify(tables));
-      editElements = JSON.parse(JSON.stringify(elements));
-      editHallWidth = hallWidth;
-      editHallHeight = hallHeight;
-      selectedIds = [];
-      resetHistory(clone({ tables, elements, hallWidth, hallHeight }));
+    const next = mode;
+    if (next === snapshotFor) return;
+    snapshotFor = next;
+    selectedIds = [];
+    if (next === 'edit') {
+      untrack(() => {
+        editTables = JSON.parse(JSON.stringify(tables));
+        editElements = JSON.parse(JSON.stringify(elements));
+        editHallWidth = hallWidth;
+        editHallHeight = hallHeight;
+        resetHistory(clone({ tables, elements, hallWidth, hallHeight }));
+      });
     } else {
-      selectedIds = [];
       history = [];
       historyIndex = -1;
       baseline = null;
