@@ -24,6 +24,10 @@ export function genId(): string {
 	return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 function nowIso() { return new Date().toISOString(); }
+// The queued replay's id, sent with the online write so the server records it in
+// the same transaction. If that write landed and only its response was lost, the
+// replay is a no-op instead of landing later at the pre-attempt client time.
+function mutationHeaders(mutationId: string) { return { 'X-Mutation-Id': mutationId }; }
 // The server stamp read before the online attempt: a write from another device
 // that lands while the request hangs must not become the queued edit's base.
 function baseStamp(guestId: string) { const t = serverStamp(guestId); return t != null ? new Date(t).toISOString() : null; }
@@ -162,17 +166,20 @@ export async function createGuest(weddingId: string, data: GuestCreateData): Pro
 	// One id for the POST and its queued fallback: if the POST landed but the
 	// response was lost, the replay merges into that guest instead of duplicating it.
 	const id = genId();
+	// One mutation id for the POST and its queued fallback, recorded server-side:
+	// the replay of a landed POST is then a no-op.
+	const mutationId = genId();
 	// Stamped before the attempt: a timed-out POST that landed must not replay as newer.
 	const clientUpdatedAt = nowIso();
 	try {
-		const res = await apiFetch(`/api/weddings/${weddingId}/guests`, { method: 'POST', body: JSON.stringify({ ...data, id }) });
+		const res = await apiFetch(`/api/weddings/${weddingId}/guests`, { method: 'POST', headers: mutationHeaders(mutationId), body: JSON.stringify({ ...data, id }) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to create guest'));
 		const resp: GuestResponse = await res.json();
 		applyIfCurrent(weddingId, resp);
 		return { guest: resp, status: 'applied' };
 	} catch (e) {
 		if (isNetworkError(e)) {
-			enqueue(weddingId, { mutationId: genId(), op: 'create', guestId: id, clientUpdatedAt, payload: data as unknown as Record<string, unknown> });
+			enqueue(weddingId, { mutationId, op: 'create', guestId: id, clientUpdatedAt, payload: data as unknown as Record<string, unknown> });
 			const now = nowIso();
 			const resp: GuestResponse = { id, weddingId, name: data.name, email: data.email || '', pax: data.pax, rsvp: data.rsvp, isVip: data.isVip, notes: data.notes, dietary: data.dietary, tableId: data.tableId ?? null, seatNum: data.seatNum ?? null, checkedInAt: null, angbaoAmt: data.angbaoAmt ?? null, giftItem: data.giftItem ?? null, createdAt: now, updatedAt: now };
 			// Local clock, not a server timestamp: insert without seeding the
@@ -204,10 +211,13 @@ function offlineGuestResponse(weddingId: string, guestId: string): GuestResponse
 export async function updateGuest(weddingId: string, guestId: string, data: Partial<GuestCreateData>): Promise<{ guest: GuestResponse | null; status: WriteStatus }> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: data as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, data); };
+	// One id for the PUT and its queued fallback: the server records it with the
+	// write, so a PUT that landed with a lost response is not re-applied on replay.
+	const mutationId = genId();
+	const doQueue = () => { enqueue(weddingId, { mutationId, op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: data as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, data); };
 	if (mustQueue(weddingId, guestId)) { doQueue(); return { guest: offlineGuestResponse(weddingId, guestId), status: 'queued' }; }
 	try {
-		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'PUT', body: JSON.stringify(data) });
+		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'PUT', headers: mutationHeaders(mutationId), body: JSON.stringify(data) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to update guest'));
 		const resp: GuestResponse = await res.json();
 		applyIfCurrent(weddingId, resp);
@@ -224,10 +234,13 @@ export async function updateGuest(weddingId: string, guestId: string, data: Part
 export async function deleteGuest(weddingId: string, guestId: string): Promise<'deleted' | 'queued'> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = (): 'queued' => { enqueue(weddingId, { mutationId: genId(), op: 'delete', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('delete', guestId); return 'queued'; };
+	// One id for the DELETE and its queued fallback, recorded server-side: a
+	// delete that landed with a lost response is not replayed.
+	const mutationId = genId();
+	const doQueue = (): 'queued' => { enqueue(weddingId, { mutationId, op: 'delete', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('delete', guestId); return 'queued'; };
 	if (mustQueue(weddingId, guestId)) return doQueue();
 	try {
-		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'DELETE' });
+		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'DELETE', headers: mutationHeaders(mutationId) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to delete guest'));
 		// Don't wait for the SSE echo: the row is gone from every store now.
 		removeGuest(guestId, true);
@@ -270,10 +283,13 @@ export async function checkInGuest(weddingId: string, guestId: string, notes?: s
 	// skips it instead of appending the notes twice.
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkin', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload ?? null }); optimisticPatch('checkin', guestId, payload); };
+	// One id for the POST and its queued fallback, recorded server-side: a check-in
+	// that landed with a lost response is not replayed, so its note is not doubled.
+	const mutationId = genId();
+	const doQueue = () => { enqueue(weddingId, { mutationId, op: 'checkin', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload ?? null }); optimisticPatch('checkin', guestId, payload); };
 	if (mustQueue(weddingId, guestId)) { doQueue(); return 'queued'; }
 	try {
-		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkin`, { method: 'POST', body: JSON.stringify({ notes: trimmed }) });
+		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkin`, { method: 'POST', headers: mutationHeaders(mutationId), body: JSON.stringify({ notes: trimmed }) });
 		if (res.status === 409) { const err = await res.json().catch(() => null); throw new ConflictError(err?.title || 'Guest already checked in'); }
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to check in guest'));
 		// Apply the server row: the SSE echo often lands first, and appending the
@@ -290,11 +306,14 @@ export async function checkInGuest(weddingId: string, guestId: string, notes?: s
 export async function checkOutGuest(weddingId: string, guestId: string): Promise<WriteStatus> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkout', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('checkout', guestId); };
+	// One id for the POST and its queued fallback, recorded server-side: a
+	// check-out that landed with a lost response is not re-applied on replay.
+	const mutationId = genId();
+	const doQueue = () => { enqueue(weddingId, { mutationId, op: 'checkout', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('checkout', guestId); };
 	if (mustQueue(weddingId, guestId)) { doQueue(); return 'queued'; }
 	const seen = serverStamp(guestId);
 	try {
-		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkout`, { method: 'POST' });
+		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkout`, { method: 'POST', headers: mutationHeaders(mutationId) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to check out guest'));
 		// A newer server row (the echo, or another device) already landed: keep it.
 		if (serverStamp(guestId) === seen) optimisticPatch('checkout', guestId);
@@ -311,11 +330,14 @@ export async function assignSeat(weddingId: string, guestId: string, tableId: st
 	const payload = { tableId, seatNum };
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = (): 'queued' => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, payload); return 'queued'; };
+	// One id for the POST and its queued fallback, recorded server-side: a seat
+	// move that landed with a lost response is not re-applied on replay.
+	const mutationId = genId();
+	const doQueue = (): 'queued' => { enqueue(weddingId, { mutationId, op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, payload); return 'queued'; };
 	if (mustQueue(weddingId, guestId)) return doQueue();
 	const seen = serverStamp(guestId);
 	try {
-		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'POST', body: JSON.stringify(payload) });
+		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'POST', headers: mutationHeaders(mutationId), body: JSON.stringify(payload) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to assign seat'));
 		// Seating maps read the shared guest store; patch it instead of relying on
 		// the SSE echo, so a save shows its new occupancy immediately. Skip it when
@@ -331,11 +353,13 @@ export async function assignSeat(weddingId: string, guestId: string, tableId: st
 export async function unassignSeat(weddingId: string, guestId: string): Promise<WriteStatus> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = (): WriteStatus => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: { tableId: null, seatNum: null } }); optimisticPatch('update', guestId, { tableId: null, seatNum: null }); return 'queued'; };
+	// Same id for the DELETE and its queued fallback, recorded server-side.
+	const mutationId = genId();
+	const doQueue = (): WriteStatus => { enqueue(weddingId, { mutationId, op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: { tableId: null, seatNum: null } }); optimisticPatch('update', guestId, { tableId: null, seatNum: null }); return 'queued'; };
 	if (mustQueue(weddingId, guestId)) return doQueue();
 	const seen = serverStamp(guestId);
 	try {
-		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'DELETE' });
+		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'DELETE', headers: mutationHeaders(mutationId) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to unassign seat'));
 		if (serverStamp(guestId) === seen) optimisticPatch('update', guestId, { tableId: null, seatNum: null });
 		return 'applied';

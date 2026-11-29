@@ -1728,3 +1728,196 @@ func TestMarkApplied_DuplicateIsIdempotent(t *testing.T) {
 		t.Fatalf("applied_mutations rows = %d, want 1", n)
 	}
 }
+
+// An online write carries the id its queued replay will use, and records it with
+// the write. The replay is then answered from applied_mutations instead of
+// landing again: a device whose clock runs ahead would otherwise re-apply the
+// write after its lead passed and revert an edit another device made meanwhile.
+func TestOnlineWrite_MutationIDMakesQueuedReplayNoOp(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	// The device's clock is an hour ahead; the queue drains after its lead passed.
+	ahead := time.Now().Add(time.Hour)
+
+	t.Run("create", func(t *testing.T) {
+		gid := uuid.New()
+		// The POST landed; only its response was lost.
+		_, err := svc.Create(ctx, &models.GuestRecord{ID: gid, WeddingID: wid, Name: "Mine", Pax: 1, RSVP: "no_response"}, "c1")
+		testutil.NoErr(t, err)
+		// Another device renames the guest before the queue drains.
+		_, err = svc.UpdatePatch(ctx, gid, wid, &GuestPatch{Name: "Theirs", Pax: 1})
+		testutil.NoErr(t, err)
+
+		res, err := svc.Sync(ctx, wid, []SyncMutation{{
+			MutationID: "c1", Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: ahead,
+			Payload: &SyncPayload{Name: "Mine", Pax: 1},
+		}})
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("replay of a landed create = %+v, want applied", res[0])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.Name != "Theirs" {
+			t.Fatalf("replay of a landed create reverted the rename: name %q, want %q", g.Name, "Theirs")
+		}
+	})
+
+	// The clock lead has passed by the time this queue drains: the replay is no
+	// longer clamped, so its pre-attempt time beats the edit another device made
+	// in between. Only the recorded id keeps it a no-op.
+	t.Run("update", func(t *testing.T) {
+		old := time.Now().Add(-2 * time.Hour)
+		// seedEdit writes a guest as another device left it: name Theirs, written
+		// 5 minutes after the online write at old. Seeded directly because the
+		// test cannot wait out the hours before the fast device's queue drains.
+		seedEdit := func(t *testing.T, name string) uuid.UUID {
+			t.Helper()
+			gid := uuid.New()
+			times := make(models.FieldTimes, len(guestGroups()))
+			for _, key := range guestGroups() {
+				times[key] = old
+			}
+			testutil.NoErr(t, db.Create(&models.GuestRecord{
+				ID: gid, WeddingID: wid, Name: name, Pax: 1, RSVP: "no_response",
+				CreatedAt: old, UpdatedAt: old.Add(5 * time.Minute), FieldTimes: times,
+			}).Error)
+			return gid
+		}
+
+		gid := seedEdit(t, "Mine")
+		// The PUT landed with its mutation id; only its response was lost.
+		_, err := svc.UpdatePatch(ctx, gid, wid, &GuestPatch{Name: "Mine", Pax: 1}, "u1")
+		testutil.NoErr(t, err)
+		// Another device renames the guest before the queue drains.
+		testutil.NoErr(t, db.Model(&models.GuestRecord{}).Where("id = ?", gid).Update("name", "Theirs").Error)
+
+		replay := []SyncMutation{{
+			MutationID: "u1", Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: old.Add(30 * time.Minute),
+			Payload: &SyncPayload{Name: "Mine", Pax: 1},
+		}}
+		res, err := svc.Sync(ctx, wid, replay)
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("replay of a landed update = %+v, want applied", res[0])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.Name != "Theirs" {
+			t.Fatalf("replay of a landed update reverted the rename: name %q, want %q", g.Name, "Theirs")
+		}
+
+		// Control: the same replay without the recorded id does revert the
+		// rename, so the assertion above is not vacuous.
+		control := seedEdit(t, "Mine")
+		testutil.NoErr(t, db.Model(&models.GuestRecord{}).Where("id = ?", control).Update("name", "Theirs").Error)
+		replay[0].MutationID, replay[0].GuestID = "", control.String()
+		res, err = svc.Sync(ctx, wid, replay)
+		testutil.NoErr(t, err)
+		g, err = svc.Get(ctx, control, wid)
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" || g.Name != "Mine" {
+			t.Fatalf("control replay = %+v, name %q; want applied and the unsaved rename", res[0], g.Name)
+		}
+	})
+
+	t.Run("checkin", func(t *testing.T) {
+		gid := uuid.New()
+		_, err := svc.Create(ctx, &models.GuestRecord{ID: gid, WeddingID: wid, Name: "Mine", Pax: 1, RSVP: "no_response"})
+		testutil.NoErr(t, err)
+		// The check-in landed with its note; only its response was lost.
+		_, err = svc.CheckIn(ctx, gid, wid, "brought hamper", "k1")
+		testutil.NoErr(t, err)
+		before, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+
+		res, err := svc.Sync(ctx, wid, []SyncMutation{{
+			MutationID: "k1", Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: ahead,
+			Payload: &SyncPayload{Notes: "brought hamper"},
+		}})
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("replay of a landed check-in = %+v, want applied", res[0])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.Notes != before.Notes || g.CheckedInAt == nil || !g.CheckedInAt.Equal(*before.CheckedInAt) {
+			t.Fatalf("replay of a landed check-in changed the row: notes %q arrival %v", g.Notes, g.CheckedInAt)
+		}
+	})
+}
+
+// A sync create that finds its guest already stored merges at the row's
+// created_at: the create already happened, so its payload cannot postdate the
+// edits made since, whatever the device's clock says.
+func TestSync_CreateOfStoredGuestMergesAtCreatedAt(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-10 * time.Minute)
+	// A row written through the create path: created_at, then its group times
+	// stamped a moment after.
+	times := make(models.FieldTimes, len(guestGroups()))
+	for _, key := range guestGroups() {
+		times[key] = stored.Add(time.Minute)
+	}
+	testutil.NoErr(t, db.Create(&models.GuestRecord{
+		ID: gid, WeddingID: wid, Name: "Theirs", Pax: 1,
+		CreatedAt: stored, UpdatedAt: stored.Add(time.Minute), FieldTimes: times,
+	}).Error)
+
+	// A slow device replays the create whose response it lost, five minutes
+	// after the row was written and before now, so nothing is clamped.
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		MutationID: "c2", Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: stored.Add(5 * time.Minute),
+		Payload: &SyncPayload{Name: "Mine", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "skipped" {
+		t.Fatalf("replayed create = %+v, want skipped", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Theirs" {
+		t.Fatalf("replayed create reverted the later edit: name %q, want %q", g.Name, "Theirs")
+	}
+}
+
+// A check-in or check-out that wins no group still records its id: the queued
+// replay of that same online write must not land later at a skewed time.
+func TestOnlineCheckInOut_NoWinPathRecordsMutationID(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	// Every group's write time is in the future, so both writes win nothing.
+	future := func(gid uuid.UUID) {
+		t.Helper()
+		times := make(models.FieldTimes, len(guestGroups()))
+		for _, key := range guestGroups() {
+			times[key] = time.Now().Add(time.Hour)
+		}
+		testutil.NoErr(t, db.Create(&models.GuestRecord{
+			ID: gid, WeddingID: wid, Name: "Alice", Pax: 1, RSVP: "no_response",
+			CreatedAt: time.Now(), UpdatedAt: time.Now(), FieldTimes: times,
+		}).Error)
+	}
+	applied := func(t *testing.T, mutationID string) {
+		t.Helper()
+		var n int64
+		testutil.NoErr(t, db.Model(&models.AppliedMutation{}).
+			Where("wedding_id = ? AND mutation_id = ?", wid, mutationID).Count(&n).Error)
+		if n != 1 {
+			t.Fatalf("applied_mutations rows for %s = %d, want 1", mutationID, n)
+		}
+	}
+
+	checkIn := uuid.New()
+	future(checkIn)
+	_, err := svc.CheckIn(ctx, checkIn, wid, "", "k1")
+	testutil.NoErr(t, err)
+	applied(t, "k1")
+
+	checkOut := uuid.New()
+	future(checkOut)
+	testutil.NoErr(t, svc.CheckOut(ctx, checkOut, wid, "o1"))
+	applied(t, "o1")
+}

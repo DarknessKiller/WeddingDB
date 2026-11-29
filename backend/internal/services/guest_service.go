@@ -190,8 +190,11 @@ func (s *GuestService) Get(ctx context.Context, id, weddingID uuid.UUID) (*model
 // that already names a guest in this wedding is a retried create: g becomes the
 // stored guest and nothing is written or published. An ID whose guest was
 // deleted is ErrGuestNotFound. An ID that belongs to another wedding is
-// ErrGuestIDTaken.
-func (s *GuestService) Create(ctx context.Context, g *models.GuestRecord) (bool, error) {
+// ErrGuestIDTaken. The optional mutation id is the id the client's offline queue
+// replays this write under: recording it in the same transaction makes that
+// replay a no-op, so a response lost on the way back cannot re-apply the write
+// later at a skewed client time.
+func (s *GuestService) Create(ctx context.Context, g *models.GuestRecord, mutationID ...string) (bool, error) {
 	var existing *models.GuestRecord
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if g.ID != uuid.Nil {
@@ -204,7 +207,7 @@ func (s *GuestService) Create(ctx context.Context, g *models.GuestRecord) (bool,
 			found, err := repo.FindByID(ctx, g.ID, g.WeddingID)
 			if err == nil {
 				existing = found
-				return nil
+				return markApplied(tx, g.WeddingID, mutationOf(mutationID))
 			}
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
@@ -216,7 +219,10 @@ func (s *GuestService) Create(ctx context.Context, g *models.GuestRecord) (bool,
 				return err
 			}
 		}
-		return s.createGuestTx(ctx, tx, g)
+		if err := s.createGuestTx(ctx, tx, g); err != nil {
+			return err
+		}
+		return markApplied(tx, g.WeddingID, mutationOf(mutationID))
 	})
 	if err != nil {
 		if g.ID != uuid.Nil && isGuestIDViolation(err) {
@@ -244,7 +250,7 @@ func isGuestIDViolation(err error) bool {
 
 // UpdatePatch merges a sparse online edit into the locked row and returns the
 // merged record. Absent fields keep their stored value, explicit null clears.
-func (s *GuestService) UpdatePatch(ctx context.Context, id, weddingID uuid.UUID, patch *GuestPatch) (*models.GuestRecord, error) {
+func (s *GuestService) UpdatePatch(ctx context.Context, id, weddingID uuid.UUID, patch *GuestPatch, mutationID ...string) (*models.GuestRecord, error) {
 	// A body carrying only unknown or unappliable keys (a bare seatNum) has
 	// nothing to merge, so the online edit answers 400 instead of a silent 200
 	// no-op. Offline sync treats the same payload as skipped, hence the guard
@@ -257,7 +263,12 @@ func (s *GuestService) UpdatePatch(ctx context.Context, id, weddingID uuid.UUID,
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
 		merged, applied, err = s.mergeGuestUpdate(ctx, tx, weddingID, id, patch, time.Now())
-		return err
+		if err != nil {
+			return err
+		}
+		// Marked even when the patch won no group: the queued replay must stay a
+		// no-op, just as this online request carrying the id was.
+		return markApplied(tx, weddingID, mutationOf(mutationID))
 	})
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -271,7 +282,7 @@ func (s *GuestService) UpdatePatch(ctx context.Context, id, weddingID uuid.UUID,
 	return merged, nil
 }
 
-func (s *GuestService) Delete(ctx context.Context, id, weddingID uuid.UUID) error {
+func (s *GuestService) Delete(ctx context.Context, id, weddingID uuid.UUID, mutationID ...string) error {
 	var guest *models.GuestRecord
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := repository.LockWedding(tx, weddingID); err != nil {
@@ -289,7 +300,7 @@ func (s *GuestService) Delete(ctx context.Context, id, weddingID uuid.UUID) erro
 			return err
 		}
 		guest = locked
-		return nil
+		return markApplied(tx, weddingID, mutationOf(mutationID))
 	})
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -409,7 +420,7 @@ func checkSeatNotTaken(ctx context.Context, tx *gorm.DB, g *models.GuestRecord) 
 	return checkSeatTx(ctx, tx, g.WeddingID, *g.TableID, g.ID, g.Pax, g.SeatNum)
 }
 
-func (s *GuestService) AssignSeat(ctx context.Context, guestID, weddingID, tableID uuid.UUID, seatNum int) error {
+func (s *GuestService) AssignSeat(ctx context.Context, guestID, weddingID, tableID uuid.UUID, seatNum int, mutationID ...string) error {
 	table := tableID.String()
 	patch := &GuestPatch{TableID: &table, SeatNum: &seatNum, set: map[string]bool{"tableId": true}}
 	var merged *models.GuestRecord
@@ -418,7 +429,10 @@ func (s *GuestService) AssignSeat(ctx context.Context, guestID, weddingID, table
 		// Wedding lock, guest lock, then table lock: the same order as every
 		// other write path, so a concurrent seat move and import cannot deadlock.
 		merged, _, err = s.mergeGuestUpdate(ctx, tx, weddingID, guestID, patch, time.Now())
-		return err
+		if err != nil {
+			return err
+		}
+		return markApplied(tx, weddingID, mutationOf(mutationID))
 	})
 	if err != nil {
 		return err
@@ -428,8 +442,8 @@ func (s *GuestService) AssignSeat(ctx context.Context, guestID, weddingID, table
 }
 
 // UnassignSeat clears the table and seat as one column group.
-func (s *GuestService) UnassignSeat(ctx context.Context, id, weddingID uuid.UUID) error {
-	_, err := s.UpdatePatch(ctx, id, weddingID, &GuestPatch{set: map[string]bool{"tableId": true}})
+func (s *GuestService) UnassignSeat(ctx context.Context, id, weddingID uuid.UUID, mutationID ...string) error {
+	_, err := s.UpdatePatch(ctx, id, weddingID, &GuestPatch{set: map[string]bool{"tableId": true}}, mutationID...)
 	return err
 }
 
@@ -437,7 +451,7 @@ func (s *GuestService) UnassignSeat(ctx context.Context, id, weddingID uuid.UUID
 // Non-empty notes are appended to the locked guest's existing notes.
 // Returns the merged row, and ErrAlreadyCheckedIn if the guest was already
 // checked in by another receptionist (FIFO conflict).
-func (s *GuestService) CheckIn(ctx context.Context, id, weddingID uuid.UUID, notes string) (*models.GuestRecord, error) {
+func (s *GuestService) CheckIn(ctx context.Context, id, weddingID uuid.UUID, notes string, mutationID ...string) (*models.GuestRecord, error) {
 	notes = strings.TrimSpace(notes)
 	if err := checkLen("Check-in notes", notes, MaxCheckInNoteLen); err != nil {
 		return nil, err
@@ -473,13 +487,17 @@ func (s *GuestService) CheckIn(ctx context.Context, id, weddingID uuid.UUID, not
 		merged = locked
 		won := mergeGuestWrite(locked, &candidate, now, carried)
 		if len(won) == 0 {
-			return nil
+			// The id is still recorded: the queued replay must not land later.
+			return markApplied(tx, weddingID, mutationOf(mutationID))
 		}
 		if err := validateGuestGroups(locked, won); err != nil {
 			return err
 		}
 		applied = true
-		return repo.Update(ctx, locked)
+		if err := repo.Update(ctx, locked); err != nil {
+			return err
+		}
+		return markApplied(tx, weddingID, mutationOf(mutationID))
 	})
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -493,7 +511,7 @@ func (s *GuestService) CheckIn(ctx context.Context, id, weddingID uuid.UUID, not
 	return merged, nil
 }
 
-func (s *GuestService) CheckOut(ctx context.Context, id, weddingID uuid.UUID) error {
+func (s *GuestService) CheckOut(ctx context.Context, id, weddingID uuid.UUID, mutationID ...string) error {
 	var merged *models.GuestRecord
 	applied := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -513,10 +531,14 @@ func (s *GuestService) CheckOut(ctx context.Context, id, weddingID uuid.UUID) er
 		candidate.CheckedInAt = nil
 		merged = locked
 		if won := mergeGuestWrite(locked, &candidate, now, []string{groupCheckedInAt}); len(won) == 0 {
-			return nil
+			// The id is still recorded: the queued replay must not land later.
+			return markApplied(tx, weddingID, mutationOf(mutationID))
 		}
 		applied = true
-		return repo.Update(ctx, locked)
+		if err := repo.Update(ctx, locked); err != nil {
+			return err
+		}
+		return markApplied(tx, weddingID, mutationOf(mutationID))
 	})
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -899,6 +921,9 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 		var (
 			g        *models.GuestRecord
 			existing bool
+			// existingAt is the stored row's created_at: the create already
+			// happened, so a merge of it must not win against later edits.
+			existingAt time.Time
 		)
 		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := repository.LockWedding(tx, weddingID); err != nil {
@@ -908,6 +933,7 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			stored, err := repo.FindByID(ctx, gid, weddingID)
 			if err == nil {
 				existing = true
+				existingAt = stored.CreatedAt
 				// A fresh clamp has no base, so this create already ran: merging
 				// it again at created_at would tie, and win, against the edits
 				// that followed it, such as a check-in note.
@@ -993,8 +1019,9 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			return SyncResult{GuestID: m.GuestID, Status: "applied", ServerRecord: g}
 		}
 		if existing {
-			// The guest already exists: treat the create as an update.
-			merged, applied, err := s.syncMerge(ctx, weddingID, gid, m.MutationID, m.Payload, opTime)
+			// The guest already exists: treat the create as an update, merged at
+			// its created_at because the create already happened.
+			merged, applied, err := s.syncMerge(ctx, weddingID, gid, m.MutationID, m.Payload, existingAt)
 			if errors.Is(err, ErrGuestNotFound) {
 				// Deleted between the existence check and the merge.
 				return s.syncGuestMissing(ctx, weddingID, gid, m.GuestID)
@@ -1268,12 +1295,20 @@ func (s *GuestService) syncMerge(ctx context.Context, weddingID, gid uuid.UUID, 
 // maxMutationIDLen caps a client mutation id; the client sends 22-character ids.
 const maxMutationIDLen = 64
 
+// mutationOf reads the optional mutation id an online write carried.
+func mutationOf(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[0]
+}
+
 // markApplied records a written mutation's id in the write's transaction, so
 // the id is stored exactly when the write commits. Legacy clients send none.
 // A duplicate id from an overlapping delivery is a no-op: the read that skipped
 // it ran outside this transaction, so its row can land first (invariant 5).
 func markApplied(tx *gorm.DB, weddingID uuid.UUID, mutationID string) error {
-	if mutationID == "" {
+	if mutationID == "" || len(mutationID) > maxMutationIDLen {
 		return nil
 	}
 	return tx.Clauses(clause.OnConflict{DoNothing: true}).
