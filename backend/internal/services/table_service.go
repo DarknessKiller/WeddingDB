@@ -113,9 +113,14 @@ func (s *TableService) Delete(ctx context.Context, id, weddingID uuid.UUID) erro
 			candidate := *g
 			candidate.TableID = nil
 			candidate.SeatNum = nil
-			if won := mergeGuestWrite(g, &candidate, now, []string{groupTableID}); len(won) == 0 {
-				continue
-			}
+			// A stored group time ahead of now (clock skew between replicas) must
+			// not win here: the table is gone, so the unseat always applies.
+			// Skipping would leave a dangling table_id.
+			stamp := stampGroups(g, []string{groupTableID}, now, true)
+			prevUpdated := g.UpdatedAt
+			mergeGuestWrite(g, &candidate, stamp, []string{groupTableID})
+			// updated_at must land strictly after the previous value.
+			bumpUpdatedAt(g, prevUpdated, stamp)
 			if err := guests.Update(ctx, g); err != nil {
 				return err
 			}
