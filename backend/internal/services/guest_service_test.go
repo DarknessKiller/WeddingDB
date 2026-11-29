@@ -221,3 +221,39 @@ func TestCheckInPromotesRSVPAndAppendsNotes(t *testing.T) {
 		}
 	})
 }
+
+// A checkout is an online write: a stored checkedInAt group time ahead of this
+// replica's clock must not make it lose, or an undo of a check-in returns
+// success while the guest stays checked in.
+func TestCheckOut_BeatsFutureStoredGroupTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	future := time.Now().Add(time.Hour)
+	checkedIn := time.Now().Add(-time.Hour)
+	g := &models.GuestRecord{
+		ID: uuid.New(), WeddingID: wid, Name: "Skewed", Pax: 1,
+		CheckedInAt: &checkedIn,
+		FieldTimes:  models.FieldTimes{groupCheckedInAt: future},
+		CreatedAt:   time.Now().Add(-time.Hour), UpdatedAt: future,
+	}
+	if err := db.Create(g).Error; err != nil {
+		t.Fatalf("seed guest: %v", err)
+	}
+
+	if err := svc.CheckOut(context.Background(), g.ID, wid); err != nil {
+		t.Fatalf("checkout: %v", err)
+	}
+
+	var got models.GuestRecord
+	if err := db.First(&got, "id = ?", g.ID).Error; err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got.CheckedInAt != nil {
+		t.Fatalf("guest still checked in at %v", got.CheckedInAt)
+	}
+	if stored := got.FieldTimes[groupCheckedInAt]; !stored.After(future) {
+		t.Fatalf("group time = %v, want it strictly after %v", stored, future)
+	}
+	if !got.UpdatedAt.After(g.UpdatedAt) {
+		t.Fatalf("updated_at = %v, want it strictly after %v", got.UpdatedAt, g.UpdatedAt)
+	}
+}

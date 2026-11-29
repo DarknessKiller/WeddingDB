@@ -343,3 +343,39 @@ func TestAssignSeat_RejectsOverflowingSeatNum(t *testing.T) {
 		t.Fatalf("seat MaxInt err = %v, want ErrSeatRange", err)
 	}
 }
+
+// A seat assign is an online write, so it must not lose to a stored tableId
+// time ahead of this replica's clock (replica skew): the seat applies, the
+// group time is raised, and updated_at moves forward.
+func TestAssignSeat_BeatsFutureStoredGroupTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	tid := seedTable(t, svc, wid, "T1", 10)
+	future := time.Now().Add(time.Hour)
+	g := &models.GuestRecord{
+		ID: uuid.New(), WeddingID: wid, Name: "Skewed", Pax: 1,
+		FieldTimes: models.FieldTimes{groupTableID: future},
+		CreatedAt:  time.Now().Add(-time.Hour), UpdatedAt: future,
+	}
+	if err := db.Create(g).Error; err != nil {
+		t.Fatalf("seed guest: %v", err)
+	}
+
+	if err := svc.AssignSeat(context.Background(), g.ID, wid, tid, 3); err != nil {
+		t.Fatalf("assign seat: %v", err)
+	}
+
+	var got models.GuestRecord
+	if err := db.First(&got, "id = ?", g.ID).Error; err != nil {
+		t.Fatalf("reload guest: %v", err)
+	}
+	if got.TableID == nil || *got.TableID != tid || got.SeatNum == nil || *got.SeatNum != 3 {
+		t.Fatalf("seat write lost: table=%v seat=%v", got.TableID, got.SeatNum)
+	}
+	// Strictly after: a tie reads as a replay on both sides.
+	if stored := got.FieldTimes[groupTableID]; !stored.After(future) {
+		t.Fatalf("group time = %v, want it strictly after %v", stored, future)
+	}
+	if !got.UpdatedAt.After(g.UpdatedAt) {
+		t.Fatalf("updated_at = %v, want it strictly after %v", got.UpdatedAt, g.UpdatedAt)
+	}
+}

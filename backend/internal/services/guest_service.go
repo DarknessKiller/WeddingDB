@@ -120,7 +120,9 @@ func (s *GuestService) createGuestTx(ctx context.Context, tx *gorm.DB, g *models
 // mergeGuestUpdate is the one write path for guest edits: lock the wedding,
 // lock the guest row, merge the carried groups, then validate and save the
 // merged row. A write that wins no group is not validated and not saved.
-func (s *GuestService) mergeGuestUpdate(ctx context.Context, tx *gorm.DB, weddingID, id uuid.UUID, patch *GuestPatch, at time.Time) (*models.GuestRecord, bool, error) {
+// online marks a server-stamped write, which must not lose to a replica whose
+// clock is ahead; sync passes client times and keeps the plain LWW rule.
+func (s *GuestService) mergeGuestUpdate(ctx context.Context, tx *gorm.DB, weddingID, id uuid.UUID, patch *GuestPatch, at time.Time, online bool) (*models.GuestRecord, bool, error) {
 	total, err := s.guestCountLocked(tx, weddingID)
 	if err != nil {
 		return nil, false, err
@@ -142,9 +144,15 @@ func (s *GuestService) mergeGuestUpdate(ctx context.Context, tx *gorm.DB, weddin
 	if err != nil {
 		return nil, false, err
 	}
-	won := mergeGuestWrite(locked, &candidate, at, carried)
+	prevUpdated := locked.UpdatedAt
+	stamp := stampGroups(locked, carried, at, online)
+	won := mergeGuestWrite(locked, &candidate, stamp, carried)
 	if len(won) == 0 {
 		return locked, false, nil
+	}
+	if online {
+		// updated_at must land strictly after the previous value.
+		bumpUpdatedAt(locked, prevUpdated, stamp)
 	}
 	if locked.Pax > existingPax && total-existingPax+locked.Pax > MaxGuestsPerWedding {
 		return nil, false, guestCapError(total, locked.Pax-existingPax)
@@ -262,7 +270,7 @@ func (s *GuestService) UpdatePatch(ctx context.Context, id, weddingID uuid.UUID,
 	applied := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
-		merged, applied, err = s.mergeGuestUpdate(ctx, tx, weddingID, id, patch, time.Now())
+		merged, applied, err = s.mergeGuestUpdate(ctx, tx, weddingID, id, patch, time.Now(), true)
 		if err != nil {
 			return err
 		}
@@ -428,7 +436,7 @@ func (s *GuestService) AssignSeat(ctx context.Context, guestID, weddingID, table
 		var err error
 		// Wedding lock, guest lock, then table lock: the same order as every
 		// other write path, so a concurrent seat move and import cannot deadlock.
-		merged, _, err = s.mergeGuestUpdate(ctx, tx, weddingID, guestID, patch, time.Now())
+		merged, _, err = s.mergeGuestUpdate(ctx, tx, weddingID, guestID, patch, time.Now(), true)
 		if err != nil {
 			return err
 		}
@@ -485,11 +493,16 @@ func (s *GuestService) CheckIn(ctx context.Context, id, weddingID uuid.UUID, not
 			carried = append(carried, groupNotes)
 		}
 		merged = locked
-		won := mergeGuestWrite(locked, &candidate, now, carried)
+		prevUpdated := locked.UpdatedAt
+		stamp := stampGroups(locked, carried, now, true)
+		won := mergeGuestWrite(locked, &candidate, stamp, carried)
 		if len(won) == 0 {
 			// The id is still recorded: the queued replay must not land later.
 			return markApplied(tx, weddingID, mutationOf(mutationID))
 		}
+		// updated_at must land strictly after the previous value: a client drops
+		// a newer row only on a strict comparison.
+		bumpUpdatedAt(locked, prevUpdated, stamp)
 		if err := validateGuestGroups(locked, won); err != nil {
 			return err
 		}
@@ -530,10 +543,13 @@ func (s *GuestService) CheckOut(ctx context.Context, id, weddingID uuid.UUID, mu
 		candidate := *locked
 		candidate.CheckedInAt = nil
 		merged = locked
-		if won := mergeGuestWrite(locked, &candidate, now, []string{groupCheckedInAt}); len(won) == 0 {
+		prevUpdated := locked.UpdatedAt
+		stamp := stampGroups(locked, []string{groupCheckedInAt}, now, true)
+		if won := mergeGuestWrite(locked, &candidate, stamp, []string{groupCheckedInAt}); len(won) == 0 {
 			// The id is still recorded: the queued replay must not land later.
 			return markApplied(tx, weddingID, mutationOf(mutationID))
 		}
+		bumpUpdatedAt(locked, prevUpdated, stamp)
 		applied = true
 		if err := repo.Update(ctx, locked); err != nil {
 			return err
@@ -1278,11 +1294,11 @@ func (s *GuestService) syncMerge(ctx context.Context, weddingID, gid uuid.UUID, 
 	applied := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
-		merged, applied, err = s.mergeGuestUpdate(ctx, tx, weddingID, gid, payload, at)
+		merged, applied, err = s.mergeGuestUpdate(ctx, tx, weddingID, gid, payload, at, false)
 		if seatGone(err) && payload.carries("tableId") {
 			unseated := *payload
 			unseated.TableID = nil
-			merged, applied, err = s.mergeGuestUpdate(ctx, tx, weddingID, gid, &unseated, at)
+			merged, applied, err = s.mergeGuestUpdate(ctx, tx, weddingID, gid, &unseated, at, false)
 		}
 		if err != nil || !applied {
 			return err

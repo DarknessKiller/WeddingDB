@@ -34,7 +34,10 @@ stored time. Online and offline writes use this same rule.
   its stored value, an explicit `null` clears a nullable field, and a sparse
   client payload never touches the rest of the row. Patches built in Go rather
   than decoded carry every group.
-- Online writes stamp server time on each column they change. Offline writes
+- Online writes stamp server time on each column they change, raised to 1ms
+  after any stored group time it does not exceed, and move the row's `updated_at`
+  forward by at least 1ms at millisecond precision, because clients compare and
+  drop an older row at millisecond precision. Offline writes
   stamp `clientUpdatedAt`, clamped when in the future to 1ms after
   `baseUpdatedAt` cut to ms (or server time without one), so a replay keeps its
   time. The client sends `baseUpdatedAt` cut to ms, so the next ms is the first

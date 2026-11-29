@@ -307,7 +307,11 @@ device wrote last.
 - Column groups: `name`, `email`, `pax`, `tableId`+`seatNum`, `rsvp`,
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   `tableId` and `seatNum` share one time; every other column has its own.
-- Online writes stamp server time. Offline writes stamp `clientUpdatedAt`, clamped
+- Online writes stamp server time, raised to 1ms after any stored group time
+  it does not exceed, so a replica whose clock is behind cannot make the write
+  lose and a tie never happens (invariant 5 reads one as a replay). The row's
+  `updated_at` moves forward by at least 1ms at millisecond precision. Offline
+  writes stamp `clientUpdatedAt`, clamped
   when in the future (invariant 6), and a missing timestamp fails.
 - A create stamps every group with its operation time.
 - Online and offline writes call one merge function. Create-existing-id and the

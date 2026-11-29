@@ -97,6 +97,35 @@ func fieldTime(g *models.GuestRecord, group string) time.Time {
 	return g.UpdatedAt
 }
 
+// stampGroups raises a server-stamped write's time so it beats the stored time
+// of every group it carries: a replica whose clock is behind cannot make the
+// write lose, and a tie never counts because invariant 5 reads one as a replay.
+// Sync writes pass raise=false and keep the plain rule.
+func stampGroups(g *models.GuestRecord, carried []string, at time.Time, raise bool) time.Time {
+	if !raise {
+		return at
+	}
+	for _, key := range carried {
+		if stored := fieldTime(g, key); !at.After(stored) {
+			at = stored.Add(time.Millisecond)
+		}
+	}
+	return at
+}
+
+// bumpUpdatedAt moves a row's time forward of prev, at the write stamp or the
+// server time, whichever is later. Clients compare at millisecond precision and
+// drop a newer row only on a strict comparison, so the bump works off the
+// millisecond floor: a sub-millisecond advance still reads as a tie and would
+// let a stale response overwrite the row.
+func bumpUpdatedAt(g *models.GuestRecord, prev, at time.Time) {
+	next := latest(at, time.Now())
+	if f := prev.Truncate(time.Millisecond).Add(time.Millisecond); next.Before(f) {
+		next = f
+	}
+	g.UpdatedAt = next
+}
+
 func copyGuestGroup(dst, src *models.GuestRecord, group string) {
 	switch group {
 	case groupName:
