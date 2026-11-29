@@ -66,3 +66,21 @@ func TestProxyAware_ComposeDefaultKeepsPrivateLANClient(t *testing.T) {
 		t.Fatalf("want real LAN client 172.20.10.3:, got %q", got)
 	}
 }
+
+// A proxy appends its own X-Forwarded-For line. Reading only the first line
+// (Header.Get) would use the attacker-supplied one and bypass rate limits.
+func TestProxyAware_AppendedXFFLineWins(t *testing.T) {
+	t.Setenv("TRUSTED_PROXIES", "10.0.0.1")
+	var got string
+	h := ProxyAwareMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.RemoteAddr
+	}))
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "10.0.0.1:9999"
+	req.Header.Add("X-Forwarded-For", "6.6.6.6")     // forged by the client
+	req.Header.Add("X-Forwarded-For", "203.0.113.7") // appended by the proxy
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got != "203.0.113.7:" {
+		t.Fatalf("want proxy-appended client 203.0.113.7:, got %q", got)
+	}
+}
