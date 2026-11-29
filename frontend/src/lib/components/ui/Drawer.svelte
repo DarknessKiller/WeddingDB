@@ -34,7 +34,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   // Exit: WAAPI slide continuing from the panel's current (possibly mid-drag) transform.
   function outfade(node: HTMLElement) {
-    return { duration: drawerSlideOut(node, { dir: 'y', duration: 300 }) };
+    return drawerSlideOut(node, { dir: 'y', duration: 300 });
   }
 
   let { guest, tables = [], onClose, startEditing = false, createMode = false, showSeatNumbers = false }: { guest?: Guest; tables?: BanquetTable[]; onClose: () => void; startEditing?: boolean; createMode?: boolean; showSeatNumbers?: boolean } = $props();

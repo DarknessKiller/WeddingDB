@@ -9,7 +9,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   import { LIMITS } from '#lib/utils/limits.ts';
 
   function outfade(node: HTMLElement) {
-    return { duration: sheetSlideOut(node, { dir: 'y', duration: 300 }) };
+    return sheetSlideOut(node, { dir: 'y', duration: 300 });
   }
 
   let {
