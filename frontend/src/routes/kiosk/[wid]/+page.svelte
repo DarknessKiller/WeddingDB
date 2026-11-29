@@ -30,7 +30,8 @@ import X from 'lucide-svelte/icons/x';
   let layoutError = $state(false);
   let layoutLoaded = $state(false);
   async function loadLayout() {
-    layoutLoading = true;
+    // Polls must not flip the loaded layout back to loading.
+    if (!layoutLoaded) layoutLoading = true;
     try {
       const l = await getPublicLayout(page.params.wid ?? '', { signal: pageAbort.signal });
       tables = l.tables; elements = l.elements; hallWidth = l.hallWidth; hallHeight = l.hallHeight;
@@ -112,8 +113,8 @@ import X from 'lucide-svelte/icons/x';
     // Apply the server value even when it's an empty string — only
     // undefined (field absent) means "keep the default".
     if (data.kioskDescription !== undefined) kioskDescription = data.kioskDescription;
-    if (data.kioskLogoUrl) kioskLogoUrl = data.kioskLogoUrl;
-    if (data.kioskBackgroundUrl) kioskBackgroundUrl = data.kioskBackgroundUrl;
+    if (data.kioskLogoUrl !== undefined) kioskLogoUrl = data.kioskLogoUrl ?? '';
+    if (data.kioskBackgroundUrl !== undefined) kioskBackgroundUrl = data.kioskBackgroundUrl ?? '';
     if (data.kioskBackgroundSize) kioskBackgroundSize = data.kioskBackgroundSize;
     if (data.kioskBackgroundPosX) kioskBackgroundPosX = data.kioskBackgroundPosX;
     if (data.kioskBackgroundPosY) kioskBackgroundPosY = data.kioskBackgroundPosY;
@@ -660,7 +661,7 @@ import X from 'lucide-svelte/icons/x';
               <p class="results-more">Showing 8 of {results.length}. Type more of your name.</p>
             {/if}
           </div>
-        {:else if guestsLoading || guestsError || showingCachedGuests}
+        {:else if query.trim() && (guestsLoading || guestsError || showingCachedGuests)}
           <div class="empty-state" role="status">
             {guestsLoading ? 'Refreshing guests…' : 'No match in saved guests. Refresh to check current guests.'}
             <button class="retry-btn" onclick={retry}>Retry</button>

@@ -220,12 +220,20 @@ func (h *WeddingHandler) UpdateKioskSettings(c fuego.ContextWithBody[KioskSettin
 		fields["kiosk_description"] = w.KioskDescription
 	}
 	if body.KioskLogoUrl != nil {
-		w.KioskLogoUrl = sanitizeURL(*body.KioskLogoUrl)
-		fields["kiosk_logo_url"] = w.KioskLogoUrl
+		u := sanitizeURL(*body.KioskLogoUrl)
+		if u == "" && strings.TrimSpace(*body.KioskLogoUrl) != "" {
+			return nil, fuego.BadRequestError{Title: "kioskLogoUrl must be an http(s) or relative URL without quotes, parentheses, braces or semicolons"}
+		}
+		w.KioskLogoUrl = u
+		fields["kiosk_logo_url"] = u
 	}
 	if body.KioskBackgroundUrl != nil {
-		w.KioskBackgroundUrl = sanitizeURL(*body.KioskBackgroundUrl)
-		fields["kiosk_background_url"] = w.KioskBackgroundUrl
+		u := sanitizeURL(*body.KioskBackgroundUrl)
+		if u == "" && strings.TrimSpace(*body.KioskBackgroundUrl) != "" {
+			return nil, fuego.BadRequestError{Title: "kioskBackgroundUrl must be an http(s) or relative URL without quotes, parentheses, braces or semicolons"}
+		}
+		w.KioskBackgroundUrl = u
+		fields["kiosk_background_url"] = u
 	}
 	if body.KioskBackgroundBlur != nil {
 		w.KioskBackgroundBlur = max(0, min(20, *body.KioskBackgroundBlur))
