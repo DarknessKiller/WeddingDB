@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
-import { seedGuests, applyGuestResponse, guestList } from './guestEvents';
+import { seedGuests, applyGuestResponse, guestList, removeGuest } from './guestEvents';
 import type { GuestResponse } from '#lib/api/guests.ts';
 import { toGuest } from '#lib/utils/guestTransform.ts';
 
@@ -48,5 +48,15 @@ describe('applyGuestResponse', () => {
 		const list = get(guestList);
 		expect(list).toHaveLength(1);
 		expect(list[0].name).toBe('Alicia');
+	});
+
+	it('a reseed does not drop the delete tombstone, so a late PUT cannot revive the guest', () => {
+		const deleted = resp('g1', 'Deleted');
+		seedGuests([toGuest(deleted)]);
+		removeGuest('g1', true);
+		// The server list no longer holds the guest; the tombstone must survive the reseed.
+		seedGuests([]);
+		applyGuestResponse(deleted);
+		expect(get(guestList)).toHaveLength(0);
 	});
 });

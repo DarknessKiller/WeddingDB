@@ -30,24 +30,38 @@ function setQueue(wid: string, q: QueuedMutation[]) {
 
 const QUEUE_CAP = 500;
 
+// A create that keeps failing (seat taken, table full) is fixed by a later edit
+// only if the edit reaches the create itself: folded in, the next drain sends the
+// corrected row. The update stays queued as well, for a drain already in flight.
+function foldIntoCreate(q: QueuedMutation[], m: QueuedMutation) {
+	if (m.op !== 'update') return;
+	const c = q.find((x) => x.op === 'create' && x.guestId === m.guestId);
+	if (c) c.payload = { ...c.payload, ...m.payload };
+}
+
 // A full queue refuses the edit: dropping the oldest could lose a create and,
 // with it, every later edit to that guest. Throws before any optimistic patch.
 export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 	if (getQueue(wid).length >= QUEUE_CAP) {
 		throw new Error(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before making more changes`);
 	}
-	// The guest's updatedAt as the server last sent it. Not the row stamp: an
-	// earlier optimistic patch set that from the local clock. Null for a create.
-	const seen = serverStamp(m.guestId);
-	m.baseUpdatedAt ??= seen != null ? new Date(seen).toISOString() : null;
+	// Callers stamp the base before their online attempt. Absent only for a create
+	// and direct callers: fall back to the server stamp (not the row stamp, which an
+	// optimistic patch sets from the local clock).
+	if (!('baseUpdatedAt' in m)) {
+		const seen = serverStamp(m.guestId);
+		m.baseUpdatedAt = seen != null ? new Date(seen).toISOString() : null;
+	}
 	const write = () => {
 		const q = getQueue(wid);
+		foldIntoCreate(q, m);
 		q.push(m);
 		setQueue(wid, q);
 		// Without Web Locks another tab can write between the read above and this
 		// write. Re-read and merge by mutationId so its edit survives ours.
 		const persisted = getQueue(wid);
 		if (!persisted.some((x) => x.mutationId === m.mutationId)) {
+			foldIntoCreate(persisted, m);
 			persisted.push(m);
 			setQueue(wid, persisted);
 		}
@@ -61,7 +75,13 @@ export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 	if (typeof navigator !== 'undefined' && navigator.locks) {
 		return navigator.locks.request(qkey(wid), () => {
 			const q = getQueue(wid);
-			if (q.some((x) => x.mutationId === m.mutationId)) return;
+			// Fold before the idempotency return: another tab's create may have landed
+			// after our unlocked write, and an unfolded edit stays behind it.
+			foldIntoCreate(q, m);
+			if (q.some((x) => x.mutationId === m.mutationId)) {
+				setQueue(wid, q);
+				return;
+			}
 			q.push(m);
 			setQueue(wid, q);
 			notifyChanged();
@@ -71,6 +91,9 @@ export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 }
 
 export function dequeueByIds(wid: string, ids: string[]): void | Promise<void> {
+	// No event for a no-op: the [wid] layout re-drains on it, so a drain that
+	// kept every edit (retryable failures) would loop.
+	if (!ids.length) return;
 	const s = new Set(ids);
 	const write = () => {
 		setQueue(wid, getQueue(wid).filter(x => !s.has(x.mutationId)));
@@ -224,12 +247,15 @@ export async function claimQueues(
 		const left = queuedWeddings();
 		const count = left.reduce((n, wid) => n + getQueue(wid).length, 0);
 		const prevLabel = localStorage.getItem(OWNER_LABEL_KEY) || 'the previous account';
-		// Declined: keep the edits and the old owner, so the next login asks again.
-		if (count && !confirmDiscard(count, prevLabel)) return;
-		for (const wid of left) localStorage.removeItem(qkey(wid));
 		// The previous account's cached guest lists hold emails and angbao amounts.
+		// Caches are not edits: they go even when the discard is declined.
 		clearGuestCaches();
-		notifyChanged();
+		// Declined: keep the edits. The owner still moves to this user, so the old
+		// owner returning later clears this user's caches and is asked again.
+		if (!count || confirmDiscard(count, prevLabel)) {
+			for (const wid of left) localStorage.removeItem(qkey(wid));
+			notifyChanged();
+		}
 	}
 	localStorage.setItem(OWNER_KEY, ownerId);
 	localStorage.setItem(OWNER_LABEL_KEY, maskEmail(email));

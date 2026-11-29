@@ -6,8 +6,11 @@
   import EditToolbar from './EditToolbar.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
   import type { BanquetTable as BanquetTableType, HallElement, Guest } from '#lib/types/index.ts';
-  import { reorderElements, clampElementSize } from '#lib/utils/layout.ts';
-  import { highestOccupiedSeat } from '#lib/utils/seat.ts';
+  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements } from '#lib/utils/layout.ts';
+  import { getLayout } from '#lib/api/layout.ts';
+  import { weddingId } from '#lib/stores/weddingId.ts';
+  import { get } from 'svelte/store';
+  import { capacityFloor } from '#lib/utils/seat.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
   import { addToast } from '#lib/stores/index.ts';
   import ZoomIn from 'lucide-svelte/icons/zoom-in';
@@ -246,9 +249,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   });
 
   // Capacity floor mirrors the server rule: the highest occupied seat end
-  // (MAX(seat_num + pax - 1)), not the summed pax. Guests without a seat are ignored.
+  // (MAX(seat_num + pax - 1)) or the table headcount, whichever is larger.
   const selectedSeatedPax = $derived(
-    selectedId && isTableSelected ? highestOccupiedSeat(tableGuestsRaw[String(selectedId)] ?? []) : 0
+    selectedId && isTableSelected ? capacityFloor(tableGuestsRaw[String(selectedId)] ?? []) : 0
   );
 
   // Reload/close: beforeNavigate only sees in-app navigation.
@@ -784,7 +787,22 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   async function handleSave() {
-    await onSaveLayout?.(editTables, editElements, editHallWidth, editHallHeight);
+    let elements = editElements;
+    let width = editHallWidth;
+    let height = editHallHeight;
+    let tables = baseline ? changedTables(editTables, baseline.tables) : editTables;
+    if (baseline) {
+      // Offline or failed read: save the snapshot as is; the server error then shows.
+      try {
+        const remote = await getLayout(get(weddingId));
+        elements = rebaseElements(editElements, baseline.elements, remote.elements);
+        tables = rebaseTables(tables, baseline.tables, remote.tables);
+        // Hall size the editor left alone keeps another device's resize.
+        if (width === baseline.hallWidth) width = remote.hallWidth;
+        if (height === baseline.hallHeight) height = remote.hallHeight;
+      } catch { /* keep snapshot */ }
+    }
+    await onSaveLayout?.(tables, elements, width, height);
   }
 
   function handleCancel() {

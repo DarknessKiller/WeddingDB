@@ -51,14 +51,9 @@
     }
   };
 
-  async function retryGuests() {
-    loadError = false;
-    try {
-      await refreshGuests(() => loadGuests(wid), wid);
-    } catch {
-      loadError = true;
-    }
-  }
+  // Drain, then reseed keeping queued rows: a raw reseed would hide queued edits.
+  // doSync sets and clears loadError itself.
+  const retryGuests = () => syncNow?.();
 
   // One setup per wedding id: changing wedding tears down SSE and reloads.
   $effect(() => {
@@ -94,34 +89,57 @@
       try {
         await syncQueue(forWid);
         syncError = false;
-      } catch (e) {
-        // Reseeding after a failed drain would clobber optimistic queued edits;
-        // let the caller end the sync window and replay queued SSE events.
+      } catch {
+        // Still reseed: loadKeepingQueued replays the queue onto the fetched rows,
+        // and skipping would leave events missed during the gap unloaded.
         syncError = true;
-        throw e;
       }
-      return loadKeepingQueued();
+      const list = await loadKeepingQueued();
+      // The list is up: a banner from an earlier failed load is stale now.
+      if (!cancelled) { loadError = false; refreshQueued(); }
+      return list;
+    };
+
+    // Table names and the seat-number setting load once; a transient failure must
+    // not leave UUID table names for the whole session, so doSync re-runs both.
+    let metaError = false;
+    const loadMeta = (forWid2: string) => {
+      listTables(forWid2).then((t) => {
+        if (!cancelled) weddingTables.set({ wid: forWid2, tables: t });
+      }).catch((e: any) => {
+        if (cancelled) return;
+        metaError = true;
+        addToast(e?.message ?? 'Failed to load tables', 'error');
+      });
+      getWedding(forWid2).then((w) => {
+        if (cancelled) return;
+        weddingTitle.set(w.name || '');
+        setShowSeatNumbers(forWid2, w.showSeatNumbers ?? false);
+      }).catch((e: any) => {
+        if (cancelled) return;
+        metaError = true;
+        addToast(e?.message ?? 'Failed to load wedding settings', 'error');
+      });
     };
 
     let syncing = false;
+    // A sync asked for while one runs: the running drain read its queue before
+    // that edit was queued, and its timer is spent, so run once more after.
+    let pending = false;
     async function doSync() {
+      if (cancelled || typeof window === 'undefined' || !navigator.onLine) return;
       // One drain at a time: online+visible can fire together, and two drains
       // would replay the same mutations twice.
-      if (syncing || cancelled || typeof window === 'undefined' || !navigator.onLine) return;
+      if (syncing) { pending = true; return; }
       syncing = true;
       try {
         // Queue and guest loading fail independently; one banner each.
-        let drained = false;
         try {
           await syncQueue(forWid);
           if (!cancelled) syncError = false;
-          drained = true;
         } catch {
           if (!cancelled) syncError = true;
         }
-        // Reseeding after a failed drain would overwrite the optimistic editing
-        // that is still queued; the next drain retries and reseeds.
-        if (!drained) return;
         try {
           // Refresh inside the syncing window so SSE events arriving mid-fetch
           // are queued and replayed after the seed instead of being clobbered.
@@ -132,8 +150,11 @@
         } catch {
           if (!cancelled) loadError = true;
         }
+        // Idempotent, and only after a failure: retry / reconnect recover the meta.
+        if (metaError && !cancelled) { metaError = false; loadMeta(forWid); }
       } finally {
         syncing = false;
+        if (pending && !cancelled) { pending = false; void doSync(); }
       }
     }
     syncNow = doSync;
@@ -141,6 +162,15 @@
     const onOnline = () => { offline = false; refreshQueued(); doSync(); };
     const onOffline = () => { offline = true; };
     const onVis = () => { if (document.visibilityState === 'visible' && navigator.onLine) doSync(); };
+    // A timed-out request queues while still online, so no 'online' event will
+    // drain it. One pending timer at a time; a drain that dequeues nothing fires
+    // no event, so a failing retry does not loop.
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const onQueueChanged = () => {
+      refreshQueued();
+      if (!queued || !navigator.onLine || drainTimer) return;
+      drainTimer = setTimeout(() => { drainTimer = undefined; doSync(); }, 3000);
+    };
 
     void (async () => {
       if (!await validateToken() || cancelled) return;
@@ -151,24 +181,29 @@
       document.addEventListener('visibilitychange', onVis);
       window.addEventListener('storage', refreshQueued);
       // same-tab queue updates: storage events only fire in other tabs
-      window.addEventListener('offline-queue-changed', refreshQueued);
+      window.addEventListener('offline-queue-changed', onQueueChanged);
       localCleanupListeners = () => {
         window.removeEventListener('online', onOnline);
         window.removeEventListener('offline', onOffline);
         document.removeEventListener('visibilitychange', onVis);
         window.removeEventListener('storage', refreshQueued);
-        window.removeEventListener('offline-queue-changed', refreshQueued);
+        window.removeEventListener('offline-queue-changed', onQueueChanged);
       };
       refreshQueued();
 
       // initial sync before seed
       if (navigator.onLine) {
+        syncing = true;
         try {
           await syncQueue(forWid);
+          // The drain's snapshot predates an edit queued meanwhile; send it too.
+          if (pending && !cancelled) { pending = false; await syncQueue(forWid); }
           if (!cancelled) syncError = false;
         } catch {
           // Edits stay queued; say so instead of hiding it behind a clean reseed.
           if (!cancelled) syncError = true;
+        } finally {
+          syncing = false;
         }
       }
 
@@ -178,29 +213,19 @@
       try {
         // refreshGuests keeps the syncing window open across fetch+seed even if
         // initializeSSE early-returned, so mid-fetch SSE events can't be clobbered.
-        await refreshGuests(() => loadThis(true), forWid);
+        await refreshGuests(async () => keepQueuedRows(await loadThis(true), getQueue(forWid)), forWid);
         if (cancelled) return;
         loadError = false;
       } catch {
         if (!cancelled) loadError = true;
       }
 
-      listTables(forWid).then((t) => {
-        if (!cancelled) weddingTables.set({ wid: forWid, tables: t });
-      }).catch((e: any) => {
-        if (!cancelled) addToast(e?.message ?? 'Failed to load tables', 'error');
-      });
-      getWedding(forWid).then((w) => {
-        if (cancelled) return;
-        weddingTitle.set(w.name || '');
-        setShowSeatNumbers(forWid, w.showSeatNumbers ?? false);
-      }).catch((e: any) => {
-        if (!cancelled) addToast(e?.message ?? 'Failed to load wedding settings', 'error');
-      });
+      loadMeta(forWid);
     })();
 
     return () => {
       cancelled = true;
+      clearTimeout(drainTimer);
       if (syncNow === doSync) syncNow = undefined;
       localCleanupListeners?.();
       localCleanupSSE?.();

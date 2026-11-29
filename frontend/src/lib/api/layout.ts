@@ -36,5 +36,9 @@ export async function saveLayout(wid: string, data: SaveLayoutPayload): Promise<
 		method: 'PATCH',
 		body: JSON.stringify(clean)
 	});
-	if (!res.ok) throw new Error('Failed to save layout');
+	if (!res.ok) {
+		// Keep the server's reason (a table capacity below its seated guests, a bad id).
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to save layout');
+	}
 }

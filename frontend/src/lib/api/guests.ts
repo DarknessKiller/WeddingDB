@@ -2,12 +2,17 @@ import { apiFetch, isNetworkError } from './client';
 import { get } from 'svelte/store';
 import { weddingId as currentWeddingId } from '#lib/stores/weddingId.ts';
 import { applyGuestResponse, guestMap, removeGuest, serverStamp, upsertGuest } from '#lib/stores/guestEvents.ts';
-import { enqueue, type SyncOp } from '#lib/offline/queue.ts';
+import { enqueue, getQueue, type SyncOp } from '#lib/offline/queue.ts';
 import { applyGuestPatch, toGuest, type GuestFields } from '#lib/utils/guestTransform.ts';
 import { LIMITS } from '#lib/utils/limits.ts';
 
 function isOffline() {
 	return typeof navigator !== 'undefined' && !navigator.onLine;
+}
+// A guest whose create is still queued is not on the server: an online request
+// for it would answer 404, so its edits join the queue behind the create.
+function mustQueue(weddingId: string, guestId: string) {
+	return isOffline() || getQueue(weddingId).some((m) => m.op === 'create' && m.guestId === guestId);
 }
 export function genId(): string {
 	// Built by hand: randomUUID needs a secure context (plain-HTTP LAN). RFC 4122 v4 bits.
@@ -19,6 +24,9 @@ export function genId(): string {
 	return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 function nowIso() { return new Date().toISOString(); }
+// The server stamp read before the online attempt: a write from another device
+// that lands while the request hangs must not become the queued edit's base.
+function baseStamp(guestId: string) { const t = serverStamp(guestId); return t != null ? new Date(t).toISOString() : null; }
 // A slow response for a wedding the user has left must not land in the current one.
 function applyIfCurrent(wid: string, resp: GuestResponse) {
 	if (wid === get(currentWeddingId)) applyGuestResponse(resp);
@@ -174,8 +182,9 @@ function offlineGuestResponse(weddingId: string, guestId: string): GuestResponse
 
 export async function updateGuest(weddingId: string, guestId: string, data: Partial<GuestCreateData>): Promise<GuestResponse | null> {
 	const clientUpdatedAt = nowIso();
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, payload: data as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, data); };
-	if (isOffline()) { doQueue(); return offlineGuestResponse(weddingId, guestId); }
+	const baseUpdatedAt = baseStamp(guestId);
+	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: data as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, data); };
+	if (mustQueue(weddingId, guestId)) { doQueue(); return offlineGuestResponse(weddingId, guestId); }
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'PUT', body: JSON.stringify(data) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to update guest'));
@@ -190,8 +199,9 @@ export async function updateGuest(weddingId: string, guestId: string, data: Part
 
 export async function deleteGuest(weddingId: string, guestId: string): Promise<void> {
 	const clientUpdatedAt = nowIso();
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'delete', guestId, clientUpdatedAt }); optimisticPatch('delete', guestId); };
-	if (isOffline()) { doQueue(); return; }
+	const baseUpdatedAt = baseStamp(guestId);
+	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'delete', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('delete', guestId); };
+	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'DELETE' });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to delete guest'));
@@ -218,8 +228,9 @@ export async function checkInGuest(weddingId: string, guestId: string, notes?: s
 	// was lost, the replay is not newer than the server's check-in, so the server
 	// skips it instead of appending the notes twice.
 	const clientUpdatedAt = nowIso();
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkin', guestId, clientUpdatedAt, payload: payload ?? null }); optimisticPatch('checkin', guestId, payload); };
-	if (isOffline()) { doQueue(); return; }
+	const baseUpdatedAt = baseStamp(guestId);
+	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkin', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload ?? null }); optimisticPatch('checkin', guestId, payload); };
+	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkin`, { method: 'POST', body: JSON.stringify({ notes: trimmed }) });
 		if (res.status === 409) { const err = await res.json().catch(() => ({ title: 'Guest already checked in' })); throw new ConflictError(err.title || 'Guest already checked in'); }
@@ -236,8 +247,9 @@ export async function checkInGuest(weddingId: string, guestId: string, notes?: s
 
 export async function checkOutGuest(weddingId: string, guestId: string): Promise<void> {
 	const clientUpdatedAt = nowIso();
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkout', guestId, clientUpdatedAt }); optimisticPatch('checkout', guestId); };
-	if (isOffline()) { doQueue(); return; }
+	const baseUpdatedAt = baseStamp(guestId);
+	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkout', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('checkout', guestId); };
+	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
 	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkout`, { method: 'POST' });
@@ -253,8 +265,9 @@ export async function checkOutGuest(weddingId: string, guestId: string): Promise
 export async function assignSeat(weddingId: string, guestId: string, tableId: string, seatNum: number): Promise<void> {
 	const payload = { tableId, seatNum };
 	const clientUpdatedAt = nowIso();
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, payload: payload as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, payload); };
-	if (isOffline()) { doQueue(); return; }
+	const baseUpdatedAt = baseStamp(guestId);
+	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, payload); };
+	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
 	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'POST', body: JSON.stringify(payload) });
@@ -271,8 +284,9 @@ export async function assignSeat(weddingId: string, guestId: string, tableId: st
 
 export async function unassignSeat(weddingId: string, guestId: string): Promise<void> {
 	const clientUpdatedAt = nowIso();
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, payload: { tableId: null, seatNum: null } }); optimisticPatch('update', guestId, { tableId: null, seatNum: null }); };
-	if (isOffline()) { doQueue(); return; }
+	const baseUpdatedAt = baseStamp(guestId);
+	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: { tableId: null, seatNum: null } }); optimisticPatch('update', guestId, { tableId: null, seatNum: null }); };
+	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
 	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'DELETE' });

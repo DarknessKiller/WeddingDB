@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clampTableCapacity, groupGuestsByTable, highestOccupiedSeat } from './seat.ts';
+import { capacityFloor, clampTableCapacity, groupGuestsByTable, highestOccupiedSeat } from './seat.ts';
 
 describe('highestOccupiedSeat', () => {
 	it('is the highest seat end, not the summed pax', () => {
@@ -42,5 +42,14 @@ describe('clampTableCapacity', () => {
 		expect(clampTableCapacity(2, 8)).toBe(8);
 		expect(clampTableCapacity(Number.NaN, 3)).toBe(3);
 		expect(clampTableCapacity(12.9, 1)).toBe(12);
+	});
+});
+
+describe('capacityFloor', () => {
+	it('counts seat-less guests on the table, as the server does', () => {
+		expect(capacityFloor([{ seatNumber: null, pax: 8 }])).toBe(8);
+	});
+	it('uses the highest seat when it exceeds the headcount', () => {
+		expect(capacityFloor([{ seatNumber: 8, pax: 2 }])).toBe(9);
 	});
 });

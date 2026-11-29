@@ -49,7 +49,7 @@ func TestRegisteredGuestSeatDatabaseErrorIsGeneric(t *testing.T) {
 // Through the real routes: a flagged session is stopped before any guest write,
 // and a retried create with the same client id returns the stored guest.
 func TestRegisteredGuestCreate_ForcePasswordAndClientID(t *testing.T) {
-	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL)
+	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL, guestTombstonesDDL)
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { testutil.NoErr(t, rdb.Close()) })

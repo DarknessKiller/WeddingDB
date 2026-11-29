@@ -68,7 +68,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
 
   // Guest rows and occupancy live in the SSE-backed stores: a local mirror went
   // stale and needed a hand-written patch on every mutation.
-  let allGuests = $derived($guestList);
+  let allGuests = $derived([...$guestList]);
   let unassignedGuests = $derived(allGuests.filter(g => g.tableId === null));
 
   let wid = $derived(page.params.wid ?? '');

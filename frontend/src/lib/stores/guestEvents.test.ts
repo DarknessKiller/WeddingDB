@@ -249,6 +249,17 @@ describe('stale wedding data', () => {
 		expect(get(guestList)).toHaveLength(0);
 	});
 
+	it('an update event arriving after a delete does not bring the guest back', async () => {
+		const { initializeSSE, seedGuests, guestList } = await freshModule();
+		initializeSSE(() => Promise.resolve([]));
+		seedGuests([makeGuest({ id: 'g1' })]);
+
+		sseState.eventHandler!(makeEvent({ type: 'delete' }));
+		sseState.eventHandler!(makeEvent({ type: 'update' }));
+
+		expect(get(guestList)).toHaveLength(0);
+	});
+
 	it('clearGuestStores empties the stores and the selected guest', async () => {
 		const { seedGuests, clearGuestStores, guestList, guestMap, tableOccupancy } = await freshModule();
 		seedGuests([makeGuest({ id: 'g1', tableId: 't1', pax: 2 })]);
@@ -300,6 +311,26 @@ describe('offline guest cache', () => {
 			expect(cached).toMatchObject({ tableId: 't1', seatNumber: 3, dietaryRequirements: ['vegan'], angbaoAmount: 88, checkedIn: true });
 			expect(cached.checkedInAt).toBeInstanceOf(Date);
 			expect(readCachedGuests('other')).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+});
+
+describe('cache and queue replay', () => {
+	it('caches the server rows, so a remount replays a queued check-in note once', async () => {
+		const store = new Map<string, string>();
+		vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
+		try {
+			const { seedGuests, readCachedGuests, keepQueuedRows } = await freshModule();
+			const queue = [{ op: 'checkin' as const, guestId: 'g1', payload: { notes: 'gift' } }, { op: 'checkout' as const, guestId: 'g1' }];
+			seedGuests(keepQueuedRows([makeGuest({ notes: 'orig' })], queue));
+			expect(readCachedGuests('w1')?.[0].notes).toBe('orig');
+
+			// Remount while offline: initial load falls back to the cache.
+			seedGuests(keepQueuedRows(readCachedGuests('w1')!, queue));
+			expect(readCachedGuests('w1')?.[0].notes).toBe('orig');
+			expect(get((await import('./guestEvents')).guestMap).get('g1')?.notes).toBe('orig\ngift');
 		} finally {
 			vi.unstubAllGlobals();
 		}
@@ -365,10 +396,11 @@ describe('deleted guests', () => {
 		applyGuestResponse(resp('Late PUT', '2026-01-01T10:05:00Z'));
 		expect(get(guestList)).toHaveLength(0);
 
-		// A reseed starts fresh.
+		// A reseed keeps the tombstone: ids are final, so a slow PUT for the deleted
+		// guest cannot re-insert it (only clearGuestStores drops the set).
 		seedGuests([]);
 		applyGuestResponse(resp('Back', '2026-01-01T10:06:00Z'));
-		expect(get(guestList).map((g) => g.name)).toEqual(['Back']);
+		expect(get(guestList)).toHaveLength(0);
 	});
 
 	it('an offline delete can still be restored from a skipped sync', async () => {
@@ -391,10 +423,53 @@ describe('keepQueuedRows', () => {
 		const serverAt = new Date('2026-01-01T10:00:00Z');
 		const rows = keepQueuedRows(
 			[makeGuest({ id: 'g1', name: 'A server', updatedAt: serverAt }), makeGuest({ id: 'g2', name: 'B server' }), makeGuest({ id: 'g3', name: 'C server' })],
-			[{ op: 'update', guestId: 'g1' }, { op: 'delete', guestId: 'g3' }]
+			[{ op: 'update', guestId: 'g1', payload: { name: 'A local' } }, { op: 'delete', guestId: 'g3' }]
 		);
 
 		expect(rows.map((g) => g.name).sort()).toEqual(['A local', 'B server']);
 		expect(rows.find((g) => g.id === 'g1')?.updatedAt).toEqual(serverAt);
+	});
+
+	it('replays a later queued edit when the store row was reverted by a skipped serverRecord', async () => {
+		const { seedGuests, keepQueuedRows } = await freshModule();
+		seedGuests([makeGuest({ id: 'g1', name: 'Other device', tableId: 't1' })]);
+		const rows = keepQueuedRows(
+			[makeGuest({ id: 'g1', name: 'Other device', tableId: 't1' })],
+			[{ op: 'update', guestId: 'g1', payload: { tableId: 't2' } }]
+		);
+		expect(rows[0]).toMatchObject({ name: 'Other device', tableId: 't2' });
+	});
+
+	it('replays queued edits onto fetched rows when the store is empty (after a reload)', async () => {
+		const { keepQueuedRows } = await freshModule();
+		const serverAt = new Date('2026-01-01T10:00:00Z');
+		const rows = keepQueuedRows(
+			[
+				makeGuest({ id: 'g1', name: 'A', updatedAt: serverAt }),
+				makeGuest({ id: 'g2', name: 'B', notes: 'old' }),
+				makeGuest({ id: 'g3', name: 'C' }),
+				makeGuest({ id: 'g4', name: 'D', checkedIn: true, checkedInAt: serverAt }),
+				// The offline cache already holds this queued check-in.
+				makeGuest({ id: 'g6', name: 'F', checkedIn: true, checkedInAt: serverAt, notes: 'old\narrived' })
+			],
+			[
+				{ op: 'update', guestId: 'g1', payload: { name: 'A local', tableId: null } },
+				{ op: 'checkin', guestId: 'g2', payload: { notes: 'arrived' } },
+				{ op: 'delete', guestId: 'g3' },
+				{ op: 'checkout', guestId: 'g4' },
+				{ op: 'create', guestId: 'g5', payload: { name: 'E new', pax: 3, rsvp: 'pending', isVip: false, notes: '', dietary: [] } },
+				{ op: 'update', guestId: 'g5', payload: { pax: 4 } },
+				{ op: 'checkin', guestId: 'g6', payload: { notes: 'arrived' } }
+			]
+		);
+
+		const byId = new Map(rows.map((g) => [g.id, g]));
+		expect([...byId.keys()].sort()).toEqual(['g1', 'g2', 'g4', 'g5', 'g6']);
+		expect(byId.get('g6')?.notes).toBe('old\narrived');
+		expect(byId.get('g1')).toMatchObject({ name: 'A local', tableId: null, updatedAt: serverAt });
+		expect(byId.get('g2')).toMatchObject({ checkedIn: true, rsvp: 'confirmed', notes: 'old\narrived' });
+		expect(byId.get('g4')).toMatchObject({ checkedIn: false, checkedInAt: undefined });
+		// A create the server has not seen has no server stamp to compare against.
+		expect(byId.get('g5')).toMatchObject({ name: 'E new', pax: 4, rsvp: 'pending', updatedAt: undefined });
 	});
 });

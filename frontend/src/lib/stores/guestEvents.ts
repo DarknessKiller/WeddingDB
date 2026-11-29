@@ -3,8 +3,9 @@ import { selectedGuest } from '#lib/stores/index.ts';
 import { connectSSE, disconnectSSE, type GuestEvent } from '#lib/api/sse.ts';
 import { weddingId } from '#lib/stores/weddingId.ts';
 import type { Guest } from '#lib/types/index.ts';
-import { reviveGuest, toGuest } from '#lib/utils/guestTransform.ts';
+import { applyGuestPatch, reviveGuest, toGuest, type GuestFields, type GuestRow } from '#lib/utils/guestTransform.ts';
 import type { GuestResponse } from '#lib/api/guests.ts';
+import type { QueuedMutation } from '#lib/offline/queue.ts';
 
 // All guests for the current wedding, kept in sync via SSE.
 export const guestList = writable<Guest[]>([]);
@@ -151,16 +152,17 @@ export function seedGuests(guests: Guest[], wid = get(weddingId)) {
 	guestList.set(guests);
 	const map = new Map<string, Guest>();
 	serverUpdatedAt.clear();
-	deleted.clear();
+	// The delete tombstone survives a reseed: ids are final, and a slow PUT for a
+	// guest deleted meanwhile must not re-insert it (clearGuestStores drops it).
 	for (const g of guests) {
 		map.set(g.id, g);
 		if (g.updatedAt) serverUpdatedAt.set(g.id, g.updatedAt);
 	}
 	guestMap.set(map);
 	recalculateOccupancy();
-	// cache for offline reads
+	// cache for offline reads: server rows, so the next load replays the queue once
 	try {
-		if (wid) localStorage.setItem(CACHE_PREFIX + wid, JSON.stringify(guests));
+		if (wid) localStorage.setItem(CACHE_PREFIX + wid, JSON.stringify(serverRows.get(guests) ?? guests));
 	} catch {}
 	if (syncing.has(wid)) endSync(wid);
 }
@@ -215,6 +217,8 @@ function handleGuestEvent(event: GuestEvent) {
 	// timestamp can trail an update already applied here. Deletes win anyway:
 	// comparing first would drop the delete and leave a ghost row.
 	if (type === 'delete') return removeGuest(incoming.id, true);
+	// Ids are final: an update published before the delete but delivered after it must not revive the row.
+	if (deleted.has(incoming.id)) return;
 	// The server's per-column rule already picked the winner; an event older
 	// than the newest server row this device has seen is a late or replayed one
 	// and must not undo it. Compare server time, never the local optimistic stamp.
@@ -270,24 +274,42 @@ export function serverStamp(id: string): number | undefined {
 }
 
 /**
- * A reseed list where guests with queued offline edits keep their optimistic
- * row from the store, so a reseed does not hide edits that have not synced.
- * The server updatedAt is kept for the staleness check, never the local stamp.
+ * A reseed list with the remaining queue replayed onto the fetched rows, so a
+ * reseed does not hide edits that have not synced and the queued badge never
+ * counts edits nobody can see. Replaying onto the server row, not the store
+ * row, also keeps a later queued edit when an earlier one came back skipped
+ * with the server's row. The server updatedAt is kept for the staleness check.
  */
-export function keepQueuedRows(list: Guest[], queue: { op: string; guestId: string }[]): Guest[] {
+export function keepQueuedRows(list: Guest[], queue: Pick<QueuedMutation, 'op' | 'guestId' | 'payload'>[]): Guest[] {
 	if (!queue.length) return list;
-	const ids = new Set(queue.map((m) => m.guestId));
-	const deletes = new Set(queue.filter((m) => m.op === 'delete').map((m) => m.guestId));
-	const server = new Map(list.map((g) => [g.id, g]));
-	const current = get(guestMap);
-	const rows = list.filter((g) => !ids.has(g.id));
-	for (const id of ids) {
-		const local = current.get(id);
-		const fetched = server.get(id);
-		if (local) rows.push({ ...local, updatedAt: fetched?.updatedAt });
-		else if (fetched && !deletes.has(id)) rows.push(fetched);
+	const rows = new Map(list.map((g) => [g.id, g]));
+	for (const m of queue) {
+		const row = replayMutation(rows.get(m.guestId), m);
+		if (row) rows.set(m.guestId, row);
+		else rows.delete(m.guestId);
 	}
-	return rows;
+	const replayed = [...rows.values()];
+	serverRows.set(replayed, list);
+	return replayed;
+}
+
+// A replayed list to the server rows it came from. seedGuests caches those: a
+// cache holding the replay would get a check-in note appended again on each load.
+const serverRows = new WeakMap<Guest[], Guest[]>();
+
+// Mirrors optimisticPatch in api/guests.ts. Keeps the row's server updatedAt.
+function replayMutation(g: Guest | undefined, m: Pick<QueuedMutation, 'op' | 'guestId' | 'payload'>): Guest | undefined {
+	const p = (m.payload ?? {}) as GuestFields;
+	if (m.op === 'delete') return undefined;
+	if (m.op === 'create') return g ? applyGuestPatch(g, p) : { ...toGuest({ ...p, id: m.guestId } as GuestRow), updatedAt: undefined };
+	if (!g) return undefined;
+	if (m.op === 'update') return applyGuestPatch(g, p);
+	if (m.op === 'checkout') return { ...g, checkedIn: false, checkedInAt: undefined };
+	// Already in: the server skips this check-in too, and the cache may hold its note.
+	if (g.checkedIn) return g;
+	const added = p.notes?.trim();
+	const notes = added ? (g.notes ? `${g.notes}\n${added}` : added) : undefined;
+	return { ...applyGuestPatch(g, { ...p, notes }), checkedIn: true, checkedInAt: new Date(), rsvp: 'confirmed' };
 }
 
 /** Patch a guest through the store so guestList and guestMap keep the same

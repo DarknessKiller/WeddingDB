@@ -145,12 +145,8 @@ func (h *GuestHandler) Create(c fuego.ContextWithBody[GuestCreateRequest]) (any,
 		if err != nil {
 			return nil, fuego.BadRequestError{Title: "Invalid table ID"}
 		}
-		seatNum := 1
-		if body.SeatNum != nil {
-			seatNum = *body.SeatNum
-		}
 		guest.TableID = &tid
-		guest.SeatNum = &seatNum
+		guest.SeatNum = body.SeatNum
 	}
 	created, err := h.guestService.Create(ctx, guest)
 	if err != nil {

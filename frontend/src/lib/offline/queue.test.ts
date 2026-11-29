@@ -45,6 +45,20 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('offline queue storage', () => {
+	it('folds an update into the guest\'s queued create so the create can be corrected', async () => {
+		const { enqueue, getQueue } = await import('./queue');
+		const create = { mutationId: 'c1', op: 'create' as const, guestId: 'g1', clientUpdatedAt: '2026-01-01T00:00:00Z', payload: { name: 'A', tableId: 'T', seatNum: 5 } };
+		enqueue('w1', create);
+		enqueue('w1', { ...mutation(2), payload: { tableId: 'T6', seatNum: 1 } });
+		enqueue('w1', { ...mutation(3), guestId: 'other', payload: { seatNum: 9 } });
+
+		const q = getQueue('w1');
+		expect(q[0].payload).toEqual({ name: 'A', tableId: 'T6', seatNum: 1 });
+		// The update stays queued too: a drain already sending the create must not lose it.
+		expect(q.map((m) => m.mutationId)).toEqual(['c1', 'm2', 'm3']);
+		expect(q[2].payload).toEqual({ seatNum: 9 });
+	});
+
 	it('sends the queue in chunks of 100', async () => {
 		const { enqueue, getQueue, syncQueue } = await import('./queue');
 		for (let i = 0; i < 250; i++) enqueue('w1', mutation(i));
@@ -88,6 +102,31 @@ describe('offline queue storage', () => {
 		await pending;
 	});
 
+	it('folds a cross-tab update into a create that landed after it', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const request = vi.fn((_name: string, cb: () => void) => gate.then(() => cb()));
+		vi.stubGlobal('navigator', { locks: { request } });
+		const { enqueue, getQueue } = await import('./queue');
+
+		// Tab B queues an update while the queue is empty, so its unlocked write
+		// has no create to fold into yet.
+		const pending = enqueue('w1', { ...mutation(1), payload: { tableId: 'T6', seatNum: 1 } });
+		// Tab A queues the create for that guest before B's lock callback runs
+		// (its write is synchronous, its lock callback waits behind the gate).
+		const create = { mutationId: 'c1', op: 'create' as const, guestId: 'g1', clientUpdatedAt: '2026-01-01T00:00:00Z', payload: { name: 'A' } };
+		void enqueue('w1', create);
+
+		release();
+		await pending;
+
+		// Already queued by mutationId, so the locked callback must still fold:
+		// an unfolded edit stays behind a create that keeps failing.
+		const q = getQueue('w1');
+		expect(q).toHaveLength(2);
+		expect(q.find((x) => x.mutationId === 'c1')?.payload).toEqual({ name: 'A', tableId: 'T6', seatNum: 1 });
+	});
+
 	it('handles a Web Lock rejection without losing the persisted mutation', async () => {
 		const request = vi.fn(() => Promise.reject(new Error('lock denied')));
 		vi.stubGlobal('navigator', { locks: { request } });
@@ -124,6 +163,13 @@ describe('offline queue storage', () => {
 		enqueue('w1', mutation(1));
 		enqueue('w1', { ...mutation(2), op: 'create', guestId: 'new' });
 		expect(getQueue('w1').map((m) => m.baseUpdatedAt)).toEqual(['2025-12-31T00:00:00.000Z', null]);
+	});
+
+	it('keeps a base the caller stamped, even null', async () => {
+		const { enqueue, getQueue } = await import('./queue');
+		enqueue('w1', { ...mutation(1), baseUpdatedAt: null });
+		enqueue('w1', { ...mutation(2), baseUpdatedAt: '2025-01-01T00:00:00.000Z' });
+		expect(getQueue('w1').map((m) => m.baseUpdatedAt)).toEqual([null, '2025-01-01T00:00:00.000Z']);
 	});
 
 	it('a different user logging in drops the previous user edits', async () => {
@@ -164,7 +210,17 @@ describe('offline queue storage', () => {
 		await claimQueues('id-b', 'bob@x.io', () => false);
 
 		expect(getQueue('w1')).toHaveLength(1);
-		expect(localStorage.getItem('offline_owner')).toBe('id-a');
+		// The device changed hands: a later login by the old owner must clear and ask again.
+		expect(localStorage.getItem('offline_owner')).toBe('id-b');
+		// Caches are not edits: the previous account's lists go even when the edits stay.
+		expect(clearGuestCaches).toHaveBeenCalledOnce();
+
+		// The old owner returning after the new user cached data must not skip the clear.
+		clearGuestCaches.mockClear();
+		const ask = vi.fn(() => false);
+		await claimQueues('id-a', 'alice@x.io', ask);
+		expect(clearGuestCaches).toHaveBeenCalledOnce();
+		expect(ask).toHaveBeenCalledWith(1, 'b***@x.io');
 	});
 
 	it('a second drain joins the one in flight instead of replaying the queue', async () => {
@@ -254,6 +310,18 @@ describe('offline queue storage', () => {
 		await syncQueue('w1');
 		expect(getQueue('w1')).toHaveLength(1);
 		expect(addToast).toHaveBeenCalledWith('Offline edits still queued: seat 3 is taken', 'error');
+	});
+
+	it('a drain that dequeues nothing fires no queue-changed event', async () => {
+		// The [wid] layout schedules a drain on this event; firing it here would retry forever.
+		const { enqueue, syncQueue } = await import('./queue');
+		enqueue('w1', mutation(1));
+		const dispatchEvent = vi.fn(() => true);
+		vi.stubGlobal('window', { dispatchEvent });
+		apiFetch.mockResolvedValue(ok([{ status: 'failed', reason: 'seat 3 is taken', retryable: true }]));
+
+		await syncQueue('w1');
+		expect(dispatchEvent).not.toHaveBeenCalled();
 	});
 
 	it('splits chunks by byte size so large edits stay under the body cap', async () => {

@@ -18,7 +18,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
 
   let apiTables = $state<BanquetTable[]>([]);
   // Seeded by the [wid] layout over SSE, so a seat taken elsewhere shows here.
-  let apiGuests = $derived($guestList);
+  let apiGuests = $derived([...$guestList]);
   let elements = $state<HallElement[]>([]);
   let hallWidth = $state(860);
   let hallHeight = $state(1000);

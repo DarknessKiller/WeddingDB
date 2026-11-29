@@ -65,6 +65,23 @@ describe('offline optimistic patch', () => {
 	});
 });
 
+describe('edit of a guest whose create is still queued', () => {
+	it('queues behind the create instead of sending a request the server answers with 404', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		store.set('offline_queue_w1', JSON.stringify([{ mutationId: 'c1', op: 'create', guestId: 'g1', clientUpdatedAt: '2030-01-01T00:00:00Z' }]));
+		const { checkInGuest, updateGuest, deleteGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockClear();
+
+		await checkInGuest('w1', 'g1');
+		await updateGuest('w1', 'g1', { name: 'B' });
+		await deleteGuest('w1', 'g1');
+
+		expect(apiFetch).not.toHaveBeenCalled();
+		expect(JSON.parse(store.get('offline_queue_w1')!).map((m: { op: string }) => m.op)).toEqual(['create', 'checkin', 'update', 'delete']);
+	});
+});
+
 describe('server rejection reason', () => {
 	it('keeps the API title on a create failure', async () => {
 		vi.stubGlobal('navigator', { onLine: true });
@@ -233,5 +250,27 @@ describe('online success after the SSE echo', () => {
 		vi.mocked(apiFetch).mockResolvedValue({ ok: true, status: 204 } as Response);
 		await assignSeat('w1', 'g1', 't1', 2);
 		expect(get(guestMap).get('g1')).toMatchObject({ tableId: 't1', seatNumber: 2 });
+	});
+
+	it('queues a timed-out edit with the server stamp read before the attempt', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { setWeddingId } = await import('#lib/stores/weddingId.ts');
+		const { seedGuests, applyGuestResponse } = await import('#lib/stores/guestEvents.ts');
+		const { updateGuest, deleteGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		const { toGuest } = await import('#lib/utils/guestTransform.ts');
+		setWeddingId('w1');
+		seedGuests([toGuest(row())], 'w1');
+		// Another device writes while the request hangs, then it times out.
+		vi.mocked(apiFetch).mockImplementation(async () => {
+			applyGuestResponse(row({ name: 'Other', updatedAt: '2026-01-01T10:00:00Z' }));
+			throw new TypeError('timeout');
+		});
+
+		await updateGuest('w1', 'g1', { name: 'Mine' });
+		await deleteGuest('w1', 'g1');
+
+		expect(JSON.parse(store.get('offline_queue_w1')!).map((m: { baseUpdatedAt: string }) => m.baseUpdatedAt))
+			.toEqual(['2026-01-01T00:00:00.000Z', '2026-01-01T10:00:00.000Z']);
 	});
 });

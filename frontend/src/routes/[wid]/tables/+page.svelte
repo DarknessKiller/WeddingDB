@@ -78,8 +78,8 @@ import Map from 'lucide-svelte/icons/map';
   let saving = $state(false);
 
   const drawerOccupied = $derived(editingTable ? getOcc(editingTable.id).occupied : 0);
-  // Seats already taken: the API floor is the highest occupied seat, not summed pax.
-  const drawerSeatedFloor = $derived(editingTable ? getOcc(editingTable.id).highestSeat : 0);
+  // The API floor is the larger of the highest occupied seat and the headcount.
+  const drawerSeatedFloor = $derived(editingTable ? Math.max(getOcc(editingTable.id).highestSeat ?? 0, drawerOccupied) : 0);
 
   // Grouped guests for the layout editor, only while it is open: its capacity
   // floor needs them, and the page otherwise ignores every SSE guest event.
@@ -160,19 +160,22 @@ import Map from 'lucide-svelte/icons/map';
 
   async function handleSave() {
     saving = true;
+    // The drawer may close (nulling editingTable) while the request is in flight.
+    // Use the freshest row: a layout move elsewhere must not be reverted by stale x/y/degree.
+    const target = editingTable && (tables.find(t => t.id === editingTable!.id) ?? editingTable);
     try {
       const pos = defaultSlot(tables);
       const data: TableCreateData = {
         name: formName || `Table ${(tables ?? []).length + 1}`,
         capacity: formCapacity,
-        x: editingTable ? editingTable.x : pos.x,
-        y: editingTable ? editingTable.y : pos.y,
-        degree: editingTable ? editingTable.degree : 0,
+        x: target ? target.x : pos.x,
+        y: target ? target.y : pos.y,
+        degree: target ? target.degree : 0,
         isVip: formVip,
       };
-      if (editingTable) {
-        const updated = await updateTable(wid, editingTable.id, data);
-        tables = tables.map(t => t.id === editingTable!.id ? updated : t);
+      if (target) {
+        const updated = await updateTable(wid, target.id, data);
+        tables = tables.map(t => t.id === target.id ? updated : t);
         publishTables();
         addToast('Table updated', 'success');
       } else {
@@ -276,12 +279,15 @@ import Map from 'lucide-svelte/icons/map';
       <p class="text-sm text-gray-500 mt-0.5">Overview of all {(tables ?? []).length} tables</p>
     </div>
     <div class="flex items-center gap-1.5 sm:gap-2">
-      <button onclick={() => editMode = !editMode} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
-        <Map class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">{editMode ? 'Exit Editor' : 'Edit Layout'}</span><span class="sm:hidden">{editMode ? 'Exit' : 'Layout'}</span>
-      </button>
-      <button onclick={openCreate} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-1.5 sm:gap-2">
-        <Plus class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Add Table</span><span class="sm:hidden">Add</span>
-      </button>
+      <!-- Edit mode ends only through the HallMap Save/Cancel, which guard unsaved edits; a table change would reset them. -->
+      {#if !editMode}
+        <button onclick={() => editMode = true} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
+          <Map class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Edit Layout</span><span class="sm:hidden">Layout</span>
+        </button>
+        <button onclick={openCreate} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-1.5 sm:gap-2">
+          <Plus class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Add Table</span><span class="sm:hidden">Add</span>
+        </button>
+      {/if}
       <button onclick={() => goto(`/${wid}/seating`)} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
         <Users class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Manage Seating</span><span class="sm:hidden">Seating</span>
       </button>
@@ -333,9 +339,11 @@ import Map from 'lucide-svelte/icons/map';
       </div>
       <p class="text-gray-500 font-medium">No tables yet</p>
       <p class="text-sm text-gray-500 mt-1 mb-4">Add your first banquet table to get started.</p>
-      <button onclick={openCreate} class="px-4 py-2.5 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-2">
-        <Plus class="w-4 h-4" /> Add Table
-      </button>
+      {#if !editMode}
+        <button onclick={openCreate} class="px-4 py-2.5 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-2">
+          <Plus class="w-4 h-4" /> Add Table
+        </button>
+      {/if}
     </div>
   {:else}
     <div class="grid {gridCols} gap-4">
@@ -345,8 +353,8 @@ import Map from 'lucide-svelte/icons/map';
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div
           onclick={() => goto(`/${wid}/seating?table=${table.id}`)}
-          oncontextmenu={(e) => handleCtx(e, table)}
-          onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') goto(`/${wid}/seating?table=${table.id}`); }}
+          oncontextmenu={(e) => { if (!editMode) handleCtx(e, table); }}
+          onkeydown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') goto(`/${wid}/seating?table=${table.id}`); }}
           class={cn(
             "bg-white/90 backdrop-blur-xl border rounded-2xl p-3 sm:p-5 flex flex-col items-center gap-2 sm:gap-3 transition-all cursor-pointer group relative",
             table.isVip ? "border-gold-200 hover:border-gold hover:shadow-lg hover:-translate-y-0.5" : "border-black/[0.06] hover:border-gold/30 hover:shadow-lg hover:-translate-y-0.5"
@@ -355,13 +363,15 @@ import Map from 'lucide-svelte/icons/map';
           tabindex="0"
         >
           <!-- Three-dot menu -->
-          <button
-            onclick={(e) => { e.stopPropagation(); handleCtx(e, table); }}
-            class="absolute top-2 right-2 p-1.5 rounded-lg opacity-0 group-hover:opacity-100 hover:bg-gray-100 transition-all"
-            aria-label="Table options"
-          >
-            <MoreVertical class="w-4 h-4 text-gray-500" />
-          </button>
+          {#if !editMode}
+            <button
+              onclick={(e) => { e.stopPropagation(); handleCtx(e, table); }}
+              class="absolute top-2 right-2 p-1.5 rounded-lg opacity-0 group-hover:opacity-100 hover:bg-gray-100 transition-all"
+              aria-label="Table options"
+            >
+              <MoreVertical class="w-4 h-4 text-gray-500" />
+            </button>
+          {/if}
 
           <!-- Occupancy Ring -->
           <div class="relative">

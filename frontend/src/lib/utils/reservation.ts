@@ -49,6 +49,10 @@ export function seatSelectionError(form: {
 	if (form.seatNumbers.length < form.pax) {
 		return `Select ${form.pax} seat(s) for ${form.pax} guest(s)`;
 	}
+	// The server books a contiguous run from the first seat.
+	if (Math.max(...form.seatNumbers) - Math.min(...form.seatNumbers) + 1 !== form.seatNumbers.length) {
+		return 'Select seats next to each other';
+	}
 	return undefined;
 }
 

@@ -26,6 +26,10 @@ describe('seatSelectionError', () => {
 		expect(seatSelectionError({ tableId: 't1', seatNumbers: [3], pax: 2 })).toContain('Select 2 seat(s)');
 	});
 
+	it('rejects seats that are not next to each other', () => {
+		expect(seatSelectionError({ tableId: 't1', seatNumbers: [5, 7, 8], pax: 3 })).toBe('Select seats next to each other');
+	});
+
 	it('allows an unseated reservation or a full selection', () => {
 		expect(seatSelectionError({ pax: 2 })).toBeUndefined();
 		expect(seatSelectionError({ tableId: 't1', seatNumbers: [3, 4], pax: 2 })).toBeUndefined();

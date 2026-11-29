@@ -17,7 +17,6 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
 
   let wid = $derived(page.params.wid ?? '');
   let query = $state('');
-  let results = $state<Guest[]>([]);
 
   let tables = $state<BanquetTable[]>([]);
   let allGuests = $state<Guest[]>([]);
@@ -127,11 +126,8 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
   }
 
 
-  $effect(() => {
-    const q = query.trim();
-    showResults = q.length > 0;
-    results = q ? rankGuests(allGuests, q) : [];
-  });
+  // Derived, so a guest update re-ranks without reopening a dismissed list.
+  let results = $derived(query.trim() ? rankGuests(allGuests, query.trim()) : []);
 
   function openGuest(guest: Guest) {
     $selectedGuest = guest;
@@ -196,6 +192,7 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
         placeholder="Search by name..."
         aria-label="Search guests by name"
         bind:value={query}
+        oninput={() => { showResults = query.trim().length > 0; }}
         onfocus={() => { if (query.trim()) showResults = true; }}
         class="w-full pl-12 pr-11 py-3.5 bg-white/80 rounded-2xl text-base border border-black/[0.06] focus:border-red focus:ring-2 focus:ring-red/10 outline-none transition-all placeholder-gray-400 min-h-[48px] shadow-sm"
         autofocus

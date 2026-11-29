@@ -7,7 +7,7 @@
   import { weddingId } from '#lib/stores/weddingId.ts';
   import { guestList, guestMap, refreshGuests } from '#lib/stores/guestEvents.ts';
   import { goto } from '$app/navigation';
-  import { deleteGuest as apiDeleteGuest, assignSeat, unassignSeat, bulkImportGuests, fetchAllGuests, genId } from '#lib/api/guests.ts';
+  import { deleteGuest as apiDeleteGuest, updateGuest, assignSeat, unassignSeat, bulkImportGuests, fetchAllGuests, genId } from '#lib/api/guests.ts';
   import { syncQueue } from '#lib/offline/queue.ts';
   import type { GuestImportData } from '#lib/api/guests.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
@@ -54,7 +54,7 @@ import Users from 'lucide-svelte/icons/users';
   let deleteTarget = $state<Guest | null>(null);
 
   // Derive guest list from SSE store — updates in real time.
-  let allGuests = $derived($guestList);
+  let allGuests = $derived([...$guestList]);
   let totalGuests = $derived(allGuests.length);
 
   // Back to the first rows whenever the result set changes.
@@ -93,6 +93,13 @@ import Users from 'lucide-svelte/icons/users';
   const unsubscribeWedding = weddingId.subscribe(v => { if (v !== wid) selectedIds = new Set(); wid = v; });
   onDestroy(unsubscribeWedding);
 
+  // A guest deleted on another device leaves the store; drop it from the selection
+  // too, or bulk move bails on a ghost id that no row can uncheck.
+  $effect(() => {
+    const live = $guestMap;
+    if ([...selectedIds].some(id => !live.has(id))) selectedIds = new Set([...selectedIds].filter(id => live.has(id)));
+  });
+
   let prevDrawerOpen = $state(false);
   $effect(() => {
     const isOpen = $isDrawerOpen;
@@ -103,6 +110,10 @@ import Users from 'lucide-svelte/icons/users';
   });
 
   let tables = $derived($weddingTables.wid === wid ? $weddingTables.tables : []);
+
+  // The Table column shows names, so sort by name (numeric-aware), not by id.
+  const tableCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const tableName = (id: string | null | undefined) => tables.find(t => t.id === id)?.name ?? '';
 
   // Local search (no request while typing), then the status filter.
   // A query keeps its relevance order; without one the column sort applies.
@@ -117,7 +128,7 @@ import Users from 'lucide-svelte/icons/users';
         case 'name': av = a.name; bv = b.name; break;
         case 'rsvp': av = a.rsvp; bv = b.rsvp; break;
         case 'pax': av = a.pax; bv = b.pax; break;
-        case 'tableId': av = a.tableId ?? ''; bv = b.tableId ?? ''; break;
+        case 'tableId': { const c = tableCollator.compare(tableName(a.tableId), tableName(b.tableId)); return sortDir === 'asc' ? c : -c; }
         case 'seatNum': av = a.seatNumber ?? 0; bv = b.seatNumber ?? 0; break;
         case 'checkedInAt': av = a.checkedInAt?.getTime() ?? 0; bv = b.checkedInAt?.getTime() ?? 0; break;
         default: av = a.name; bv = b.name;
@@ -192,8 +203,13 @@ import Users from 'lucide-svelte/icons/users';
     else { sortCol = col; sortDir = 'asc'; }
   }
 
+  // Membership, not size: selection survives filtering, so counts can match by accident.
+  const allVisibleSelected = $derived(filtered.length > 0 && filtered.every(g => selectedIds.has(g.id)));
+
   function toggleSelectAll() {
-    selectedIds = selectedIds.size === filtered.length ? new Set() : new Set(filtered.map(g => g.id));
+    const n = new Set(selectedIds);
+    for (const g of filtered) allVisibleSelected ? n.delete(g.id) : n.add(g.id);
+    selectedIds = n;
   }
 
   function toggleSelect(id: string) {
@@ -514,6 +530,12 @@ import Users from 'lucide-svelte/icons/users';
 
   async function confirmBulkMove() {
     if (!bulkMoveTableId || selectedIds.size === 0) return;
+    // Clearing the number input leaves this null/undefined: seat 0 would unassign
+    // the batch before the first assignSeat failed.
+    if (!Number.isInteger(bulkMoveSeatStart) || bulkMoveSeatStart < 1) {
+      addToast('Enter a starting seat', 'error');
+      return;
+    }
     const capacity = getBulkTableCapacity();
     const ids = [...selectedIds];
     // Selection survives filtering, so pax must come from the full list: reading
@@ -537,16 +559,37 @@ import Users from 'lucide-svelte/icons/users';
       }
     }
     bulkMoveSaving = true;
+    // Guests whose seat this run changed; rolled back if a later call fails.
+    const touched = new Set<Guest>();
     try {
+      // bulkOccupiedSeats ignores selected guests, so free those already in the target
+      // table first or a sequential assign collides with a seat they still hold.
+      for (const g of moving) {
+        if (g.tableId === bulkMoveTableId && g.seatNumber != null) { await unassignSeat(wid, g.id); touched.add(g); }
+      }
       let seat = bulkMoveSeatStart;
       for (const g of moving) {
         await assignSeat(wid, g.id, bulkMoveTableId, seat);
+        touched.add(g);
         seat += g.pax;
       }
       addToast(`Moved ${ids.length} guests to table`, 'success');
       selectedIds = new Set();
       showBulkMoveModal = false;
     } catch (e: any) {
+      // Free every touched guest first so no restore collides with a seat another
+      // touched guest took, then restore each in its own try so one failure cannot
+      // strand the rest. Table-only guests go back to their table with no seat.
+      for (const g of touched) {
+        try { await unassignSeat(wid, g.id); } catch { /* best effort: the toast below tells the user the move failed */ }
+      }
+      for (const g of touched) {
+        if (!g.tableId) continue;
+        try {
+          if (g.seatNumber != null) await assignSeat(wid, g.id, g.tableId, g.seatNumber);
+          else await updateGuest(wid, g.id, { tableId: g.tableId });
+        } catch { /* best effort */ }
+      }
       addToast(e.message ?? 'Bulk move failed', 'error');
     } finally {
       bulkMoveSaving = false;
@@ -628,7 +671,7 @@ import Users from 'lucide-svelte/icons/users';
           <thead>
             <tr class="bg-gray-50 border-b border-gray-200">
               <th class="pl-5 pr-3 py-3 text-left">
-                <input type="checkbox" aria-label="Select all guests" checked={selectedIds.size === filtered.length && filtered.length > 0} onchange={toggleSelectAll} class="rounded w-6 h-6" />
+                <input type="checkbox" aria-label="Select all guests" checked={allVisibleSelected} onchange={toggleSelectAll} class="rounded w-6 h-6" />
               </th>
               {#each columns as col}
                 <th class="px-4 py-3 text-left">
@@ -800,8 +843,8 @@ import Users from 'lucide-svelte/icons/users';
         <p class="text-sm text-gray-600">Upload a CSV file with columns: <strong>name</strong> (required), email, pax, rsvp, vip, notes, dietary, table, seat</p>
 
         <div class="border-2 border-dashed border-gray-200 rounded-xl p-6 text-center hover:border-red/50 transition-colors">
-          <input type="file" accept=".csv" onchange={handleImportFile} class="hidden" id="csv-input" />
-          <label for="csv-input" class="cursor-pointer">
+          <input type="file" accept=".csv" onchange={handleImportFile} class="sr-only peer" id="csv-input" />
+          <label for="csv-input" class="block cursor-pointer rounded-lg peer-focus-visible:ring-2 peer-focus-visible:ring-red">
             <FileText class="w-8 h-8 text-gray-500 mx-auto mb-2" />
             {#if importFile}
               <p class="text-sm font-semibold text-gray-900">{importFile.name}</p>

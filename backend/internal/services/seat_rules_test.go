@@ -271,6 +271,42 @@ func TestBulkCreate_RetryIsIdempotent(t *testing.T) {
 	}
 }
 
+// Re-sending an import after a row was deleted keeps that row deleted.
+func TestBulkCreate_RetrySkipsDeletedRow(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	batch := []models.GuestRecord{
+		{ID: uuid.New(), WeddingID: wid, Name: "A", Pax: 1},
+		{ID: uuid.New(), WeddingID: wid, Name: "B", Pax: 1},
+	}
+	retry := append(slices.Clone(batch), models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "C", Pax: 1})
+	_, err := svc.BulkCreate(t.Context(), batch)
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, svc.Delete(t.Context(), batch[0].ID, wid))
+	again, err := svc.BulkCreate(t.Context(), retry)
+	testutil.NoErr(t, err)
+	if _, err := svc.Get(t.Context(), batch[0].ID, wid); err == nil {
+		t.Fatal("deleted guest came back on retry")
+	}
+	if again != 1 {
+		t.Fatalf("retry created %d, want 1", again)
+	}
+}
+
+// A create retried after its guest was deleted does not bring the guest back.
+func TestCreate_RetryAfterDeleteIsNotFound(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	id := uuid.New()
+	_, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "A", Pax: 1})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, svc.Delete(t.Context(), id, wid))
+	if _, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "A", Pax: 1}); !errors.Is(err, ErrGuestNotFound) {
+		t.Fatalf("err = %v, want ErrGuestNotFound", err)
+	}
+	if _, err := svc.Get(t.Context(), id, wid); err == nil {
+		t.Fatal("deleted guest came back on retry")
+	}
+}
+
 // A large import sends one resync instead of one event per row, which would
 // overflow each client's 64-event buffer.
 func TestBulkCreate_LargeBatchResyncs(t *testing.T) {
