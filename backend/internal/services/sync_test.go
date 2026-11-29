@@ -1921,3 +1921,32 @@ func TestOnlineCheckInOut_NoWinPathRecordsMutationID(t *testing.T) {
 	testutil.NoErr(t, svc.CheckOut(ctx, checkOut, wid, "o1"))
 	applied(t, "o1")
 }
+
+// A replayed offline create whose id is tombstoned under another wedding is a
+// permanent conflict, exactly like the online create's ErrGuestIDTaken.
+func TestSync_CreateOfForeignTombstonedIDFails(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid, other := uuid.New(), uuid.New()
+	base := time.Now().Add(-time.Hour).UTC()
+	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: gid, WeddingID: other, DeletedAt: base}).Error)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op:              SyncOpCreate,
+		GuestID:         gid.String(),
+		ClientUpdatedAt: base.Add(time.Minute),
+		Payload:         &SyncPayload{Name: "A", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "failed" || res[0].Retryable == nil || *res[0].Retryable {
+		t.Fatalf("create = %+v, want failed with retryable false", res[0])
+	}
+	if _, err := svc.Get(ctx, gid, wid); err == nil {
+		t.Fatal("sync created a guest in a wedding that does not own the tombstone")
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", gid).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}

@@ -379,3 +379,41 @@ func TestAssignSeat_BeatsFutureStoredGroupTime(t *testing.T) {
 		t.Fatalf("updated_at = %v, want it strictly after %v", got.UpdatedAt, g.UpdatedAt)
 	}
 }
+
+// X deleted in wedding A; wedding B creates and deletes the same id, which
+// rewrites the tombstone to (X,B). A's offline device replaying the create must
+// not resurrect X in A. The id belongs to the live/tombstoned guest of B.
+func TestCreate_ForeignTombstoneIsGuestIDTaken(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	id, other := uuid.New(), uuid.New()
+	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: id, WeddingID: other, DeletedAt: time.Now().UTC()}).Error)
+
+	_, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "A", Pax: 1})
+	if !errors.Is(err, ErrGuestIDTaken) {
+		t.Fatalf("err = %v, want ErrGuestIDTaken", err)
+	}
+	if _, err := svc.Get(t.Context(), id, wid); err == nil {
+		t.Fatal("guest created in a wedding that does not own the tombstone")
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", id).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}
+
+// Same resurrection guard on the import path: an id tombstoned under another
+// wedding is taken, not ours to re-create in bulk.
+func TestBulkCreate_ForeignTombstoneIsGuestIDTaken(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	id, other := uuid.New(), uuid.New()
+	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: id, WeddingID: other, DeletedAt: time.Now().UTC()}).Error)
+
+	_, err := svc.BulkCreate(t.Context(), []models.GuestRecord{{ID: id, WeddingID: wid, Name: "A", Pax: 1}})
+	if !errors.Is(err, ErrGuestIDTaken) {
+		t.Fatalf("err = %v, want ErrGuestIDTaken", err)
+	}
+	if _, err := svc.Get(t.Context(), id, wid); err == nil {
+		t.Fatal("bulk import created a guest in a wedding that does not own the tombstone")
+	}
+}

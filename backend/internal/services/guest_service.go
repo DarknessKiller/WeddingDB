@@ -226,6 +226,13 @@ func (s *GuestService) Create(ctx context.Context, g *models.GuestRecord, mutati
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
+			// An id tombstoned under another wedding can never be created here:
+			// the id is taken, exactly as for a live row of another wedding.
+			if foreign, err := repo.TombstonedElsewhere(ctx, g.ID, g.WeddingID); err != nil {
+				return err
+			} else if foreign {
+				return ErrGuestIDTaken
+			}
 		}
 		if err := s.createGuestTx(ctx, tx, g); err != nil {
 			return err
@@ -640,6 +647,15 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 			return err
 		}
 		found = append(found, deleted...)
+		// An id tombstoned under another wedding is taken, not ours to revive.
+		var foreign []uuid.UUID
+		if err := tx.Model(&models.GuestTombstone{}).Where("wedding_id <> ? AND guest_id IN ?", weddingID, ids).
+			Limit(1).Pluck("guest_id", &foreign).Error; err != nil {
+			return err
+		}
+		if len(foreign) > 0 {
+			return ErrGuestIDTaken
+		}
 		existing := make(map[uuid.UUID]bool, len(found))
 		for _, id := range found {
 			existing[id] = true
@@ -978,6 +994,12 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			}
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
+			}
+			// An id tombstoned under another wedding is taken, as for a live row.
+			if foreign, err := repo.TombstonedElsewhere(ctx, gid, weddingID); err != nil {
+				return err
+			} else if foreign {
+				return ErrGuestIDTaken
 			}
 			if m.Payload == nil || strings.TrimSpace(m.Payload.Name) == "" {
 				return errSyncCreateNameRequired

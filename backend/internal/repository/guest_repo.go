@@ -157,6 +157,16 @@ func (r *GuestRepo) DeletedAt(ctx context.Context, id, weddingID uuid.UUID) (tim
 	return t.DeletedAt, err
 }
 
+// TombstonedElsewhere reports whether id is tombstoned under another wedding.
+// Such an id can never be created here, and upserting its tombstone would move
+// it to this wedding.
+func (r *GuestRepo) TombstonedElsewhere(ctx context.Context, id, weddingID uuid.UUID) (bool, error) {
+	var n int64
+	err := r.db.WithContext(ctx).Model(&models.GuestTombstone{}).
+		Where("guest_id = ? AND wedding_id <> ?", id, weddingID).Count(&n).Error
+	return n > 0, err
+}
+
 func (r *GuestRepo) ListAllByWedding(ctx context.Context, weddingID uuid.UUID) ([]models.GuestRecord, error) {
 	guests := make([]models.GuestRecord, 0)
 	err := r.db.WithContext(ctx).Where("wedding_id = ?", weddingID).Order("name ASC").Find(&guests).Error
