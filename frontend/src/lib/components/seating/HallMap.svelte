@@ -151,19 +151,32 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function undo() {
-    if (saving || historyIndex <= 0) return;
+    if (saving) return;
+    // A live oninput edit was never committed: land it before history moves.
+    commit();
+    if (historyIndex <= 0) return;
     historyIndex--;
     restore(history[historyIndex]);
   }
 
   function redo() {
-    if (saving || historyIndex >= history.length - 1) return;
+    if (saving) return;
+    commit();
+    if (historyIndex >= history.length - 1) return;
     historyIndex++;
     restore(history[historyIndex]);
   }
 
-  const canUndo = $derived(historyIndex > 0);
-  const canRedo = $derived(historyIndex < history.length - 1);
+  // Uncommitted live oninput edits are undoable: undo() commits them first.
+  const canUndo = $derived.by(() =>
+    historyIndex > 0 ||
+    (historyIndex >= 0 && JSON.stringify(currentSnapshot()) !== JSON.stringify(history[historyIndex]))
+  );
+  // Redo only when nothing uncommitted: redo() commits first and would clear it.
+  const canRedo = $derived.by(() =>
+    historyIndex < history.length - 1 &&
+    JSON.stringify(currentSnapshot()) === JSON.stringify(history[historyIndex])
+  );
   const dirty = $derived.by(() => {
     if (mode !== 'edit' || !baseline) return false;
     return JSON.stringify(currentSnapshot()) !== JSON.stringify(baseline);
@@ -448,6 +461,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   // Click select: shift toggles membership, a click inside an existing
   // multi-selection keeps it so the group can be dragged.
   function selectItem(id: string, e?: any) {
+    commit();
     if (e?.evt?.shiftKey) {
       selectedIds = selectedIds.includes(id)
         ? selectedIds.filter((x) => x !== id)
@@ -691,19 +705,19 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     commit();
   }
 
-  function handleUpdateSelected(props: Record<string, any>) {
+  function handleUpdateSelected(props: Record<string, any>, commitHistory = true) {
     if (saving || !selectedId) return;
     const tidx = editTables.findIndex((t) => t.id === selectedId);
     if (tidx >= 0) {
       editTables[tidx] = { ...editTables[tidx], ...props };
-      commit();
+      if (commitHistory) commit();
       void refreshTransformerAfterUpdate();
       return;
     }
     const eidx = editElements.findIndex((el) => el.id === selectedId);
     if (eidx >= 0) {
       editElements[eidx] = { ...editElements[eidx], ...props };
-      commit();
+      if (commitHistory) commit();
       void refreshTransformerAfterUpdate();
     }
   }
@@ -822,6 +836,8 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
 
   async function handleSave() {
     if (saving) return;
+    // An uncommitted live edit (oninput, no onchange) must be in history first.
+    commit();
     saving = true;
     try {
       await saveNow();

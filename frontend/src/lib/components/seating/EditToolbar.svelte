@@ -72,7 +72,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     elementCount?: number;
     onAlign?: (op: AlignOp) => void;
     onAddElement: (el: HallElement) => void;
-    onUpdateSelected: (props: Record<string, any>) => void;
+    onUpdateSelected: (props: Record<string, any>, commit?: boolean) => void;
     onWidthChange: (w: number) => void;
     onHeightChange: (h: number) => void;
     onSnapToggle?: () => void;
@@ -340,7 +340,8 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
           type="text"
           value={selectedItem.name ?? ''}
           maxlength={LIMITS.name}
-          oninput={(e) => onUpdateSelected({ name: e.currentTarget.value })}
+          oninput={(e) => onUpdateSelected({ name: e.currentTarget.value }, false)}
+          onchange={(e) => onUpdateSelected({ name: e.currentTarget.value })}
           class="w-24 px-1.5 py-1 border border-gray-200 rounded-lg"
         />
       </div>
@@ -351,7 +352,8 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
           id="sel-color"
           type="color"
           value={selectedItem.color || '#6B7280'}
-          oninput={(e) => onUpdateSelected({ color: e.currentTarget.value })}
+          oninput={(e) => onUpdateSelected({ color: e.currentTarget.value }, false)}
+          onchange={(e) => onUpdateSelected({ color: e.currentTarget.value })}
           class="w-7 h-7 border border-gray-200 rounded cursor-pointer"
         />
       </div>
@@ -362,7 +364,8 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
           id="sel-stroke"
           type="color"
           value={selectedItem.strokeColor || '#9CA3AF'}
-          oninput={(e) => onUpdateSelected({ strokeColor: e.currentTarget.value })}
+          oninput={(e) => onUpdateSelected({ strokeColor: e.currentTarget.value }, false)}
+          onchange={(e) => onUpdateSelected({ strokeColor: e.currentTarget.value })}
           class="w-7 h-7 border border-gray-200 rounded cursor-pointer"
         />
       </div>
@@ -373,7 +376,8 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
           id="sel-text-color"
           type="color"
           value={selectedItem.textColor || '#374151'}
-          oninput={(e) => onUpdateSelected({ textColor: e.currentTarget.value })}
+          oninput={(e) => onUpdateSelected({ textColor: e.currentTarget.value }, false)}
+          onchange={(e) => onUpdateSelected({ textColor: e.currentTarget.value })}
           class="w-7 h-7 border border-gray-200 rounded cursor-pointer"
         />
       </div>
@@ -387,7 +391,8 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
           max="1"
           step="0.05"
           value={selectedItem.opacity ?? 1}
-          oninput={(e) => onUpdateSelected({ opacity: Number(e.currentTarget.value) })}
+          oninput={(e) => onUpdateSelected({ opacity: Number(e.currentTarget.value) }, false)}
+          onchange={(e) => onUpdateSelected({ opacity: Number(e.currentTarget.value) })}
           class="w-16"
         />
         <span class="text-gray-500 w-8 text-right">{Math.round((selectedItem.opacity ?? 1) * 100)}%</span>
