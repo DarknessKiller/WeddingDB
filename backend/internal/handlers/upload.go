@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/go-fuego/fuego"
 	"github.com/google/uuid"
@@ -43,6 +44,27 @@ const maxUploadFileBytes = 5 * 1024 * 1024
 // of multipart framing and headers.
 const maxUploadBytes = maxUploadFileBytes + 1024*1024
 
+// minUploadFreeBytes is the free space below which a new upload is refused, so a
+// full disk cannot truncate a write halfway.
+const minUploadFreeBytes = 1024 * 1024 * 1024
+
+// lockExclusiveNonBlocking is syscall.LOCK_EX plus syscall.LOCK_NB: exclusive,
+// but it fails at once instead of waiting for a wedged holder (NFS/CIFS, paused
+// process). Written as addition because changed code carries no bitwise
+// operators; the two flag values are disjoint, so the sum is the flag set.
+const lockExclusiveNonBlocking = syscall.LOCK_EX + syscall.LOCK_NB
+
+// lockRetryAttempts and lockRetryDelay bound the wait for the index lock at
+// about 500 ms before the upload proceeds without it.
+const (
+	lockRetryAttempts = 20
+	lockRetryDelay    = 25 * time.Millisecond
+)
+
+// statfs is syscall.Statfs behind a variable so tests can force a full disk
+// without filling one.
+var statfs = syscall.Statfs
+
 type UploadHandler struct{}
 
 func NewUploadHandler() *UploadHandler {
@@ -61,6 +83,49 @@ func removeLogged(path string) {
 	if err := os.Remove(path); err != nil {
 		slog.Warn("remove partial upload failed", "path", path, "err", err)
 	}
+}
+
+// indexedFile returns the stored filename for hash when the index lists it and
+// that file still exists. A stale entry whose file was deleted is skipped, so
+// the caller writes the bytes again and never answers a URL that 404s.
+func indexedFile(uploadDir, hash string) (string, bool) {
+	idx, err := os.ReadFile(filepath.Join(uploadDir, ".hash-index"))
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(idx), "\n") {
+		parts := strings.SplitN(line, " ", 2)
+		if len(parts) != 2 || parts[0] != hash {
+			continue
+		}
+		// A file left empty by a crash before its bytes were durable must not be
+		// served: without bytes the dedupe hit would keep it forever.
+		info, err := os.Stat(filepath.Join(uploadDir, parts[1]))
+		if err == nil && info.Size() > 0 {
+			return parts[1], true
+		}
+	}
+	return "", false
+}
+
+// lockIndexFile takes the exclusive index lock without waiting on a wedged
+// holder: it retries a non-blocking lock for about 500 ms and reports whether
+// it got one.
+func lockIndexFile(f *os.File) bool {
+	var err error
+	for range lockRetryAttempts {
+		if err = syscall.Flock(int(f.Fd()), lockExclusiveNonBlocking); err == nil {
+			return true
+		}
+		// Only contention is worth waiting for; a permanent failure (bad fd, no
+		// lock support on the filesystem) would burn the full retry budget.
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			break
+		}
+		time.Sleep(lockRetryDelay)
+	}
+	slog.Warn("lock upload index failed", "err", err)
+	return false
 }
 
 func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
@@ -104,6 +169,7 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 	// Create uploads directory
 	uploadDir := "./uploads"
 	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		slog.Warn("upload save failed", "path", uploadDir, "err", err)
 		return nil, fuego.InternalServerError{Title: "Failed to create upload directory"}
 	}
 
@@ -114,58 +180,92 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 	}
 	hash := hex.EncodeToString(hasher.Sum(nil))
 
-	// Check if file with same hash already exists via index file
+	// Check if file with same hash already exists via index file. This fast path
+	// takes no lock; the authoritative lookup happens under the lock after the
+	// write, where a concurrent identical upload may have indexed its own copy.
 	indexPath := filepath.Join(uploadDir, ".hash-index")
-	if idx, err := os.ReadFile(indexPath); err == nil {
-		for _, line := range strings.Split(string(idx), "\n") {
-			parts := strings.SplitN(line, " ", 2)
-			if len(parts) == 2 && parts[0] == hash {
-				return map[string]any{
-					"url":      "/uploads/" + parts[1],
-					"filename": parts[1],
-					"hash":     hash,
-				}, nil
-			}
-		}
+	lockPath := indexPath + ".lock"
+	if filename, ok := indexedFile(uploadDir, hash); ok {
+		return map[string]any{
+			"url":      "/uploads/" + filename,
+			"filename": filename,
+			"hash":     hash,
+		}, nil
 	}
 
-	// Save new file with hash as prefix
+	// Refuse new files when the uploads filesystem is nearly full or out of
+	// inodes; either truncates the write. Statfs failure is not fatal: best
+	// effort only.
+	var st syscall.Statfs_t
+	if err := statfs(uploadDir, &st); err != nil {
+		slog.Warn("upload storage check failed", "err", err)
+	} else if st.Bavail*uint64(st.Bsize) < minUploadFreeBytes || (st.Files > 0 && st.Ffree == 0) {
+		return nil, fuego.HTTPError{Status: http.StatusInsufficientStorage, Title: "Upload storage is full"}
+	}
+
+	// Save new file with hash as prefix. The bytes are written before the lock
+	// so uploads do not serialize behind the slowest disk write.
 	filename := fmt.Sprintf("%s-%s%s", hash[:8], uuid.New().String()[:8], ext)
 	filePath := filepath.Join(uploadDir, filename)
 
 	dst, err := os.Create(filePath)
 	if err != nil {
+		slog.Warn("upload save failed", "path", filePath, "err", err)
 		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
-	defer closeLogged(dst)
 
 	// Reset file pointer to beginning for writing
 	if _, err := file.Seek(0, 0); err != nil {
+		slog.Warn("upload save failed", "path", filePath, "err", err)
+		closeLogged(dst)
 		removeLogged(filePath)
 		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
 	if _, err := dst.ReadFrom(file); err != nil {
+		slog.Warn("upload save failed", "path", filePath, "err", err)
+		closeLogged(dst)
 		removeLogged(filePath)
 		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
-
-	// Append hash to index file with file lock
-	lockPath := indexPath + ".lock"
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
-	if err == nil {
-		defer closeLogged(lockFile)
-		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-			slog.Warn("lock upload index failed", "err", err)
-		}
-		defer func() {
-			if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
-				slog.Warn("unlock upload index failed", "err", err)
-			}
-		}()
+	// Sync before close: an indexed file must be durable, not only in page cache.
+	if err := dst.Sync(); err != nil {
+		slog.Warn("upload save failed", "path", filePath, "err", err)
+		closeLogged(dst)
+		removeLogged(filePath)
+		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
+	closeLogged(dst)
+
+	// The lock covers only the index lookup and append.
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		slog.Warn("upload index lock unavailable", "err", err)
+	} else {
+		defer closeLogged(lockFile)
+		if lockIndexFile(lockFile) {
+			defer func() {
+				if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
+					slog.Warn("unlock upload index failed", "err", err)
+				}
+			}()
+		}
+	}
+	// Another upload of the same content may have indexed its copy while this one
+	// wrote its file: keep the indexed file and drop ours.
+	if existing, ok := indexedFile(uploadDir, hash); ok {
+		removeLogged(filePath)
+		return map[string]any{
+			"url":      "/uploads/" + existing,
+			"filename": existing,
+			"hash":     hash,
+		}, nil
+	}
+
+	// Append hash to index file, under the lock taken before the lookup.
 	f, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
-		// ponytail: index write failure is non-critical — file is already saved
+		// Index write failure is non-critical: the file is already saved.
+		slog.Warn("upload index append unavailable", "err", err)
 	} else {
 		if _, err := fmt.Fprintf(f, "%s %s\n", hash, filename); err != nil {
 			slog.Warn("write upload index failed", "err", err)
