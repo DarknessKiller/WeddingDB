@@ -80,6 +80,9 @@ import Map from 'lucide-svelte/icons/map';
   let formName = $state('');
   let formCapacity = $state(10);
   let formVip = $state(false);
+  // The name/isVip the drawer opened with: a save keeps the server's value for
+  // any field the user did not touch, so it cannot undo another device's edit.
+  let formBaseline = $state<{ name: string; isVip: boolean }>({ name: '', isVip: false });
   let saving = $state(false);
 
   const drawerOccupied = $derived(editingTable ? getOcc(editingTable.id).occupied : 0);
@@ -162,6 +165,7 @@ import Map from 'lucide-svelte/icons/map';
     formName = '';
     formCapacity = 10;
     formVip = false;
+    formBaseline = { name: formName, isVip: formVip };
     showDrawer = true;
   }
 
@@ -171,6 +175,7 @@ import Map from 'lucide-svelte/icons/map';
     formName = table.name;
     formCapacity = table.capacity;
     formVip = table.isVip;
+    formBaseline = { name: formName, isVip: formVip };
     showDrawer = true;
     // Best-effort floor refresh; the save reads fresh coordinates itself.
     loadData().catch(() => {});
@@ -207,13 +212,17 @@ import Map from 'lucide-svelte/icons/map';
         }
       }
       const pos = defaultSlot(tables);
+      // Untouched fields keep the refreshed server values, not the ones the
+      // drawer was opened with.
+      const name = formName !== formBaseline.name ? formName : (target?.name ?? formName);
+      const isVip = formVip !== formBaseline.isVip ? formVip : (target ? target.isVip : formVip);
       const data: TableCreateData = {
-        name: formName || `Table ${(tables ?? []).length + 1}`,
+        name: name || nextTableName(tables),
         capacity: formCapacity,
         x: target ? target.x : pos.x,
         y: target ? target.y : pos.y,
         degree: target ? target.degree : 0,
-        isVip: formVip,
+        isVip,
       };
       if (target) {
         const updated = await updateTable(forWid, target.id, data);
