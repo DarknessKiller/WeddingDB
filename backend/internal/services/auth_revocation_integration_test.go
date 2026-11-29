@@ -14,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -690,6 +691,32 @@ func TestRefresh_TokenVersionAheadOfRedisAccepted(t *testing.T) {
 	testutil.NoErr(t, mr.Set("user:"+adminID.String()+":tv", "4"))
 	if _, err := svc.Refresh(t.Context(), "tv-behind", ""); err == nil {
 		t.Fatal("row behind the live version was accepted")
+	}
+}
+
+// A Redis snapshot older than the durable copy must not mint tokens Postgres
+// already rejects: the mint path raises the cache before signing, so the token
+// a login hands out validates.
+func TestLogin_StaleRedisSnapshotMintsAtDurableVersion(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	adminID := uuid.New()
+	hash, err := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Create(&models.AdminUser{
+		ID: adminID, Email: "mint@test.com", Password: string(hash), Role: "user",
+	}).Error)
+	// Redis kept the pre-revoke version 2; Postgres already revoked at 3.
+	testutil.NoErr(t, mr.Set("user:"+adminID.String()+":tv", "2"))
+	testutil.NoErr(t, db.Model(&models.AdminUser{}).Where("id = ?", adminID).Update("token_version", 3).Error)
+
+	res, err := svc.Login(ctx, "mint@test.com", "pw")
+	testutil.NoErr(t, err)
+	if _, err := svc.ValidateToken(ctx, res.AccessToken); err != nil {
+		t.Fatalf("token minted from a stale snapshot does not validate: %v", err)
+	}
+	if cached, err := mr.Get("user:" + adminID.String() + ":tv"); err != nil || cached != "3" {
+		t.Fatalf("cached tv = %q, %v; want \"3\"", cached, err)
 	}
 }
 

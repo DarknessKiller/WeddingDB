@@ -98,7 +98,7 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*Login
 	}
 	// Read the version before the hash we verify: a reset that lands mid-login
 	// writes the hash before its bump, so tokens minted here are already stale.
-	tv, err := s.GetTokenVersion(ctx, admin.ID)
+	tv, err := s.mintTokenVersion(ctx, admin.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read token version: %w", err)
 	}
@@ -158,7 +158,7 @@ func (s *AuthService) SelectWedding(ctx context.Context, adminID uuid.UUID, refr
 	}
 	// Version first: an unassign or role change that lands after these reads
 	// bumps past tv, so the token minted below is already stale.
-	tv, err := s.GetTokenVersion(ctx, adminID)
+	tv, err := s.mintTokenVersion(ctx, adminID)
 	if errors.Is(err, ErrTokenRejected) {
 		return "", ErrAdminNotFound
 	}
@@ -236,7 +236,7 @@ func (s *AuthService) Refresh(ctx context.Context, refreshTokenStr string, oldAc
 	// The row carries the version it was minted under. A Rotate that committed
 	// after a revoke bump can leave such a row behind; reject it here instead of
 	// minting a successor for a session that is already over.
-	tv, err := s.GetTokenVersion(ctx, admin.ID)
+	tv, err := s.mintTokenVersion(ctx, admin.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +313,7 @@ func (s *AuthService) resumeRotation(ctx context.Context, consumed *models.Refre
 
 	// The successor must not be older than the live version; otherwise it was minted
 	// before a revoke bump and the session is already over.
-	current, err := s.GetTokenVersion(ctx, admin.ID)
+	current, err := s.mintTokenVersion(ctx, admin.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -602,6 +602,23 @@ func (s *AuthService) GetTokenVersion(ctx context.Context, userID uuid.UUID) (in
 		return 0, err
 	}
 	return s.redisClient.Get(ctx, key).Int()
+}
+
+// mintTokenVersion returns the version to stamp on a newly minted token: the
+// larger of the cached version and the durable copy, raised through Redis so a
+// snapshot older than Postgres cannot mint tokens the database already rejects.
+// Only the raise is limited to mint paths: ValidateToken reads the cache plus its
+// own durable primary-key check and never writes the key.
+func (s *AuthService) mintTokenVersion(ctx context.Context, userID uuid.UUID) (int, error) {
+	if s.adminRepo == nil {
+		return s.GetTokenVersion(ctx, userID)
+	}
+	stored, err := s.adminRepo.TokenVersion(ctx, userID)
+	if err != nil {
+		return 0, lookupErr("load token version", err)
+	}
+	key := fmt.Sprintf("user:%s:tv", userID.String())
+	return raiseTVScript.Run(ctx, s.redisClient, []string{key}, stored).Int()
 }
 
 // raiseTVScript sets KEYS[1] to ARGV[1] unless it already holds more, so a
