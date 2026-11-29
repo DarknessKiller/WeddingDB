@@ -351,6 +351,71 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m2']);
 	});
 
+	it('drops a guest\'s later edits when the server refuses its create for good', async () => {
+		const { addToast } = await import('#lib/stores/index.ts');
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', { ...mutation(1), op: 'create', payload: { name: 'A' } });
+		enqueue('w1', { ...mutation(2), op: 'checkin' });
+		enqueue('w1', { ...mutation(3), payload: { name: 'B' } });
+		enqueue('w1', { ...mutation(4), guestId: 'g2', payload: { name: 'C' } });
+		apiFetch.mockResolvedValue(ok([
+			{ status: 'failed', reason: 'seat 3 is taken', retryable: false },
+			// The server reports these as retryable "not found": kept, they retry forever.
+			{ status: 'failed', reason: 'guest not found' },
+			{ status: 'failed', reason: 'guest not found' },
+			{ status: 'applied' }
+		]));
+
+		// Without the create there is no such guest: its later edits could never apply,
+		// so they leave in the same write instead of failing on every drain.
+		const before = vi.mocked(addToast).mock.calls.length;
+		const summary = await syncQueue('w1');
+		const said = vi.mocked(addToast).mock.calls.slice(before).map(([msg]) => String(msg));
+
+		expect(summary).toEqual({ applied: 1, skipped: 0, dropped: 3 });
+		expect(getQueue('w1')).toEqual([]);
+		expect(said).toEqual(['3 offline edits discarded: seat 3 is taken']);
+		// Nothing is queued any more, so no "still queued" warning for the siblings.
+		expect(said.some((msg) => msg.startsWith('Offline edits still queued'))).toBe(false);
+	});
+
+	it('counts a create\'s sibling once when the server already applied it in the same chunk', async () => {
+		const { addToast } = await import('#lib/stores/index.ts');
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		// Offline create then delete of the same guest: the create is refused for good and
+		// the delete lands on the server's tombstone.
+		enqueue('w1', { ...mutation(1), op: 'create', payload: { name: 'A' } });
+		enqueue('w1', { ...mutation(2), op: 'delete' });
+		apiFetch.mockResolvedValue(ok([
+			{ status: 'failed', reason: 'guest not found', retryable: false },
+			{ status: 'applied' }
+		]));
+
+		const before = vi.mocked(addToast).mock.calls.length;
+		const summary = await syncQueue('w1');
+		const said = vi.mocked(addToast).mock.calls.slice(before).map(([msg]) => String(msg));
+
+		expect(summary).toEqual({ applied: 1, skipped: 0, dropped: 1 });
+		expect(getQueue('w1')).toEqual([]);
+		expect(said).toEqual(['1 offline edit discarded: guest not found']);
+	});
+
+	it('drops a create\'s later edits when the chunk holding the create is rejected', async () => {
+		const { addToast } = await import('#lib/stores/index.ts');
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', { ...mutation(0), op: 'create', payload: { name: 'A' } });
+		for (let i = 1; i <= 99; i++) enqueue('w1', { ...mutation(i), guestId: `g${i}` });
+		// Same guest as the create, pushed past the chunk boundary.
+		enqueue('w1', { ...mutation(100), op: 'checkin' });
+		apiFetch.mockResolvedValue({ ok: false, status: 400, text: async () => 'malformed' } as Response);
+
+		await syncQueue('w1');
+
+		expect(getQueue('w1')).toEqual([]);
+		expect(apiFetch).toHaveBeenCalledTimes(1);
+		expect(addToast).toHaveBeenCalledWith('101 offline edits discarded: malformed', 'error');
+	});
+
 	it('a losing delete restores the guest from serverRecord and leaves the queue', async () => {
 		const { applyGuestResponse } = await import('#lib/stores/guestEvents.ts');
 		const { enqueue, getQueue, syncQueue } = await import('./queue');

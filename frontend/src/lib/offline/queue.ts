@@ -260,13 +260,36 @@ export function syncQueue(wid: string): Promise<SyncSummary> {
 	return run;
 }
 
+// A dropped create takes every later edit to that guest with it: the server has no
+// such row, so each one answers "not found" without a retryable flag (so it counts
+// as retryable) on every drain, pinning the queue at a count that never reaches 0.
+function guestSiblings(wid: string, droppedIds: string[]): string[] {
+	const s = new Set(droppedIds);
+	const q = getQueue(wid);
+	const gone = new Set(q.filter((m) => m.op === 'create' && s.has(m.mutationId)).map((m) => m.guestId));
+	return gone.size ? q.filter((m) => gone.has(m.guestId)).map((m) => m.mutationId) : [];
+}
+
 async function drainQueue(wid: string): Promise<SyncSummary> {
 	const q = getQueue(wid);
 	let applied = 0, skipped = 0, dropped = 0;
 	let retryReason = '';
+	// Mutations this drain already dropped: the queue snapshot above still holds them.
+	const gone = new Set<string>();
+	// The ids to dequeue for this batch, plus the guest siblings of any dropped create;
+	// `extra` is how many siblings that added, so the summary and toast count them.
+	// A sibling the server already reported on (`done`) is dequeued, not counted twice.
+	const withDropped = (ids: string[], done: string[] = []) => {
+		const lost = guestSiblings(wid, ids).filter((id) => !gone.has(id) && !ids.includes(id) && !done.includes(id));
+		for (const id of lost) gone.add(id);
+		dropped += lost.length;
+		return { ids: [...ids, ...lost], extra: lost.length };
+	};
 	for (let start = 0; start < q.length; ) {
-		const chunk = nextChunk(q, start);
-		start += chunk.length;
+		const raw = nextChunk(q, start);
+		start += raw.length;
+		const chunk = raw.filter((m) => !gone.has(m.mutationId));
+		if (!chunk.length) continue;
 		const res = await apiFetch(`/api/weddings/${wid}/guests/sync`, {
 			method: 'POST',
 			body: JSON.stringify({ mutations: chunk })
@@ -280,15 +303,20 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 			// 413 is our chunking, not the edits: keep them for the next drain.
 			// 408 and 425 are transient: the same edits can succeed on a retry.
 			if (res.status >= 400 && res.status < 500 && ![401, 403, 408, 413, 425, 429].includes(res.status)) {
-				await dequeueByIds(wid, chunk.map((m) => m.mutationId));
-				addToast(`${chunk.length} offline edit${chunk.length === 1 ? '' : 's'} discarded: ${rejectionReason(t)}`, 'error');
+				const d = withDropped(chunk.map((m) => m.mutationId));
+				await dequeueByIds(wid, d.ids);
+				const n = chunk.length + d.extra;
+				addToast(`${n} offline edit${n === 1 ? '' : 's'} discarded: ${rejectionReason(t)}`, 'error');
 				continue;
 			}
 			throw new Error(`sync failed ${res.status} ${t}`);
 		}
 		const data = await res.json() as { results: { guestId: string; status: string; serverRecord?: GuestResponse; reason?: string; retryable?: boolean }[] };
 		const doneIds: string[] = [];
+		const droppedIds: string[] = [];
 		const droppedReasons: string[] = [];
+		const retryIds: string[] = [];
+		let chunkRetry = '';
 		for (let i = 0; i < chunk.length && i < data.results.length; i++) {
 			const r = data.results[i];
 			if (r.status === 'applied') { applied++; doneIds.push(chunk[i].mutationId); }
@@ -300,18 +328,25 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 			} else if (r.status === 'failed' && r.retryable === false) {
 				// Validation or business rejection: re-sending it can never succeed,
 				// so it must leave the queue for the rest to drain.
-				dropped++; doneIds.push(chunk[i].mutationId);
+				dropped++; doneIds.push(chunk[i].mutationId); droppedIds.push(chunk[i].mutationId);
 				if (r.reason) droppedReasons.push(r.reason);
 			} else if (r.status === 'failed') {
-				retryReason ||= r.reason || 'the server refused it for now';
+				retryIds.push(chunk[i].mutationId);
+				chunkRetry ||= r.reason || 'the server refused it for now';
 			}
 		}
 		// Fewer results than edits means the server never reported on the rest:
 		// say so instead of leaving the queue quietly stalled.
 		if (data.results.length < chunk.length) retryReason ||= 'server returned fewer results than edits';
-		await dequeueByIds(wid, doneIds);
-		if (droppedReasons.length) {
-			addToast(`${droppedReasons.length} offline edit${droppedReasons.length === 1 ? '' : 's'} discarded: ${droppedReasons[0]}`, 'error');
+		const d = withDropped(droppedIds, doneIds);
+		await dequeueByIds(wid, [...doneIds, ...d.ids]);
+		// A sibling that left with its dropped create is not still queued: no warning for it.
+		const queuedNow = new Set(d.ids);
+		if (retryIds.some((id) => !queuedNow.has(id))) retryReason ||= chunkRetry;
+		// A create with no reason still takes its siblings: count them, or they vanish silently.
+		const discarded = droppedIds.length + d.extra;
+		if (discarded) {
+			addToast(`${discarded} offline edit${discarded === 1 ? '' : 's'} discarded: ${droppedReasons[0] ?? 'rejected by the server'}`, 'error');
 		}
 	}
 	if (skipped) addToast(`${skipped} offline edit${skipped === 1 ? '' : 's'} reverted: newer changes won`, 'info');
