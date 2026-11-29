@@ -282,7 +282,14 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
         id="sel-degree"
         type="number"
         value={selectedItem.degree ?? 0}
-        onchange={(e) => onUpdateSelected({ degree: Number(e.currentTarget.value) })}
+        onchange={(e) => {
+          // Backend rejects degree > MaxLayoutDegree, which fails the whole save.
+          const raw = Number(e.currentTarget.value);
+          if (!Number.isFinite(raw)) return;
+          const degree = ((raw % 360) + 360) % 360;
+          e.currentTarget.value = String(degree);
+          onUpdateSelected({ degree });
+        }}
         class="w-14 px-1.5 py-1 border border-gray-200 rounded-lg text-center"
         min="0"
         max="360"
