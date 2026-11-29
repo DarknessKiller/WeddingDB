@@ -541,7 +541,7 @@ import Users from 'lucide-svelte/icons/users';
   // their own, these two are inline modals.
   $effect(() => {
     if (!showBulkMoveModal) return;
-    return registerEscape(() => showBulkMoveModal = false);
+    return registerEscape(() => { if (!bulkMoveSaving) showBulkMoveModal = false; });
   });
 
   $effect(() => {
@@ -903,7 +903,7 @@ import Users from 'lucide-svelte/icons/users';
 {#if showBulkMoveModal}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="fixed inset-0 z-[700] flex items-center justify-center bg-black/30 backdrop-blur-md" onclick={() => showBulkMoveModal = false}>
+  <div class="fixed inset-0 z-[700] flex items-center justify-center bg-black/30 backdrop-blur-md" onclick={() => { if (!bulkMoveSaving) showBulkMoveModal = false; }}>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div use:trapFocus role="dialog" aria-modal="true" aria-label="Move {selectedIds.size} guests" tabindex="-1" class="bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-md p-6" onclick={(e) => e.stopPropagation()}>
@@ -939,7 +939,7 @@ import Users from 'lucide-svelte/icons/users';
         {/if}
       </div>
       <div class="flex justify-end gap-2">
-        <button onclick={() => showBulkMoveModal = false} class="px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 rounded-lg">Cancel</button>
+        <button onclick={() => showBulkMoveModal = false} disabled={bulkMoveSaving} class="px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 rounded-lg disabled:opacity-50">Cancel</button>
         {#if tables.length > 0}
           <button onclick={confirmBulkMove} disabled={!bulkMoveTableId || bulkMoveSaving}
             class="px-4 py-2 text-sm font-medium text-white bg-red rounded-lg hover:bg-red-light disabled:opacity-50 transition-colors">
