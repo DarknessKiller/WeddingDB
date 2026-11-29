@@ -21,7 +21,7 @@ import Map from 'lucide-svelte/icons/map';
   import { isNetworkError } from '#lib/api/client.ts';
   import { defaultSlot } from '#lib/utils/layout.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
-  import { tableName } from '#lib/utils/tableName.ts';
+  import { tableName, nextTableName } from '#lib/utils/tableName.ts';
   import { page } from '$app/state';
   import type { BanquetTable, TableOccupancy, HallElement, HallLayoutData } from '#lib/types/index.ts';
 
