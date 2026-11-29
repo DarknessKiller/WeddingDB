@@ -692,3 +692,38 @@ func TestRefresh_TokenVersionAheadOfRedisAccepted(t *testing.T) {
 		t.Fatal("row behind the live version was accepted")
 	}
 }
+
+// A NUL byte in a refresh token reaches Postgres as SQLSTATE 22021, which would
+// read as an outage: the token is invalid, so every path must reject it before
+// touching the database (the closed database proves nothing was queried).
+func TestRefreshTokenText_InvalidIsRejected(t *testing.T) {
+	svc, _, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, sqlDB.Close())
+	bad := "tok\x00en"
+
+	if _, err := svc.Refresh(ctx, bad, ""); !errors.Is(err, ErrTokenRejected) {
+		t.Fatalf("Refresh err = %v, want ErrTokenRejected", err)
+	}
+	if _, err := svc.SelectWedding(ctx, uuid.New(), bad, uuid.New()); !errors.Is(err, ErrTokenRejected) {
+		t.Fatalf("SelectWedding err = %v, want ErrTokenRejected", err)
+	}
+	// Logout of an unknown token stays a success, and it must still blacklist
+	// the access token that came with it.
+	jti := uuid.New().String()
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID: uuid.New(),
+		Role:    "user",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        jti,
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	testutil.NoErr(t, svc.Logout(ctx, bad, tok))
+	if blacklisted, err := svc.IsTokenBlacklisted(ctx, jti); err != nil || !blacklisted {
+		t.Fatalf("access token not blacklisted: %v, %v", blacklisted, err)
+	}
+}

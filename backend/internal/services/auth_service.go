@@ -81,6 +81,13 @@ var dummyHash = sync.OnceValue(func() []byte {
 })
 
 func (s *AuthService) Login(ctx context.Context, email, password string) (*LoginResult, error) {
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would be reported as an outage. No account holds such an address, so it is
+	// a wrong credential; the dummy compare keeps the timing flat.
+	if !validText(email) {
+		compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
+		return nil, ErrInvalidCredentials
+	}
 	admin, err := s.adminRepo.FindByEmail(ctx, email)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
@@ -144,6 +151,11 @@ func (s *AuthService) sessionResult(ctx context.Context, admin *models.AdminUser
 
 // SelectWedding generates a new access token with the selected wedding embedded.
 func (s *AuthService) SelectWedding(ctx context.Context, adminID uuid.UUID, refreshToken string, weddingID uuid.UUID) (string, error) {
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would read as an outage instead of a bad token.
+	if !validText(refreshToken) {
+		return "", ErrTokenRejected
+	}
 	// Version first: an unassign or role change that lands after these reads
 	// bumps past tv, so the token minted below is already stale.
 	tv, err := s.GetTokenVersion(ctx, adminID)
@@ -194,6 +206,11 @@ const refreshGraceWindow = 60 * time.Second
 // oldAccessToken is the previous access token (from Authorization header) — its JTI is blacklisted
 // to prevent concurrent use after rotation.
 func (s *AuthService) Refresh(ctx context.Context, refreshTokenStr string, oldAccessToken string) (*LoginResult, error) {
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would read as an outage instead of a bad credential.
+	if !validText(refreshTokenStr) {
+		return nil, fmt.Errorf("invalid refresh token: %w", ErrTokenRejected)
+	}
 	// Blacklist old access token JTI first — failure here leaves no token state mutated
 	if oldAccessToken != "" {
 		if oldClaims, err := s.parseTokenClaims(oldAccessToken); err == nil && oldClaims != nil {
@@ -466,6 +483,12 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string, accessTok
 				slog.Warn("blacklist access token at logout failed", "user", claims.Subject, "err", err)
 			}
 		}
+	}
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would read as an outage instead of a bad token. There is nothing to delete:
+	// logout of an unknown token is not an error.
+	if !validText(refreshToken) {
+		return nil
 	}
 	// Logging out with an already-consumed token is not an error, but the
 	// successor it was rotated into must die with it.
