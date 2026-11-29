@@ -373,8 +373,18 @@ import Map from 'lucide-svelte/icons/map';
     }
   }
 
+  // The route can change without remounting this page; clear the previous
+  // wedding's drawer, menu and delete target before reloading.
   $effect(() => {
-    if (wid) retry();
+    if (!wid) return;
+    editMode = false;
+    showDrawer = false;
+    editingTable = null;
+    contextMenu = null;
+    showDeleteConfirm = false;
+    deleteTarget = null;
+    formBaseline = { name: '', isVip: false };
+    retry();
   });
 </script>
 
