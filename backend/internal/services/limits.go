@@ -1,7 +1,9 @@
 package services
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"weddingdb/internal/models"
@@ -33,6 +35,19 @@ const (
 	// MaxLayoutElements bounds one hall layout, so a save cannot write an
 	// unbounded element set in a single request.
 	MaxLayoutElements = 200
+	// MaxLayoutTables bounds the per-save write amplification under the
+	// wedding lock: every table costs a SELECT and an UPDATE in one transaction.
+	// The table create path enforces the same cap, or a wedding could grow past
+	// it and every later layout save would 400.
+	MaxLayoutTables = 1000
+	// MaxLayoutDimension bounds hall and element width/height in layout units,
+	// so a saved layout stays drawable and every value round-trips through a JS
+	// number (2^53). Anything larger explodes the canvas.
+	MaxLayoutDimension = 100_000
+	// MaxLayoutDegree bounds an element or table rotation in degrees.
+	MaxLayoutDegree = 100_000
+	// MaxLayoutZIndex bounds an element's stacking order, symmetric around 0.
+	MaxLayoutZIndex = 100_000
 )
 
 // FieldLenError reports a text field over its cap. Handlers map it to a 400.
@@ -52,6 +67,17 @@ func checkLen(field, value string, max int) error {
 	return nil
 }
 
+// validText reports text the database can store: Postgres rejects a NUL byte or
+// invalid UTF-8 with SQLSTATE 22021, which would turn a fixable client write
+// into a 500 and make an offline mutation retry forever.
+func validText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
+// errTextInvalid is what every text validator returns for such a value; the
+// handlers map it to a 400.
+var errTextInvalid = errors.New("text must be valid UTF-8 without NUL bytes")
+
 // ValidateGuestText enforces the caps for every guest write path: online
 // create/update, bulk import and offline sync. Angbao is checked here as well
 // as on the patch, so the offline check-in path (which writes the amount
@@ -59,6 +85,16 @@ func checkLen(field, value string, max int) error {
 func ValidateGuestText(g *models.GuestRecord) error {
 	if err := validateAngbaoAmt(g.AngbaoAmt); err != nil {
 		return err
+	}
+	texts := []string{g.Name, g.Email, g.Notes}
+	if g.GiftItem != nil {
+		texts = append(texts, *g.GiftItem)
+	}
+	texts = append(texts, g.Dietary...)
+	for _, t := range texts {
+		if !validText(t) {
+			return fmt.Errorf("%w: %w", ErrGuestPatchInvalid, errTextInvalid)
+		}
 	}
 	if err := checkLen("Name", g.Name, MaxNameLen); err != nil {
 		return err
@@ -101,6 +137,9 @@ func validateAngbaoAmt(v *int) error {
 }
 
 func ValidateTableName(name string) error {
+	if !validText(name) {
+		return errTextInvalid
+	}
 	return checkLen("Name", name, MaxTableNameLen)
 }
 
@@ -117,6 +156,9 @@ func ValidateWeddingText(w *models.WeddingEvent) error {
 		{"Kiosk logo URL", w.KioskLogoUrl, MaxURLLen},
 		{"Kiosk background URL", w.KioskBackgroundUrl, MaxURLLen},
 	} {
+		if !validText(f.value) {
+			return errTextInvalid
+		}
 		if err := checkLen(f.field, f.value, f.max); err != nil {
 			return err
 		}
@@ -135,6 +177,9 @@ func ValidateElementText(e *models.HallElement) error {
 		{"Element text color", e.TextColor, MaxColorLen},
 		{"Element stroke color", e.StrokeColor, MaxColorLen},
 	} {
+		if !validText(f.value) {
+			return errTextInvalid
+		}
 		if err := checkLen(f.field, f.value, f.max); err != nil {
 			return err
 		}
@@ -143,6 +188,9 @@ func ValidateElementText(e *models.HallElement) error {
 }
 
 func ValidateAdminText(name, email string) error {
+	if !validText(name) || !validText(email) {
+		return errTextInvalid
+	}
 	if err := checkLen("Name", name, MaxNameLen); err != nil {
 		return err
 	}

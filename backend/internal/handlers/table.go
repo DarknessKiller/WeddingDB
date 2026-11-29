@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"weddingdb/internal/models"
@@ -64,6 +65,9 @@ func (h *TableHandler) Create(c fuego.ContextWithBody[TableRequest]) (any, error
 	if body.X < 0 || body.X > 100 || body.Y < 0 || body.Y > 100 {
 		return nil, fuego.BadRequestError{Title: "Table X/Y must be 0–100"}
 	}
+	if math.Abs(body.Degree) > services.MaxLayoutDegree {
+		return nil, fuego.BadRequestError{Title: "Table degree must be within ±" + strconv.Itoa(services.MaxLayoutDegree)}
+	}
 	table := &models.BanquetTable{
 		WeddingID: wid,
 		Name:      body.Name,
@@ -76,6 +80,9 @@ func (h *TableHandler) Create(c fuego.ContextWithBody[TableRequest]) (any, error
 	if err := h.tableService.Create(ctx, table); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, services.ErrWeddingNotFound) {
 			return nil, fuego.NotFoundError{Title: "Wedding not found"}
+		}
+		if errors.Is(err, services.ErrTableCapExceeded) {
+			return nil, fuego.BadRequestError{Title: err.Error()}
 		}
 		slog.ErrorContext(ctx, "create table failed", "wedding", wid, "err", err)
 		return nil, fuego.InternalServerError{Title: "Failed to create table"}
@@ -118,6 +125,9 @@ func (h *TableHandler) Update(c fuego.ContextWithBody[TableRequest]) (any, error
 	// Same bounds as layout save, or one stored table blocks every later save.
 	if body.X < 0 || body.X > 100 || body.Y < 0 || body.Y > 100 {
 		return nil, fuego.BadRequestError{Title: "Table X/Y must be 0–100"}
+	}
+	if math.Abs(body.Degree) > services.MaxLayoutDegree {
+		return nil, fuego.BadRequestError{Title: "Table degree must be within ±" + strconv.Itoa(services.MaxLayoutDegree)}
 	}
 	table.Name = body.Name
 	table.Capacity = body.Capacity

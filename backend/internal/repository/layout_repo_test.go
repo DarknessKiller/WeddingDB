@@ -12,10 +12,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// The layout save reconciles inside its transaction: a stored element missing
-// from the payload is deleted, a new one is created and an existing one updated
-// in one write.
-func TestLayoutRepo_SaveLayoutReplacesElementSet(t *testing.T) {
+// layoutDB is a sqlite layout store: one wedding row and an empty element table.
+func layoutDB(t *testing.T) (*gorm.DB, uuid.UUID) {
+	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	testutil.NoErr(t, err)
 	testutil.NoErr(t, db.Exec(`CREATE TABLE wedding_events (
@@ -27,9 +26,17 @@ func TestLayoutRepo_SaveLayoutReplacesElementSet(t *testing.T) {
 	sqlDB, err := db.DB()
 	testutil.NoErr(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	ctx := context.Background()
 	wid := uuid.New()
 	testutil.NoErr(t, db.Exec(`INSERT INTO wedding_events (id, name, hall_width, hall_height) VALUES (?, 'W', 860, 1000)`, wid.String()).Error)
+	return db, wid
+}
+
+// The layout save reconciles inside its transaction: a stored element missing
+// from the payload is deleted, a new one is created and an existing one updated
+// in one write.
+func TestLayoutRepo_SaveLayoutReplacesElementSet(t *testing.T) {
+	db, wid := layoutDB(t)
+	ctx := context.Background()
 
 	keep := models.HallElement{ID: uuid.New(), WeddingID: wid, Type: "stage", Width: 10, Height: 10}
 	drop := models.HallElement{ID: uuid.New(), WeddingID: wid, Type: "tv", Width: 10, Height: 10}
@@ -63,5 +70,19 @@ func TestLayoutRepo_SaveLayoutReplacesElementSet(t *testing.T) {
 	testutil.NoErr(t, db.Model(&models.WeddingEvent{}).Select("hall_width", "hall_height").Where("id = ?", wid).Scan(&w).Error)
 	if w.HallWidth != 1000 || w.HallHeight != 1200 {
 		t.Fatalf("hall = %dx%d, want 1000x1200", w.HallWidth, w.HallHeight)
+	}
+}
+
+// A new element saved with opacity 0 must read back as 0: a column default of 1
+// used to resurrect every fully transparent element on the next save.
+func TestLayoutRepo_SaveLayoutKeepsZeroOpacity(t *testing.T) {
+	db, wid := layoutDB(t)
+	hidden := models.HallElement{WeddingID: wid, Type: "box", X: 10, Y: 10, Width: 20, Height: 20}
+	testutil.NoErr(t, NewLayoutRepo(db).SaveLayout(context.Background(), wid, 1000, 1000, nil, []models.HallElement{hidden}))
+
+	var stored models.HallElement
+	testutil.NoErr(t, db.Where("wedding_id = ?", wid).First(&stored).Error)
+	if stored.Opacity != 0 {
+		t.Fatalf("opacity = %v, want the stored 0", stored.Opacity)
 	}
 }

@@ -1684,3 +1684,47 @@ func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
 		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
 	}
 }
+
+// A guest update carrying text Postgres cannot store fails without retry, or the
+// offline queue would replay it forever on a 22021 write error.
+func TestSync_RejectsUndecodableText(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	g := seedGuest(t, svc, wid, "Nul")
+
+	res, err := svc.Sync(context.Background(), wid, []SyncMutation{{
+		Op:              SyncOpUpdate,
+		GuestID:         g.ID.String(),
+		ClientUpdatedAt: time.Now().Add(time.Minute),
+		Payload:         &SyncPayload{Notes: "late\x00arrival"},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "failed" || res[0].Retryable == nil || *res[0].Retryable {
+		t.Fatalf("NUL notes update = %+v, want failed with retryable false", res[0])
+	}
+	var stored models.GuestRecord
+	testutil.NoErr(t, db.First(&stored, "id = ?", g.ID).Error)
+	if stored.Notes != "" {
+		t.Fatalf("notes = %q, want the refused write to leave it empty", stored.Notes)
+	}
+}
+
+// An overlapping delivery of the same mutation merges in both requests, because
+// the seen check reads outside the write transaction. The second markApplied
+// must be a no-op, not a 23505 that rolls back a write the server applied
+// (Offline sync invariant 5).
+func TestMarkApplied_DuplicateIsIdempotent(t *testing.T) {
+	_, db, wid := newGuestSyncService(t)
+	for range 2 {
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			return markApplied(tx, wid, "mutation-1")
+		}); err != nil {
+			t.Fatalf("markApplied: %v", err)
+		}
+	}
+	var n int64
+	testutil.NoErr(t, db.Model(&models.AppliedMutation{}).
+		Where("wedding_id = ? AND mutation_id = ?", wid, "mutation-1").Count(&n).Error)
+	if n != 1 {
+		t.Fatalf("applied_mutations rows = %d, want 1", n)
+	}
+}

@@ -19,6 +19,27 @@ import (
 	"gorm.io/gorm"
 )
 
+// csvSafe is pure string handling, so the injection guard is checked without a
+// database; the end-to-end export test below adds the Postgres path when one is
+// available.
+func TestCSVSafe_FormulaInjection(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"=cmd|calc", "'=cmd|calc"},
+		{" =1+1", "' =1+1"},
+		{"Tan", "Tan"},
+		{"\tcmd", "'\tcmd"},
+		{"\rcmd", "'\rcmd"},
+		{"\ncmd", "'\ncmd"},
+	} {
+		if got := csvSafe(tc.in); got != tc.want {
+			t.Errorf("csvSafe(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestGenerateCSV_FormulaInjection(t *testing.T) {
 	db, err := gorm.Open(postgres.Open(testutil.PgDSN(t)), &gorm.Config{})
 	testutil.NoErr(t, err)

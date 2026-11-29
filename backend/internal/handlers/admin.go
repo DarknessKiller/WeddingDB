@@ -36,6 +36,24 @@ func (h *AdminHandler) revokeUserTokens(ctx context.Context, id uuid.UUID) error
 	return nil
 }
 
+// requireExistingWeddings rejects a grant set naming a wedding that does not
+// exist: the grant row would dangle and the user would see no weddings at login.
+// Call it before any write, so a bad id cannot strip existing grants.
+func (h *AdminHandler) requireExistingWeddings(ctx context.Context, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	n, err := h.adminRepo.CountExistingWeddings(ctx, ids)
+	if err != nil {
+		slog.ErrorContext(ctx, "count weddings failed", "err", err)
+		return fuego.InternalServerError{Title: "Failed to check weddings"}
+	}
+	if n != int64(len(ids)) {
+		return fuego.BadRequestError{Title: "Invalid weddings: unknown wedding ID"}
+	}
+	return nil
+}
+
 type AdminRequest struct {
 	Email    string   `json:"email"`
 	Password string   `json:"password,omitempty"`
@@ -92,6 +110,9 @@ func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error
 		}
 		seen[id] = struct{}{}
 		ids = append(ids, id)
+	}
+	if err := h.requireExistingWeddings(ctx, ids); err != nil {
+		return nil, err
 	}
 	admin := &models.AdminUser{
 		Email:    body.Email,
@@ -192,6 +213,9 @@ func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequ
 		}
 		kept[wid] = true
 		ids = append(ids, wid)
+	}
+	if err := h.requireExistingWeddings(ctx, ids); err != nil {
+		return nil, err
 	}
 	// Fetch the old grants so removing access can revoke live sessions. Without
 	// them the revocation below cannot run, so the request fails instead of
@@ -338,6 +362,11 @@ func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (a
 	if err != nil {
 		slog.ErrorContext(ctx, "load user failed", "user", id, "err", err)
 		return nil, fuego.InternalServerError{Title: "Failed to load user"}
+	}
+	if admin.Role == body.Role {
+		// Nothing changes, so skip the write and the revoke: re-sending the same
+		// role must not end the target's sessions.
+		return admin, nil
 	}
 	if err := h.adminRepo.UpdateRole(ctx, id, body.Role); err != nil {
 		if errors.Is(err, repository.ErrLastAdmin) {

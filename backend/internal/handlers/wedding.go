@@ -342,8 +342,9 @@ func sanitizeURL(s string) string {
 	if !allowed {
 		return ""
 	}
-	// Block values containing CSS-breaking characters
-	if strings.ContainsAny(s, ")\"';}{") {
+	// Block values containing CSS-breaking characters. A backslash is included
+	// because URL parsing reads it as "/", so /\evil.example/x resolves off-site.
+	if strings.ContainsAny(s, ")\"';}{\\") {
 		return ""
 	}
 	return s

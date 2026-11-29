@@ -80,7 +80,9 @@ func TestAssignWeddings_DuplicateWeddingIDGrantedOnce(t *testing.T) {
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
 	fuego.Put(s, "/api/users/{id}/weddings", h.AssignWeddings)
 
-	wid := utils.EncodeUUID(uuid.New())
+	widUUID := uuid.New()
+	wid := utils.EncodeUUID(widUUID)
+	testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: widUUID, Name: "W"}).Error)
 	req := httptest.NewRequest(http.MethodPut, "/api/users/"+utils.EncodeUUID(uid)+"/weddings",
 		strings.NewReader(`{"weddings":["`+wid+`","`+wid+`"]}`))
 	req.Header.Set("Content-Type", "application/json")

@@ -245,6 +245,13 @@ func isGuestIDViolation(err error) bool {
 // UpdatePatch merges a sparse online edit into the locked row and returns the
 // merged record. Absent fields keep their stored value, explicit null clears.
 func (s *GuestService) UpdatePatch(ctx context.Context, id, weddingID uuid.UUID, patch *GuestPatch) (*models.GuestRecord, error) {
+	// A body carrying only unknown or unappliable keys (a bare seatNum) has
+	// nothing to merge, so the online edit answers 400 instead of a silent 200
+	// no-op. Offline sync treats the same payload as skipped, hence the guard
+	// here and not in the shared merge.
+	if patch.carriesNoEditableField() {
+		return nil, fmt.Errorf("%w: patch carries no editable field", ErrGuestPatchInvalid)
+	}
 	var merged *models.GuestRecord
 	applied := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -295,7 +302,16 @@ func (s *GuestService) Delete(ctx context.Context, id, weddingID uuid.UUID) erro
 }
 
 func (s *GuestService) Search(ctx context.Context, weddingID uuid.UUID, query string) ([]models.GuestRecord, error) {
+	if invalidSearchQuery(query) {
+		return []models.GuestRecord{}, nil
+	}
 	return s.guestRepo.SearchByWedding(ctx, weddingID, capSearchQuery(query))
+}
+
+// invalidSearchQuery reports text Postgres cannot store: invalid UTF-8 or a NUL
+// byte makes the query raise an encoding error instead of matching nothing.
+func invalidSearchQuery(query string) bool {
+	return !validText(query)
 }
 
 // maxSearchQueryRunes bounds search input: the repo runs a pinyin lookup per
@@ -658,7 +674,7 @@ func (h *SSEHub) publishGuest(eventType string, guest *models.GuestRecord, weddi
 	event := GuestEvent{
 		Type:      eventType,
 		GuestID:   guest.ID.String(),
-		WeddingID: weddingID.String(),
+		WeddingID: utils.EncodeUUID(weddingID),
 		Guest:     guestToEventData(guest),
 		Timestamp: time.Now().UnixMilli(),
 	}
@@ -690,7 +706,7 @@ func (h *SSEHub) broadcastResync(ctx context.Context, weddingID uuid.UUID) {
 	defer cancel()
 	err := h.Publish(ctx, weddingID, GuestEvent{
 		Type:      sseResyncType,
-		WeddingID: weddingID.String(),
+		WeddingID: utils.EncodeUUID(weddingID),
 		Timestamp: time.Now().UnixMilli(),
 	})
 	if err != nil {
@@ -1254,11 +1270,14 @@ const maxMutationIDLen = 64
 
 // markApplied records a written mutation's id in the write's transaction, so
 // the id is stored exactly when the write commits. Legacy clients send none.
+// A duplicate id from an overlapping delivery is a no-op: the read that skipped
+// it ran outside this transaction, so its row can land first (invariant 5).
 func markApplied(tx *gorm.DB, weddingID uuid.UUID, mutationID string) error {
 	if mutationID == "" {
 		return nil
 	}
-	return tx.Create(&models.AppliedMutation{WeddingID: weddingID, MutationID: mutationID, AppliedAt: time.Now()}).Error
+	return tx.Clauses(clause.OnConflict{DoNothing: true}).
+		Create(&models.AppliedMutation{WeddingID: weddingID, MutationID: mutationID, AppliedAt: time.Now()}).Error
 }
 
 // appendNote joins existing notes and notes added at check-in with a newline.

@@ -83,3 +83,116 @@ func TestCheckIn_ReadBackFailureStillAnswersCommittedRow(t *testing.T) {
 		t.Fatalf("stored row = checkedInAt %v rsvp %q, want the check-in committed", stored.CheckedInAt, stored.RSVP)
 	}
 }
+
+func newCheckInServer(t *testing.T, db *gorm.DB) *fuego.Server {
+	t.Helper()
+	svc := services.NewGuestService(repository.NewGuestRepo(db), nil, db)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Post(s, "/api/weddings/{wid}/guests/{id}/checkin", NewGuestHandler(svc).CheckIn)
+	return s
+}
+
+func serveCheckIn(t *testing.T, s *fuego.Server, wid, guestID uuid.UUID, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var req *http.Request
+	path := "/api/weddings/" + utils.EncodeUUID(wid) + "/guests/" + utils.EncodeUUID(guestID) + "/checkin"
+	if body == "" {
+		req = httptest.NewRequest(http.MethodPost, path, nil)
+	} else {
+		req = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	s.Mux.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestCheckIn_NoBodyStillChecksIn pins the optional body: an older client that
+// sends none gets the guest checked in without notes.
+func TestCheckIn_NoBodyStillChecksIn(t *testing.T) {
+	db := newSQLite(t, guestRecordsDDL)
+	wid := uuid.New()
+	guest := &models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "Arriving", Pax: 2, RSVP: "pending"}
+	testutil.NoErr(t, db.Create(guest).Error)
+
+	if rec := serveCheckIn(t, newCheckInServer(t, db), wid, guest.ID, ""); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for an empty body, body %s", rec.Code, rec.Body.String())
+	}
+	var stored models.GuestRecord
+	testutil.NoErr(t, db.First(&stored, "id = ?", guest.ID).Error)
+	if stored.CheckedInAt == nil {
+		t.Fatal("empty-body check-in did not write checked_in_at")
+	}
+}
+
+// TestCheckIn_InvalidBodyIs400 pins that an undecodable body is refused instead
+// of silently dropping the note and checking the guest in anyway.
+func TestCheckIn_InvalidBodyIs400(t *testing.T) {
+	db := newSQLite(t, guestRecordsDDL)
+	wid := uuid.New()
+	guest := &models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "Arriving", Pax: 2, RSVP: "pending"}
+	testutil.NoErr(t, db.Create(guest).Error)
+
+	if rec := serveCheckIn(t, newCheckInServer(t, db), wid, guest.ID, `{"notes":123}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a non-string note, body %s", rec.Code, rec.Body.String())
+	}
+	var stored models.GuestRecord
+	testutil.NoErr(t, db.First(&stored, "id = ?", guest.ID).Error)
+	if stored.CheckedInAt != nil {
+		t.Fatalf("rejected check-in wrote checked_in_at = %v", stored.CheckedInAt)
+	}
+}
+
+// TestCheckIn_UnknownFieldIs400 pins that a misspelled note key is refused
+// instead of checking the guest in with the only payload the route has dropped.
+func TestCheckIn_UnknownFieldIs400(t *testing.T) {
+	db := newSQLite(t, guestRecordsDDL)
+	wid := uuid.New()
+	guest := &models.GuestRecord{
+		ID: uuid.New(), WeddingID: wid, Name: "Arriving", Pax: 2, RSVP: "pending", Notes: "keep",
+	}
+	testutil.NoErr(t, db.Create(guest).Error)
+
+	if rec := serveCheckIn(t, newCheckInServer(t, db), wid, guest.ID, `{"note":"came late"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for an unknown note key, body %s", rec.Code, rec.Body.String())
+	}
+	var stored models.GuestRecord
+	testutil.NoErr(t, db.First(&stored, "id = ?", guest.ID).Error)
+	if stored.CheckedInAt != nil {
+		t.Fatalf("rejected check-in wrote checked_in_at = %v", stored.CheckedInAt)
+	}
+	if stored.Notes != "keep" {
+		t.Fatalf("rejected check-in changed notes to %q", stored.Notes)
+	}
+}
+
+// A note the text validator refuses (a NUL byte) is a client error: a 500 made
+// the client retry a check-in that can never succeed.
+func TestCheckIn_UndecodableNoteIs400(t *testing.T) {
+	db := newSQLite(t, guestRecordsDDL)
+	wid := uuid.New()
+	guest := &models.GuestRecord{
+		ID: uuid.New(), WeddingID: wid, Name: "Arriving", Pax: 2, RSVP: "pending",
+	}
+	testutil.NoErr(t, db.Create(guest).Error)
+
+	svc := services.NewGuestService(repository.NewGuestRepo(db), nil, db)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Post(s, "/api/weddings/{wid}/guests/{id}/checkin", NewGuestHandler(svc).CheckIn)
+
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/weddings/"+utils.EncodeUUID(wid)+"/guests/"+utils.EncodeUUID(guest.ID)+"/checkin",
+		strings.NewReader("{\"notes\":\"a\\u0000b\"}"))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.Mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a NUL note, body %s", rec.Code, rec.Body.String())
+	}
+	var stored models.GuestRecord
+	testutil.NoErr(t, db.First(&stored, "id = ?", guest.ID).Error)
+	if stored.CheckedInAt != nil {
+		t.Fatalf("rejected check-in wrote checked_in_at = %v", stored.CheckedInAt)
+	}
+}

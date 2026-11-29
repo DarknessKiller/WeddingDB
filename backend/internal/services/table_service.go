@@ -45,6 +45,16 @@ func (s *TableService) Create(ctx context.Context, t *models.BanquetTable) error
 				return err
 			}
 		}
+		// The layout save rejects more tables than the cap, so creating one past
+		// it would leave a wedding that can never save its layout again.
+		var n int64
+		if err := tx.Model(&models.BanquetTable{}).
+			Where("wedding_id = ?", t.WeddingID).Count(&n).Error; err != nil {
+			return err
+		}
+		if n >= MaxLayoutTables {
+			return ErrTableCapExceeded
+		}
 		return repository.NewTableRepo(tx).Create(ctx, t)
 	})
 }

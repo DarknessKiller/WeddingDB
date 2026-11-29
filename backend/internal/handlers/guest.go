@@ -253,10 +253,12 @@ func (h *GuestHandler) CheckIn(c fuego.ContextWithBody[CheckInRequest]) (any, er
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid ID"}
 	}
-	// Body is optional (older clients send none): ignore decode errors.
+	// Body is optional (older clients send none); Fuego decodes an empty body as
+	// the zero struct without error, so any error left is a malformed body.
 	body, err := c.Body()
 	if err != nil {
-		slog.Warn("check-in body decode failed, continuing without notes", "guest", id, "err", err)
+		slog.Warn("check-in body decode failed", "guest", id, "err", err)
+		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
 	if len([]rune(body.Notes)) > services.MaxCheckInNoteLen {
 		return nil, fuego.BadRequestError{Title: "Check-in notes must be at most " + strconv.Itoa(services.MaxCheckInNoteLen) + " characters"}
@@ -271,6 +273,9 @@ func (h *GuestHandler) CheckIn(c fuego.ContextWithBody[CheckInRequest]) (any, er
 		}
 		var lenErr services.FieldLenError
 		if errors.As(err, &lenErr) {
+			return nil, fuego.BadRequestError{Title: err.Error()}
+		}
+		if errors.Is(err, services.ErrGuestPatchInvalid) {
 			return nil, fuego.BadRequestError{Title: err.Error()}
 		}
 		return nil, err
@@ -347,11 +352,13 @@ func (h *GuestHandler) BulkImport(c fuego.ContextWithBody[BulkImportRequest]) (a
 	}
 	var guests []models.GuestRecord
 	for i, g := range body.Guests {
+		// Same rules as Create: a blank name and an unknown rsvp are client
+		// errors, not rows to skip or coerce.
 		if strings.TrimSpace(g.Name) == "" {
-			continue
+			return nil, fuego.BadRequestError{Title: "Invalid guests[" + strconv.Itoa(i) + "].name"}
 		}
 		if g.RSVP != "" && !services.ValidRSVP(g.RSVP) {
-			g.RSVP = "no_response"
+			return nil, fuego.BadRequestError{Title: "Invalid guests[" + strconv.Itoa(i) + "].rsvp"}
 		}
 		if !services.ValidGuestEmail(g.Email) {
 			return nil, fuego.BadRequestError{Title: "Invalid guests[" + strconv.Itoa(i) + "].email"}

@@ -17,6 +17,11 @@ func TestDefaultElements(t *testing.T) {
 		if e.WeddingID != wid {
 			t.Errorf("wrong wedding id")
 		}
+		// The column default is gone, so the defaults must carry it or a fresh
+		// hall renders invisible.
+		if e.Opacity != 1 {
+			t.Errorf("%s opacity = %v, want 1", e.Type, e.Opacity)
+		}
 		counts[e.Type]++
 	}
 	if counts["stage"] != 1 || counts["entrance"] != 1 {

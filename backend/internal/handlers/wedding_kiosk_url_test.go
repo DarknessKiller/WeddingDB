@@ -35,6 +35,8 @@ func TestUpdateKioskSettings_RejectsUnsafeURLWithoutClearing(t *testing.T) {
 	for _, body := range []string{
 		`{"kioskLogoUrl":"https://upload.wikimedia.org/Logo_(2020).png"}`,
 		`{"kioskBackgroundUrl":"javascript:alert(1)"}`,
+		// A backslash parses as "/", so this resolves off-site.
+		`{"kioskBackgroundUrl":"/\\evil.example/x.png"}`,
 	} {
 		req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")

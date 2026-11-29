@@ -16,6 +16,7 @@ import (
 
 	"weddingdb/internal/models"
 	"weddingdb/internal/testutil"
+	"weddingdb/internal/utils"
 )
 
 func testSSEHub(t *testing.T) *SSEHub {
@@ -145,6 +146,22 @@ func TestSSEHub_FanOut(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 			t.Errorf("client %d: timed out waiting for event", i)
 		}
+	}
+}
+
+// The event carries the same base64url wedding id as the REST payloads and the
+// route param, or the client's wedding-scope guard drops every live event.
+func TestPublishGuest_WeddingIDMatchesPublicEncoding(t *testing.T) {
+	wid := uuid.New()
+	hub := &SSEHub{ctx: context.Background(), publish: make(chan publishRequest, 1)}
+	hub.publishGuest("create", &models.GuestRecord{ID: uuid.New(), WeddingID: wid}, wid)
+
+	req := <-hub.publish
+	if req.event.WeddingID != utils.EncodeUUID(wid) {
+		t.Fatalf("event weddingId = %q, want %q", req.event.WeddingID, utils.EncodeUUID(wid))
+	}
+	if req.weddingID != wid {
+		t.Fatalf("routed wedding = %v, want %v", req.weddingID, wid)
 	}
 }
 

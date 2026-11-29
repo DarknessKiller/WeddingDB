@@ -171,6 +171,14 @@ func (r *AdminRepo) GetUserWeddings(ctx context.Context, userID uuid.UUID) ([]mo
 	return weddings, err
 }
 
+// CountExistingWeddings returns how many of the given wedding IDs exist in
+// wedding_events. Grants are rejected when it is short of len(ids).
+func (r *AdminRepo) CountExistingWeddings(ctx context.Context, ids []uuid.UUID) (int64, error) {
+	var n int64
+	err := r.db.WithContext(ctx).Model(&models.WeddingEvent{}).Where("id IN ?", ids).Count(&n).Error
+	return n, err
+}
+
 // SetUserWeddings replaces a user's wedding associations in a single transaction.
 func (r *AdminRepo) SetUserWeddings(ctx context.Context, userID uuid.UUID, weddingIDs []uuid.UUID) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

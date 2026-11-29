@@ -365,6 +365,14 @@ func spaHandler(staticDir string) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+		// An unknown API path is not a client route: answering it with the SPA
+		// shell would look like a 200 success to a mistyped call.
+		// Case-insensitive: "/API/..." is still a caller mistake, not a client route.
+		lowerPath := strings.ToLower(path)
+		if lowerPath == "api" || strings.HasPrefix(lowerPath, "api/") {
+			http.NotFound(w, r)
+			return
+		}
 		filePath := filepath.Join(staticDir, path)
 		if info, err := os.Stat(filePath); err == nil && !info.IsDir() {
 			stripped := strings.TrimPrefix(path, "/")

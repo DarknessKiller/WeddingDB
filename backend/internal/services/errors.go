@@ -31,6 +31,10 @@ var (
 	// ErrGuestCapExceeded is returned when adding guests would cross the cap.
 	ErrGuestCapExceeded = errors.New("guest limit exceeded")
 
+	// ErrTableCapExceeded is returned when creating a table would cross
+	// MaxLayoutTables, which the layout save already rejects.
+	ErrTableCapExceeded = fmt.Errorf("table limit reached (max %d)", MaxLayoutTables)
+
 	// ErrGuestIDTaken is returned when a client-chosen guest ID already
 	// belongs to another wedding.
 	ErrGuestIDTaken = errors.New("guest ID already in use")

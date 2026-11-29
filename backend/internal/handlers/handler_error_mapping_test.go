@@ -158,13 +158,13 @@ func TestLayoutSave_MissingTableIs404(t *testing.T) {
 		services.NewWeddingService(repository.NewWeddingRepo(db)),
 	)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
-	fuego.Post(s, "/api/weddings/{wid}/layout", h.Save)
+	fuego.Patch(s, "/api/weddings/{wid}/layout", h.Save)
 
 	wid := uuid.New()
 	testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: wid, Name: "Wedding"}).Error)
 	body := `{"hallWidth":860,"hallHeight":1000,"tables":[{"id":"` + uuid.New().String() +
 		`","x":1,"y":1,"degree":0,"capacity":2,"isVip":false}],"elements":[]}`
-	req := httptest.NewRequest(http.MethodPost, "/api/weddings/"+utils.EncodeUUID(wid)+"/layout", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPatch, "/api/weddings/"+utils.EncodeUUID(wid)+"/layout", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	s.Mux.ServeHTTP(rec, req)
@@ -185,10 +185,10 @@ func TestLayoutSave_MissingWeddingNamesWedding(t *testing.T) {
 		services.NewWeddingService(repository.NewWeddingRepo(db)),
 	)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
-	fuego.Post(s, "/api/weddings/{wid}/layout", h.Save)
+	fuego.Patch(s, "/api/weddings/{wid}/layout", h.Save)
 
 	body := `{"hallWidth":860,"hallHeight":1000,"tables":[],"elements":[]}`
-	req := httptest.NewRequest(http.MethodPost, "/api/weddings/"+uuid.New().String()+"/layout", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPatch, "/api/weddings/"+uuid.New().String()+"/layout", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	s.Mux.ServeHTTP(rec, req)
