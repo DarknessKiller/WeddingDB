@@ -93,32 +93,28 @@ export async function refreshIfNeeded(): Promise<boolean> {
 export async function apiFetch(path: string, opts: RequestInit = {}): Promise<Response> {
 	const { accessToken } = getAuth();
 	const isDelete = opts.method === 'DELETE';
-	let res = await fetch(`${BASE}${path}`, {
+	const send = (token: string | null | undefined) => fetch(`${BASE}${path}`, {
 		...opts,
 		signal: opts.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		headers: {
 			...(!isDelete ? { 'Content-Type': 'application/json' } : {}),
 			...opts.headers,
-			...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+			...(token ? { Authorization: `Bearer ${token}` } : {})
 		}
 	});
-
-	if (res.status === 401) {
-		// Unreachable refresh throws the network error, so callers queue the edit.
-		const refreshed = await refreshShared();
-		if (refreshed) {
-			const { accessToken: newToken } = getAuth();
-			res = await fetch(`${BASE}${path}`, {
-				...opts,
-				signal: opts.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-				headers: {
-					...(!isDelete ? { 'Content-Type': 'application/json' } : {}),
-					...opts.headers,
-					Authorization: `Bearer ${newToken}`
-				}
-			});
-		}
+	let res = await send(accessToken);
+	if (res.status !== 401) return res;
+	// Another request already refreshed while this one was in flight: the 401 is for
+	// the token it replaced. Retry with the current one instead of rotating again,
+	// which blacklists the access token every other request is using now.
+	const { accessToken: now } = getAuth();
+	if (now && now !== accessToken) {
+		res = await send(now);
+		if (res.status !== 401) return res;
 	}
+	// Unreachable refresh throws the network error, so callers queue the edit.
+	const refreshed = await refreshShared();
+	if (refreshed) res = await send(getAuth().accessToken);
 	return res;
 }
 
@@ -129,28 +125,22 @@ export async function uploadFile(file: File): Promise<{ url: string; filename: s
 	const { accessToken } = getAuth();
 	const formData = new FormData();
 	formData.append('file', file);
-	let res = await fetch('/api/upload', {
+	const send = (token: string | null | undefined) => fetch('/api/upload', {
 		method: 'POST',
 		signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
 		headers: {
-			Authorization: `Bearer ${accessToken}`
+			...(token ? { Authorization: `Bearer ${token}` } : {})
 		},
 		body: formData
 	});
+	let res = await send(accessToken);
 
 	if (res.status === 401) {
-		const refreshed = await refreshIfNeeded();
-		if (refreshed) {
-			const { accessToken: newToken } = getAuth();
-			res = await fetch('/api/upload', {
-				method: 'POST',
-				signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
-				headers: {
-					Authorization: `Bearer ${newToken}`
-				},
-				body: formData
-			});
-		}
+		// Same stale-401 rule as apiFetch: someone else already rotated the token.
+		const { accessToken: now } = getAuth();
+		if (now && now !== accessToken) res = await send(now);
+		// That token was rejected too: refresh and resend once, as usual.
+		if (res.status === 401 && (await refreshIfNeeded())) res = await send(getAuth().accessToken);
 	}
 
 	if (!res.ok) {

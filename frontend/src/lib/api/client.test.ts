@@ -89,6 +89,61 @@ describe('apiFetch refresh recovery', () => {
 		expect(gotoMock).not.toHaveBeenCalled();
 	});
 
+	it('refreshes nothing when the access token already rotated while the request was in flight', async () => {
+		const { setAuth, getAuth } = await import('#lib/stores/index.ts');
+		const { apiFetch } = await import('./client');
+		fetchMock.mockImplementationOnce(async () => {
+			// Another request finished its refresh after ours was sent with old-access.
+			setAuth('new-access', 'refresh-2', 'admin', 'A');
+			return res({}, 401);
+		}).mockResolvedValueOnce(res({ data: [] }));
+
+		const result = await apiFetch('/api/guests');
+
+		expect(result.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		// A second refresh would present refresh-2 too early and get it revoked.
+		expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/auth/refresh'))).toBe(false);
+		expect((fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
+		expect(getAuth().refreshToken).toBe('refresh-2');
+	});
+
+	it('refreshes when the retry with the current token is rejected as well', async () => {
+		const { setAuth } = await import('#lib/stores/index.ts');
+		const { apiFetch } = await import('./client');
+		fetchMock
+			.mockImplementationOnce(async () => {
+				// Another request refreshed while ours was in flight, then its token died too.
+				setAuth('new-access', 'refresh-2', 'admin', 'A');
+				return res({}, 401);
+			})
+			.mockResolvedValueOnce(res({}, 401))
+			.mockResolvedValueOnce(res(REFRESH_OK))
+			.mockResolvedValueOnce(res({ data: [] }));
+
+		const result = await apiFetch('/api/guests');
+
+		expect(result.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect(fetchMock.mock.calls[2][0]).toContain('/api/auth/refresh');
+		expect((fetchMock.mock.calls[3][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
+	});
+
+	it('uploadFile retries with the current token instead of refreshing a stale 401', async () => {
+		const { setAuth } = await import('#lib/stores/index.ts');
+		const { uploadFile } = await import('./client');
+		fetchMock.mockImplementationOnce(async () => {
+			setAuth('new-access', 'refresh-2', 'admin', 'A');
+			return res({}, 401);
+		}).mockResolvedValueOnce(res({ url: '/uploads/a.jpg', filename: 'a.jpg' }));
+
+		await uploadFile(new File(['x'], 'a.jpg'));
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/auth/refresh'))).toBe(false);
+		expect((fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
+	});
+
 	it('sends a forced-change refresh elsewhere to the change-password page without retrying', async () => {
 		location.pathname = '/1/guests';
 		fetchMock.mockResolvedValueOnce(res({}, 401)).mockResolvedValueOnce(res({ ...REFRESH_OK, forcePasswordChange: true }));

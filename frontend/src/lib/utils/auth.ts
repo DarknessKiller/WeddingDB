@@ -41,6 +41,11 @@ export async function validateToken(): Promise<boolean> {
 
   // Only a rejected access token can be recovered with the refresh token.
   if (res.status !== 401) return true;
+  // The token was replaced while this request was in flight: the 401 is stale, and
+  // refreshing here would rotate again and blacklist the token other requests use.
+  // Validate again with the token now in place instead.
+  const { accessToken: now } = getAuth();
+  if (now && now !== accessToken) return await validateToken();
   if (!refreshToken) {
     toLogin();
     return false;

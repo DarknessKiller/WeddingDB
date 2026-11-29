@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+const tokens = vi.hoisted(() => ({ access: 'test-token-123' }));
 vi.mock('#lib/stores/index.ts', () => ({
-	getAuth: () => ({ accessToken: 'test-token-123' })
+	getAuth: () => ({ accessToken: tokens.access })
 }));
 
 const refreshIfNeeded = vi.fn(async () => true);
@@ -11,6 +12,7 @@ const fetchMock = vi.fn();
 
 beforeEach(() => {
 	vi.resetModules();
+	tokens.access = 'test-token-123';
 	fetchMock.mockReset();
 	fetchMock.mockResolvedValue({
 		ok: true,
@@ -60,6 +62,26 @@ describe('SSEClient', () => {
 		const client = getSSIClient();
 		client.connect('wedding-123');
 		await vi.waitFor(() => expect(refreshIfNeeded).toHaveBeenCalledOnce());
+		client.disconnect();
+	});
+
+	it('reconnects with the current token when its own token was already replaced', async () => {
+		const before = refreshIfNeeded.mock.calls.length;
+		fetchMock
+			.mockImplementationOnce(async () => {
+				// Another request finished a refresh while this handshake was in flight.
+				tokens.access = 'new-token';
+				return { ok: false, status: 401, body: null };
+			})
+			.mockResolvedValue({ ok: true, status: 200, body: new ReadableStream({ start() {} }) });
+		const { getSSIClient } = await import('./sse');
+		const client = getSSIClient();
+		client.connect('wedding-123');
+
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		// Rotating again would blacklist the token other requests are using now.
+		expect(refreshIfNeeded.mock.calls.length).toBe(before);
+		expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer new-token');
 		client.disconnect();
 	});
 
