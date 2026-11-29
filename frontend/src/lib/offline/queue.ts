@@ -110,12 +110,9 @@ export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<v
 		}
 	}
 	const full = () => new Error(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before making more changes`);
-	const write = (batch: QueuedMutation[], refuse: boolean) => {
+	const write = (batch: QueuedMutation[]) => {
 		const q = getQueue(wid);
-		if (q.length + batch.length > QUEUE_CAP) {
-			if (refuse) throw full();
-			return;
-		}
+		if (q.length + batch.length > QUEUE_CAP) throw full();
 		for (const m of batch) {
 			foldIntoCreate(q, m);
 			q.push(m);
@@ -124,9 +121,12 @@ export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<v
 		notifyChanged();
 	};
 	// Persist synchronously first, as enqueue does: a reload right after keeps them.
-	write(ms, true);
+	write(ms);
 	// Then merge again under the lock, serialized across tabs.
 	if (typeof navigator !== 'undefined' && navigator.locks) {
+		// A locked overflow must reach the caller like the unlocked one: returning
+		// silently would lose edits the caller already counted as queued.
+		let overflow: Error | null = null;
 		return navigator.locks.request(qkey(wid), () => {
 			const q = getQueue(wid);
 			// The unlocked write above is already in storage for this tab; only a
@@ -134,8 +134,18 @@ export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<v
 			// unchanged queue would fire a second notifyChanged for nothing.
 			const rest = ms.filter((m) => !q.some((x) => x.mutationId === m.mutationId));
 			if (!rest.length) return;
-			write(rest, false);
-		}).catch(() => {});
+			try { write(rest); } catch (e) {
+				overflow = e as Error;
+				// All-or-nothing: the caller treats the batch as refused and skips its
+				// optimistic patch, so the part only this tab queued must not sync later.
+				try {
+					const ids = new Set(ms.map((m) => m.mutationId));
+					setQueue(wid, getQueue(wid).filter((x) => !ids.has(x.mutationId)));
+					notifyChanged();
+				} catch { /* storage full: the overflow still reaches the caller */ }
+			}
+		}).catch(() => {})
+			.then(() => { if (overflow) throw overflow; });
 	}
 }
 

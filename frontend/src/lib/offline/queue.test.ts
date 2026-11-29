@@ -119,6 +119,36 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(seeded.map((m) => m.mutationId));
 	});
 
+	it('rejects instead of silently dropping a batch the locked merge cannot fit', async () => {
+		const map = new Map<string, string>();
+		let injected = false;
+		vi.stubGlobal('localStorage', {
+			get length() { return map.size; },
+			key: (i: number) => [...map.keys()][i] ?? null,
+			getItem: (k: string) => map.get(k) ?? null,
+			removeItem: (k: string) => void map.delete(k),
+			setItem: (k: string, v: string) => {
+				map.set(k, String(v));
+				if (k === 'offline_queue_w1' && !injected) {
+					injected = true;
+					// Another tab kept one of our two edits and filled the rest of the queue
+					// to the cap before the locked merge.
+					map.set(k, JSON.stringify([mutation(1), ...Array.from({ length: 499 }, (_, i) => mutation(1000 + i))]));
+				}
+			}
+		});
+		vi.stubGlobal('navigator', { locks: { request: (_k: string, cb: () => void) => Promise.resolve(cb()) } });
+		const { enqueueBatch, getQueue } = await import('./queue');
+
+		await expect(enqueueBatch('w1', [mutation(1), mutation(2)])).rejects.toThrow(/Offline queue full/);
+
+		// All-or-nothing: the caller keeps its own state, so nothing of the batch may sync later.
+		const left = getQueue('w1').map((m) => m.mutationId);
+		expect(left).not.toContain('m1');
+		expect(left).not.toContain('m2');
+		expect(left).toHaveLength(499);
+	});
+
 	it('sends the queue in chunks of 100', async () => {
 		const { enqueue, getQueue, syncQueue } = await import('./queue');
 		for (let i = 0; i < 250; i++) enqueue('w1', mutation(i));
