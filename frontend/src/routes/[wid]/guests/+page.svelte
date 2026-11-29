@@ -535,6 +535,7 @@ import Users from 'lucide-svelte/icons/users';
   let bulkMoveTableId = $state('');
   let bulkMoveSeatStart = $state(1);
   let bulkMoveSaving = $state(false);
+  let bulkDeleting = $state(false);
 
   // Only the topmost dialog handles Escape: the move drawer and menu register
   // their own, these two are inline modals.
@@ -554,8 +555,14 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   async function confirmBulkDelete() {
+    if (bulkDeleting) return;
     showBulkDeleteConfirm = false;
-    await bulkDelete();
+    bulkDeleting = true;
+    try {
+      await bulkDelete();
+    } finally {
+      bulkDeleting = false;
+    }
   }
 
   async function bulkDelete() {
@@ -769,8 +776,8 @@ import Users from 'lucide-svelte/icons/users';
   {#if selectedIds.size > 0}
     <div class="mb-4 px-4 py-3 bg-red-50 border border-red-100 rounded-xl flex items-center gap-3 text-sm">
       <span class="font-semibold text-red">{selectedIds.size} selected</span>
-      <button onclick={openBulkMove} class="px-3 py-1.5 bg-white/90 border border-black/[0.06] rounded-lg text-xs font-medium hover:bg-gray-50">Move Table</button>
-      <button onclick={requestBulkDelete} class="px-3 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-medium text-red hover:bg-red-50">Delete</button>
+      <button onclick={openBulkMove} disabled={bulkDeleting} class="px-3 py-1.5 bg-white/90 border border-black/[0.06] rounded-lg text-xs font-medium hover:bg-gray-50 disabled:opacity-50">Move Table</button>
+      <button onclick={requestBulkDelete} disabled={bulkDeleting} class="px-3 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-medium text-red hover:bg-red-50 disabled:opacity-50">Delete</button>
     </div>
   {/if}
 
@@ -817,7 +824,7 @@ import Users from 'lucide-svelte/icons/users';
             <tr class="bg-gray-50 border-b border-gray-200">
               <th class="pl-5 pr-3 py-3 text-left">
                 <label class="w-11 h-11 -my-2 flex items-center justify-center cursor-pointer">
-                  <input type="checkbox" aria-label="Select all guests" checked={allVisibleSelected} onchange={toggleSelectAll} class="rounded w-6 h-6" />
+                  <input type="checkbox" aria-label="Select all guests" checked={allVisibleSelected} onchange={toggleSelectAll} disabled={bulkDeleting} class="rounded w-6 h-6" />
                 </label>
               </th>
               {#each columns as col}
@@ -845,7 +852,7 @@ import Users from 'lucide-svelte/icons/users';
               >
                 <td class="pl-5 pr-3 py-3.5" onclick={(e) => e.stopPropagation()}>
                   <label class="w-11 h-11 -my-2 flex items-center justify-center cursor-pointer">
-                    <input type="checkbox" aria-label="Select {guest.name}" checked={selectedIds.has(guest.id)} onchange={() => toggleSelect(guest.id)} class="rounded w-6 h-6" />
+                    <input type="checkbox" aria-label="Select {guest.name}" checked={selectedIds.has(guest.id)} onchange={() => toggleSelect(guest.id)} disabled={bulkDeleting} class="rounded w-6 h-6" />
                   </label>
                 </td>
                 <td class="px-4 py-3.5">
