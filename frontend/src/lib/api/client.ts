@@ -43,14 +43,17 @@ async function doRefresh(): Promise<boolean> {
 		const data = await refreshRes.json();
 		setAuth(data.accessToken, data.refreshToken, data.role ?? getAuth().role ?? '', data.name ?? getAuth().name ?? '');
 		if (data.forcePasswordChange) {
+			// The change-password page is where the forced user must be: let its request resend.
+			if (typeof window !== 'undefined' && window.location.pathname === '/change-password') return true;
 			// goto, not location.href: a reload would wipe the in-memory tokens.
 			void goto('/change-password?forced=1');
 			return false;
 		}
 		return true;
 	}
-	// Only 401 means the refresh token is dead. 503 and other errors keep the session for a retry.
-	if (refreshRes.status !== 401) return false;
+	// Only 401 means the refresh token is dead. 503 and other errors keep the session for a retry
+	// and surface as a network failure, so apiFetch callers queue the edit instead of a stale 401.
+	if (refreshRes.status !== 401) throw new TypeError('Failed to fetch: refresh temporarily unavailable');
 	clearAuth();
 	setWeddingId('');
 	// A revoked session must not leave the guest cache (emails, notes, angbao)

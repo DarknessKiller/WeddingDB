@@ -28,18 +28,41 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
   let newDate = $state('');
   let creating = $state(false);
 
+  // The login access token lives 15 minutes, and the picker can sit open longer.
+  // On a 401, refresh once and resend; a dead refresh token sends the user back
+  // to the login form. Null means the session is gone and the user was told.
+  async function postAsLogin(url: string, body: (refreshToken: string) => unknown): Promise<Response | null> {
+    const send = () => fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${loginAccessToken}` },
+      body: JSON.stringify(body(loginRefreshToken))
+    });
+    const res = await send();
+    if (res.status !== 401) return res;
+    const r = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: loginRefreshToken })
+    });
+    if (r.ok) {
+      const data = await r.json();
+      loginAccessToken = data.accessToken;
+      loginRefreshToken = data.refreshToken;
+      return send();
+    }
+    if (r.status !== 401) return res;
+    step = 'login';
+    showCreate = false;
+    addToast('Session expired, sign in again', 'error');
+    return null;
+  }
+
   async function handleCreateWedding() {
     if (!newName || !newDate) return;
     creating = true;
     try {
-      const res = await fetch('/api/weddings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${loginAccessToken}`
-        },
-        body: JSON.stringify({ name: newName, date: newDate })
-      });
+      const res = await postAsLogin('/api/weddings', () => ({ name: newName, date: newDate }));
+      if (!res) return;
       if (!res.ok) {
         const err = await res.json().catch(() => ({ title: 'Failed to create wedding' }));
         addToast(err.title || 'Failed to create wedding', 'error');
@@ -112,14 +135,8 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
   async function selectWedding(weddingIdValue: string) {
     loading = true;
     try {
-      const res = await fetch('/api/auth/select-wedding', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${loginAccessToken}`
-        },
-        body: JSON.stringify({ weddingId: weddingIdValue, refreshToken: loginRefreshToken })
-      });
+      const res = await postAsLogin('/api/auth/select-wedding', (refreshToken) => ({ weddingId: weddingIdValue, refreshToken }));
+      if (!res) return;
       if (!res.ok) {
         const err = await res.json().catch(() => ({ title: 'Failed to select wedding' }));
         addToast(err.title || 'Failed to select wedding', 'error');
@@ -129,7 +146,7 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
       setAuth(data.accessToken, loginRefreshToken, loginRole, loginName);
       setWeddingId(weddingIdValue);
       await claimQueues(tokenSubject(data.accessToken), email.trim().toLowerCase(), (n, prev) =>
-        confirm(`${n} offline edit${n === 1 ? '' : 's'} from ${prev} could not sync. Discard them?`));
+        confirm(`${n} offline edit${n === 1 ? '' : 's'} from ${prev} are still unsynced (they may belong to another wedding). Discard them?`));
       addToast('Login successful', 'success');
       goto(`/${weddingIdValue}/dashboard`, { replaceState: true });
     } catch (err) {

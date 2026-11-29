@@ -96,3 +96,37 @@ func TestAdminRepo_UpdateWritesCredentialsOnly(t *testing.T) {
 		t.Fatalf("deleted account re-inserted: %d rows", count)
 	}
 }
+
+// Change-password writes only over the hash it verified, so an admin reset that
+// lands between the load and the write is not silently undone.
+func TestAdminRepo_UpdateIfPasswordLosesToReset(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE admin_users (id TEXT PRIMARY KEY, email TEXT, password TEXT,
+		name TEXT, role TEXT, force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`).Error)
+	id := uuid.New()
+	testutil.NoErr(t, db.Create(&models.AdminUser{ID: id, Email: id.String(), Role: "admin", Password: "old"}).Error)
+	repo := NewAdminRepo(db)
+	ctx := context.Background()
+
+	loaded, err := repo.FindByID(ctx, id)
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, repo.Update(ctx, &models.AdminUser{ID: id, Password: "reset", ForcePasswordChange: true}))
+	stale := loaded.Password
+	loaded.Password, loaded.ForcePasswordChange = "attacker", false
+	if err := repo.UpdateIfPassword(ctx, loaded, stale); !errors.Is(err, ErrPasswordChanged) {
+		t.Fatalf("stale change err = %v, want ErrPasswordChanged", err)
+	}
+	var got models.AdminUser
+	testutil.NoErr(t, db.First(&got, "id = ?", id).Error)
+	if got.Password != "reset" || !got.ForcePasswordChange {
+		t.Fatalf("credentials = %q/%v, want reset/true", got.Password, got.ForcePasswordChange)
+	}
+
+	loaded.Password = "mine"
+	testutil.NoErr(t, repo.UpdateIfPassword(ctx, loaded, "reset"))
+	testutil.NoErr(t, db.First(&got, "id = ?", id).Error)
+	if got.Password != "mine" || got.ForcePasswordChange {
+		t.Fatalf("credentials = %q/%v, want mine/false", got.Password, got.ForcePasswordChange)
+	}
+}

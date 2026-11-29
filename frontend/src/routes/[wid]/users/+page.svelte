@@ -17,7 +17,7 @@ import Check from 'lucide-svelte/icons/check';
 import LogOut from 'lucide-svelte/icons/log-out';
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import PasswordRequirements from '#lib/components/ui/PasswordRequirements.svelte';
-  import { LIMITS, PASSWORD_PATTERN } from '#lib/utils/limits.ts';
+  import { LIMITS, PASSWORD_PATTERN, isValidPassword } from '#lib/utils/limits.ts';
   import { canSaveGrants, grantsLoading, loadWeddingGrants, type GrantsState } from '#lib/utils/userGrants.ts';
 
   let admins = $state<User[]>([]);
@@ -42,7 +42,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
   let canCreate = $derived(
     formName.length > 0 &&
     formEmail.length > 0 &&
-    formPassword.length >= 8 &&
+    isValidPassword(formPassword) &&
     formPassword === formConfirmPassword &&
     /[a-zA-Z]/.test(formPassword) &&
     /\d/.test(formPassword) &&
@@ -84,7 +84,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   let resetPasswordMismatch = $derived(resetConfirmPassword.length > 0 && resetPassword_ !== resetConfirmPassword);
   let canReset = $derived(
-    resetPassword_.length >= 8 &&
+    isValidPassword(resetPassword_) &&
     resetPassword_ === resetConfirmPassword &&
     /[a-zA-Z]/.test(resetPassword_) &&
     /\d/.test(resetPassword_) &&

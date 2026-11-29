@@ -147,6 +147,9 @@ func (s *AuthService) SelectWedding(ctx context.Context, adminID uuid.UUID, refr
 	// Version first: an unassign or role change that lands after these reads
 	// bumps past tv, so the token minted below is already stale.
 	tv, err := s.GetTokenVersion(ctx, adminID)
+	if errors.Is(err, ErrTokenRejected) {
+		return "", ErrAdminNotFound
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to read token version: %w", err)
 	}
@@ -365,14 +368,28 @@ func (s *AuthService) CheckCredentialIPRate(ctx context.Context, ip string) erro
 }
 
 // CheckLoginIPRate blocks an IP after 10 failed credential attempts per minute.
-// Successful logins do not count, so staff sharing venue Wi-Fi can all sign in.
+// It only reads the count, so logins in flight hold no slot and staff sharing
+// venue Wi-Fi can all sign in at once. Parallel guesses can overshoot this
+// coarse NAT-wide cap; the per-account reservation is the strict limit.
+// It fails open like rateLimit.
 func (s *AuthService) CheckLoginIPRate(ctx context.Context, ip string) error {
-	return s.reserveAttempt(ctx, "cred:ip:"+ip, 10, time.Minute)
+	n, err := s.redisClient.Get(ctx, "ratelimit:cred:ip:"+ip).Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		slog.Warn("rate limit unavailable, failing open", "key", "cred:ip:"+ip, "err", err)
+		return nil
+	}
+	if n >= 10 {
+		return errors.New("too many attempts, please try again later")
+	}
+	return nil
 }
 
-// ReleaseLoginIP returns the slot CheckLoginIPRate reserved.
-func (s *AuthService) ReleaseLoginIP(ctx context.Context, ip string) {
-	s.releaseAttempt(ctx, "cred:ip:"+ip)
+// RecordLoginIPFailure counts one wrong password against the IP's login cap.
+func (s *AuthService) RecordLoginIPFailure(ctx context.Context, ip string) {
+	// WithoutCancel: a client that hangs up after a wrong password must still be counted, or it sprays accounts uncapped.
+	if _, err := s.incrWindow(context.WithoutCancel(ctx), "cred:ip:"+ip, time.Minute); err != nil {
+		slog.Warn("record login failure unavailable", "key", "cred:ip:"+ip, "err", err)
+	}
 }
 
 // CheckPublicRate caps public kiosk endpoints at 200 req/s per client IP. Many
@@ -433,7 +450,8 @@ func (s *AuthService) reserveAttempt(ctx context.Context, key string, limit int6
 var releaseScript = redis.NewScript(`if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('DECR', KEYS[1]) end return 0`)
 
 func (s *AuthService) releaseAttempt(ctx context.Context, key string) {
-	if err := releaseScript.Run(ctx, s.redisClient, []string{"ratelimit:" + key}).Err(); err != nil {
+	// WithoutCancel: a client disconnect must not skip the release and keep the slot like a wrong password.
+	if err := releaseScript.Run(context.WithoutCancel(ctx), s.redisClient, []string{"ratelimit:" + key}).Err(); err != nil {
 		slog.Warn("release rate limit slot failed", "key", key, "err", err)
 	}
 }
@@ -488,6 +506,9 @@ func (s *AuthService) ValidateToken(ctx context.Context, tokenStr string) (*Acce
 
 	// Check token version (broader sweep)
 	storedTV, err := s.GetTokenVersion(ctx, claims.AdminID)
+	if errors.Is(err, ErrTokenRejected) {
+		return nil, err
+	}
 	if err != nil {
 		// Fail-closed: Redis error = reject
 		return nil, fmt.Errorf("service temporarily unavailable: %w", err)
@@ -538,7 +559,7 @@ func (s *AuthService) GetTokenVersion(ctx context.Context, userID uuid.UUID) (in
 	}
 	stored, err := s.adminRepo.TokenVersion(ctx, userID)
 	if err != nil {
-		return 0, err
+		return 0, lookupErr("load token version", err)
 	}
 	// SETNX: a revoke that INCRed meanwhile keeps its higher value.
 	if err := s.redisClient.SetNX(ctx, key, stored, 0).Err(); err != nil {
@@ -546,6 +567,10 @@ func (s *AuthService) GetTokenVersion(ctx context.Context, userID uuid.UUID) (in
 	}
 	return s.redisClient.Get(ctx, key).Int()
 }
+
+// raiseTVScript sets KEYS[1] to ARGV[1] unless it already holds more, so a
+// concurrent INCR is never lowered. Returns the resulting value.
+var raiseTVScript = redis.NewScript(`local cur = tonumber(redis.call('GET', KEYS[1]) or '0') local want = tonumber(ARGV[1]) if cur < want then redis.call('SET', KEYS[1], want) return want end return cur`)
 
 // RevokeUserTokens bumps the token version in Redis and deletes all refresh tokens for the user.
 // Delete first, then INCR — closes the TOCTOU race where an attacker refreshes between INCR and delete.
@@ -563,7 +588,13 @@ func (s *AuthService) RevokeUserTokens(ctx context.Context, userID uuid.UUID) er
 	for range 3 {
 		// Load the durable value first, so INCR on an emptied Redis cannot
 		// start below versions already revoked.
-		if _, lastErr = s.GetTokenVersion(ctx, userID); lastErr != nil {
+		_, lastErr = s.GetTokenVersion(ctx, userID)
+		if errors.Is(lastErr, ErrTokenRejected) {
+			// Account row is gone: its tokens already fail validation and its
+			// refresh tokens were deleted above.
+			return nil
+		}
+		if lastErr != nil {
 			continue
 		}
 		if tv, lastErr = s.redisClient.Incr(ctx, key).Result(); lastErr == nil {
@@ -572,6 +603,20 @@ func (s *AuthService) RevokeUserTokens(ctx context.Context, userID uuid.UUID) er
 	}
 	if lastErr != nil {
 		return fmt.Errorf("failed to increment token version after retries: %w", lastErr)
+	}
+	// Redis restored from an old snapshot can sit below Postgres; go above the
+	// durable version so tokens minted at it are revoked too.
+	stored, err := s.adminRepo.TokenVersion(ctx, userID)
+	if err != nil {
+		if err = lookupErr("load token version", err); errors.Is(err, ErrTokenRejected) {
+			return nil
+		}
+		return err
+	}
+	if int64(stored) >= tv {
+		if tv, err = raiseTVScript.Run(ctx, s.redisClient, []string{key}, stored+1).Int64(); err != nil {
+			return fmt.Errorf("failed to raise token version: %w", err)
+		}
 	}
 	if err := s.adminRepo.RaiseTokenVersion(ctx, userID, int(tv)); err != nil {
 		return fmt.Errorf("failed to persist token version: %w", err)

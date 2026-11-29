@@ -63,8 +63,19 @@ func (r *AdminRepo) List(ctx context.Context) ([]models.AdminUser, error) {
 // Update writes the credential columns only, so a stale struct cannot restore
 // a role or name another request changed, and a deleted account stays deleted.
 func (r *AdminRepo) Update(ctx context.Context, admin *models.AdminUser) error {
+	return r.updateCredentials(ctx, admin, gorm.ErrRecordNotFound, "id = ?", admin.ID)
+}
+
+// UpdateIfPassword is Update guarded by the hash the caller verified, so an
+// admin reset landing in between wins. A miss (changed or deleted) is
+// ErrPasswordChanged.
+func (r *AdminRepo) UpdateIfPassword(ctx context.Context, admin *models.AdminUser, oldHash string) error {
+	return r.updateCredentials(ctx, admin, ErrPasswordChanged, "id = ? AND password = ?", admin.ID, oldHash)
+}
+
+func (r *AdminRepo) updateCredentials(ctx context.Context, admin *models.AdminUser, miss error, where string, args ...any) error {
 	res := r.db.WithContext(ctx).Model(&models.AdminUser{}).
-		Where("id = ?", admin.ID).
+		Where(where, args...).
 		Updates(map[string]any{
 			"password":              admin.Password,
 			"force_password_change": admin.ForcePasswordChange,
@@ -73,17 +84,21 @@ func (r *AdminRepo) Update(ctx context.Context, admin *models.AdminUser) error {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+		return miss
 	}
 	return nil
 }
 
-// TokenVersion returns the stored revocation counter; a missing account reads as 0.
+// TokenVersion returns the stored revocation counter. A missing account is
+// gorm.ErrRecordNotFound, so a deleted user's token never matches version 0.
 func (r *AdminRepo) TokenVersion(ctx context.Context, id uuid.UUID) (int, error) {
 	var tv []int
 	err := r.db.WithContext(ctx).Model(&models.AdminUser{}).Where("id = ?", id).Pluck("token_version", &tv).Error
-	if err != nil || len(tv) == 0 {
+	if err != nil {
 		return 0, err
+	}
+	if len(tv) == 0 {
+		return 0, gorm.ErrRecordNotFound
 	}
 	return tv[0], nil
 }

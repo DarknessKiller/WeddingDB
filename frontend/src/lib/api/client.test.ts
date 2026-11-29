@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+const gotoMock = vi.hoisted(() => vi.fn());
+vi.mock('$app/navigation', () => ({ goto: gotoMock }));
+
 function memoryStorage() {
 	const map = new Map<string, string>();
 	return {
@@ -19,10 +22,11 @@ function res(body: unknown, status = 200): Response {
 const REFRESH_OK = { accessToken: 'new-access', refreshToken: 'refresh-2', role: 'admin', name: 'A' };
 
 let fetchMock: ReturnType<typeof vi.fn>;
-let location: { href: string };
+let location: { href: string; pathname?: string };
 
 beforeEach(async () => {
 	vi.resetModules();
+	gotoMock.mockClear();
 	Object.defineProperty(globalThis, 'localStorage', { value: memoryStorage(), configurable: true });
 	localStorage.setItem('weddingdb_access_token', 'old-access');
 	localStorage.setItem('weddingdb_refresh_token', 'refresh-1');
@@ -57,6 +61,32 @@ describe('apiFetch refresh recovery', () => {
 		expect(location.href).toBe('');
 	});
 
+	it('retries after a forced-change refresh when already on the change-password page', async () => {
+		location.pathname = '/change-password';
+		fetchMock
+			.mockResolvedValueOnce(res({}, 401))
+			.mockResolvedValueOnce(res({ ...REFRESH_OK, forcePasswordChange: true }))
+			.mockResolvedValueOnce(res({}, 200));
+
+		const { apiFetch } = await import('./client');
+		const result = await apiFetch('/api/auth/change-password', { method: 'POST', body: '{}' });
+
+		expect(result.status).toBe(200);
+		expect((fetchMock.mock.calls[2][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
+		expect(gotoMock).not.toHaveBeenCalled();
+	});
+
+	it('sends a forced-change refresh elsewhere to the change-password page without retrying', async () => {
+		location.pathname = '/1/guests';
+		fetchMock.mockResolvedValueOnce(res({}, 401)).mockResolvedValueOnce(res({ ...REFRESH_OK, forcePasswordChange: true }));
+
+		const { apiFetch } = await import('./client');
+		const result = await apiFetch('/api/guests');
+
+		expect(result.status).toBe(401);
+		expect(gotoMock).toHaveBeenCalledWith('/change-password?forced=1');
+	});
+
 	it('retries a DELETE without a JSON content type', async () => {
 		fetchMock
 			.mockResolvedValueOnce(res({}, 401))
@@ -83,13 +113,15 @@ describe('apiFetch refresh recovery', () => {
 		expect(localStorage.getItem('weddingdb_refresh_token')).toBeNull();
 	});
 
-	it('keeps the session when refresh fails with a server error', async () => {
-		fetchMock.mockResolvedValueOnce(res({}, 401)).mockResolvedValueOnce(res({ title: 'boom' }, 502));
+	it('keeps the session and reports a network error when refresh is temporarily unavailable', async () => {
+		fetchMock.mockResolvedValueOnce(res({}, 401)).mockResolvedValueOnce(res({ title: 'unavailable' }, 503));
 
-		const { apiFetch } = await import('./client');
+		const { apiFetch, isNetworkError } = await import('./client');
 		const { getAuth } = await import('#lib/stores/index.ts');
-		await apiFetch('/api/guests');
+		// A network error, not the stale 401: the edit is queued and the session kept for a retry.
+		const err = await apiFetch('/api/guests').catch((e) => e);
 
+		expect(isNetworkError(err)).toBe(true);
 		expect(location.href).toBe('');
 		expect(getAuth()).toMatchObject({ accessToken: 'old-access', refreshToken: 'refresh-1' });
 	});
@@ -127,11 +159,13 @@ describe('apiFetch refresh recovery', () => {
 
 		localStorage.setItem('offline_cache_w1', '[{"email":"a@b.c","angbaoAmount":88}]');
 
-		const { apiFetch } = await import('./client');
+		const { apiFetch, isNetworkError } = await import('./client');
 		const { getAuth } = await import('#lib/stores/index.ts');
-		const result = await apiFetch('/api/guests');
+		// A dead refresh token is not a network failure: the stale 401 comes back as-is.
+		const settled = await apiFetch('/api/guests').then((r) => r, (e) => e);
 
-		expect(result.status).toBe(401);
+		expect(settled.status).toBe(401);
+		expect(isNetworkError(settled)).toBe(false);
 		expect(location.href).toBe('/login');
 		expect(localStorage.getItem('offline_cache_w1')).toBeNull();
 		expect(getAuth().accessToken).toBeNull();

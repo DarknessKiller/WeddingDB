@@ -55,12 +55,15 @@ func TestLogin_CredentialRejectionVsOutage(t *testing.T) {
 	})
 }
 
-// TestLogin_RejectsOverlongEmail keeps the rate-limit key bounded.
+// TestLogin_RejectsOverlongEmail keeps the rate-limit key bounded, and the
+// rejection must not consume a per-IP login slot (10 per minute).
 func TestLogin_RejectsOverlongEmail(t *testing.T) {
 	a := newAuthRoutes(t)
 	email := strings.Repeat("a", 1000) + "@x.test"
-	rec := a.post("/api/auth/login", "", `{"email":"`+email+`","password":"wrong"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400, body %s", rec.Code, rec.Body.String())
+	for i := range 11 {
+		rec := a.post("/api/auth/login", "", `{"email":"`+email+`","password":"wrong"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("attempt %d: status = %d, want 400, body %s", i+1, rec.Code, rec.Body.String())
+		}
 	}
 }

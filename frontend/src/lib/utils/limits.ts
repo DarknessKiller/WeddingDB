@@ -28,3 +28,12 @@ export const LIMITS = {
 
 // Passwords are ASCII only, so bcrypt's 72-byte ceiling equals 72 characters.
 export const PASSWORD_PATTERN = '[!-~]{8,' + LIMITS.password + '}';
+
+const PASSWORD_RE = new RegExp('^' + PASSWORD_PATTERN + '$');
+
+// The server rule for length and charset (handlers.validatePassword). Its
+// letter/digit/symbol checks are separate; every form keeps those too.
+export function isValidPassword(pw: string): boolean {
+	// `$` also matches before a trailing newline, which the server rejects.
+	return PASSWORD_RE.test(pw) && !pw.includes('\n');
+}

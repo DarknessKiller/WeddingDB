@@ -43,16 +43,18 @@ func TestChangePassword_RequiresCurrentPassword(t *testing.T) {
 			id, id.String()+"@x.test", string(hash), force).Error)
 		return id
 	}
-	do := func(id uuid.UUID, body string) int {
+	doClaim := func(id uuid.UUID, fpc bool, body string) int {
 		s := fuego.NewServer(fuego.WithoutStartupMessages())
 		fuego.Post(s, "/cp", h.ChangePassword)
 		req := httptest.NewRequest(http.MethodPost, "/cp", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(context.WithValue(req.Context(), middleware.AdminIDKey, id))
+		ctx := context.WithValue(req.Context(), middleware.AdminIDKey, id)
+		req = req.WithContext(context.WithValue(ctx, middleware.ForcePasswordChangeKey, fpc))
 		rec := httptest.NewRecorder()
 		s.Mux.ServeHTTP(rec, req)
 		return rec.Code
 	}
+	do := func(id uuid.UUID, body string) int { return doClaim(id, false, body) }
 
 	normal := seed(false)
 	if got := do(normal, `{"password":"NewPassw0rd!x"}`); got != http.StatusUnauthorized {
@@ -65,7 +67,12 @@ func TestChangePassword_RequiresCurrentPassword(t *testing.T) {
 		t.Fatalf("correct currentPassword: got %d, want 200", got)
 	}
 	forced := seed(true)
-	if got := do(forced, `{"password":"NewPassw0rd!x"}`); got != http.StatusOK {
+	// A session minted before the reset (fpc claim unset) must still prove the
+	// current password, even though the DB flag is now set.
+	if got := do(forced, `{"password":"NewPassw0rd!x"}`); got != http.StatusUnauthorized {
+		t.Fatalf("forced change from pre-reset session: got %d, want 401", got)
+	}
+	if got := doClaim(forced, true, `{"password":"NewPassw0rd!x"}`); got != http.StatusOK {
 		t.Fatalf("forced change without currentPassword: got %d, want 200", got)
 	}
 

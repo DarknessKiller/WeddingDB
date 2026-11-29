@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/mail"
 	"slices"
 	"strings"
 	"weddingdb/internal/models"
@@ -63,7 +62,8 @@ func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
 	body.Email = strings.ToLower(strings.TrimSpace(body.Email))
-	if _, err := mail.ParseAddress(body.Email); err != nil {
+	// Bare address only: a display-name form would be stored and never match at login.
+	if body.Email == "" || !services.ValidGuestEmail(body.Email) {
 		return nil, fuego.BadRequestError{Title: "Invalid email format"}
 	}
 	if err := services.ValidateAdminText(body.Name, body.Email); err != nil {
@@ -124,14 +124,18 @@ func (h *AdminHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 	}
 	if _, err := h.adminRepo.FindByID(ctx, id); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// A retry after a failed post-delete revoke lands here: finish the revoke.
+			if err := h.revokeUserTokens(ctx, id); err != nil {
+				return nil, err
+			}
 			return nil, fuego.NotFoundError{Title: "User not found"}
 		}
 		slog.ErrorContext(ctx, "load user failed", "user", id, "err", err)
 		return nil, fuego.InternalServerError{Title: "Failed to load user"}
 	}
-	// Revoke before deleting: once the row is gone, a failed revocation cannot be
-	// retried through this endpoint. A failed delete after the revoke only leaves
-	// the user logged out, and the admin can retry.
+	// Revoke before deleting so a failed delete leaves the user logged out and
+	// the admin can retry; the retry path above revokes again if the row is gone.
+	// The post-delete revoke below covers a login between the two calls.
 	if err := h.revokeUserTokens(ctx, id); err != nil {
 		return nil, err
 	}
@@ -139,6 +143,11 @@ func (h *AdminHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 		if errors.Is(err, repository.ErrLastAdmin) {
 			return nil, fuego.BadRequestError{Title: "Cannot delete the last admin"}
 		}
+		return nil, err
+	}
+	// Revoke again: a login between the first revoke and the delete minted a
+	// token at the bumped version, which would otherwise stay valid.
+	if err := h.revokeUserTokens(ctx, id); err != nil {
 		return nil, err
 	}
 	c.SetStatus(204)
@@ -205,6 +214,10 @@ func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequ
 	}
 	// Revoke again: a session scoped to the removed wedding between the first
 	// revoke and the write would otherwise survive until its next refresh.
+	// Only on removal: an unchanged save must not log the user out everywhere.
+	// A retry after this revoke failed sees no removal and skips it; the session
+	// raced in above then lives until its access token expires (15 min), since
+	// refresh re-checks the grant.
 	if removed {
 		if err := h.revokeUserTokens(ctx, admin.ID); err != nil {
 			return nil, err
@@ -270,6 +283,11 @@ func (h *AdminHandler) ResetPassword(c fuego.ContextWithBody[ResetPasswordReques
 	hash, err := bcrypt.GenerateFromPassword([]byte(body.Password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, fuego.InternalServerError{Title: "Failed to hash password"}
+	}
+	// Revoke before setting the flag: it lets change-password skip the
+	// current-password proof, so a pre-reset session must be dead first.
+	if err := h.revokeUserTokens(ctx, id); err != nil {
+		return nil, err
 	}
 	admin.Password = string(hash)
 	admin.ForcePasswordChange = true

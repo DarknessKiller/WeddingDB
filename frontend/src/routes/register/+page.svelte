@@ -6,7 +6,7 @@ import EyeOff from 'lucide-svelte/icons/eye-off';
 import UserPlus from 'lucide-svelte/icons/user-plus';
 import Mail from 'lucide-svelte/icons/mail';
   import PasswordRequirements from '#lib/components/ui/PasswordRequirements.svelte';
-  import { LIMITS, PASSWORD_PATTERN } from '#lib/utils/limits.ts';
+  import { LIMITS, PASSWORD_PATTERN, isValidPassword } from '#lib/utils/limits.ts';
 
   let name = $state('');
   let email = $state('');
@@ -20,7 +20,7 @@ import Mail from 'lucide-svelte/icons/mail';
   let canSubmit = $derived(
     name.length > 0 &&
     email.length > 0 &&
-    password.length >= 8 &&
+    isValidPassword(password) &&
     password === confirmPassword &&
     /[a-zA-Z]/.test(password) &&
     /\d/.test(password) &&
