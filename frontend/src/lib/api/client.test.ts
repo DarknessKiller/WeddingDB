@@ -61,6 +61,19 @@ describe('apiFetch refresh recovery', () => {
 		expect(location.href).toBe('');
 	});
 
+	it('sends the replaced access token on the refresh so the server can blacklist it', async () => {
+		fetchMock
+			.mockResolvedValueOnce(res({}, 401))
+			.mockResolvedValueOnce(res(REFRESH_OK))
+			.mockResolvedValueOnce(res({ data: [] }));
+
+		const { apiFetch } = await import('./client');
+		await apiFetch('/api/guests');
+
+		expect(fetchMock.mock.calls[1][0]).toContain('/api/auth/refresh');
+		expect((fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe('Bearer old-access');
+	});
+
 	it('retries after a forced-change refresh when already on the change-password page', async () => {
 		location.pathname = '/change-password';
 		fetchMock
@@ -134,6 +147,15 @@ describe('apiFetch refresh recovery', () => {
 		expect(isNetworkError(new Error('Failed to list guests: 500'))).toBe(false);
 		// A stalled request cut by the timeout must queue like a dropped one.
 		expect(isNetworkError(new DOMException('timed out', 'TimeoutError'))).toBe(true);
+	});
+
+	it('seeds the guest cache only on a network failure the caller allowed', async () => {
+		const { useCachedFallback } = await import('./client');
+		const timeout = new DOMException('timed out', 'TimeoutError');
+		expect(useCachedFallback(true, timeout)).toBe(true);
+		expect(useCachedFallback(false, timeout)).toBe(false);
+		// A 4xx is not offline: another session's cached guests must not show.
+		expect(useCachedFallback(true, new Error('Failed to list guests: 403'))).toBe(false);
 	});
 
 	it('passes a timeout signal so a stalled request rejects', async () => {

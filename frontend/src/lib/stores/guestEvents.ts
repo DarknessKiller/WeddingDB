@@ -1,5 +1,5 @@
 import { writable, get } from 'svelte/store';
-import { selectedGuest } from '#lib/stores/index.ts';
+import { selectedGuest, isDrawerOpen, drawerStartEditing, drawerCreateMode, addToast } from '#lib/stores/index.ts';
 import { connectSSE, disconnectSSE, type GuestEvent } from '#lib/api/sse.ts';
 import { weddingId } from '#lib/stores/weddingId.ts';
 import type { Guest } from '#lib/types/index.ts';
@@ -16,6 +16,10 @@ export const guestMap = writable<Map<string, Guest>>(new Map());
 // Table occupancy: tableId -> total pax seated.
 export const tableOccupancy = writable<Map<string, number>>(new Map());
 
+// Whether the current wedding's guest list has been seeded: pages show a loading
+// row instead of the empty state while the layout's async seed is still running.
+export const guestLoadState = writable<'loading' | 'ready' | 'error'>('loading');
+
 // The newest server timestamp seen per guest. Comparisons use this, not the
 // guest row: an offline optimistic patch stamps the local clock, and a fast
 // clock there must not make every later server event look stale.
@@ -27,6 +31,8 @@ const deleted = new Set<string>();
 const CACHE_PREFIX = 'offline_cache_';
 
 let initialized = false;
+// One toast per session: a full disk rejects every seed the same way.
+let warnedQuota = false;
 // Keyed by wedding: a slow fetch for wedding A must not open or close the
 // seeding window of the wedding the user switched to.
 // Counts reloads in flight: the window closes when the last one lands, so an
@@ -84,10 +90,13 @@ export function initializeSSE(onResync?: () => Promise<Guest[]>): (() => void) |
 	}
 
 	const client = connectSSE(wid);
-	const unsubscribeStatus = client.onStatus((status) => {
-		// The first connect too: events published between the list fetch and
-		// this subscription never reach the stream, only a fresh fetch has them.
-		if (status === 'connected' && resync) refreshGuests(resync, wid).catch(() => {});
+	const unsubscribeStatus = client.onStatus((status, reconnect) => {
+		if (status !== 'connected' || !resync) return;
+		// The first connect resyncs only while no seed has landed: events published
+		// between the list fetch and this subscription never reach the stream. Once
+		// seeded, that fetch would be a duplicate chain able to overwrite a good
+		// list with an error.
+		if (reconnect || !seededSeq.has(wid)) refreshGuests(resync, wid).catch(() => {});
 	});
 	const unsubscribe = client.onEvent((event: GuestEvent) => {
 		if (syncing.has(wid)) {
@@ -115,6 +124,8 @@ export function initializeSSE(onResync?: () => Promise<Guest[]>): (() => void) |
  * (e.g. the wedding layout's online/visibility sync).
  */
 export async function refreshGuests(fetchFn: () => Promise<Guest[]>, wid = get(weddingId)): Promise<Guest[]> {
+	// Retrying after a failed seed: show the spinner, not the stale error panel.
+	if (!seededSeq.has(wid)) guestLoadState.set('loading');
 	beginSync(wid);
 	const started = ++fetchSeq;
 	const startEpoch = epoch;
@@ -131,7 +142,12 @@ export async function refreshGuests(fetchFn: () => Promise<Guest[]>, wid = get(w
 		return guests;
 	} catch (e) {
 		// Abandon the window; replay anything that queued up meanwhile.
-		if (startEpoch === epoch) endSync(wid);
+		if (startEpoch === epoch) {
+			// A seeded list stays usable: a failed resync after a stream drop must
+			// not put an error banner over guests that are already on screen.
+			if (!seededSeq.has(wid)) guestLoadState.set('error');
+			endSync(wid);
+		}
 		throw e;
 	}
 }
@@ -150,6 +166,7 @@ export function seedGuests(guests: Guest[], wid = get(weddingId)) {
 		return;
 	}
 	guestList.set(guests);
+	guestLoadState.set('ready');
 	const map = new Map<string, Guest>();
 	serverUpdatedAt.clear();
 	// The delete tombstone survives a reseed: ids are final, and a slow PUT for a
@@ -163,7 +180,13 @@ export function seedGuests(guests: Guest[], wid = get(weddingId)) {
 	// cache for offline reads: server rows, so the next load replays the queue once
 	try {
 		if (wid) localStorage.setItem(CACHE_PREFIX + wid, JSON.stringify(serverRows.get(guests) ?? guests));
-	} catch {}
+	} catch {
+		// No storage at all (SSR) is not a full disk; a full disk costs the offline copy only.
+		if (typeof localStorage !== 'undefined' && !warnedQuota) {
+			warnedQuota = true;
+			addToast('Offline copy not saved (device storage full)', 'error');
+		}
+	}
 	if (syncing.has(wid)) endSync(wid);
 }
 
@@ -190,6 +213,7 @@ export function clearGuestStores() {
 	guestList.set([]);
 	guestMap.set(new Map());
 	tableOccupancy.set(new Map());
+	guestLoadState.set('loading');
 	selectedGuest.set(null);
 }
 
@@ -209,7 +233,14 @@ export function clearGuestCaches() {
 	} catch {}
 }
 
+/** One wedding's cached guest list. Deleting a wedding must not cost the others theirs. */
+export function clearGuestCache(wid: string) {
+	try { localStorage.removeItem(cacheKey(wid)); } catch {}
+}
+
 function handleGuestEvent(event: GuestEvent) {
+	// Another wedding's stream (kiosk tab, slow switch): its rows must not land here.
+	if (event.weddingId && event.weddingId !== get(weddingId)) return;
 	const { type, guest: guestData } = event;
 	if (!guestData) return;
 	const incoming = toGuest(guestData);
@@ -349,6 +380,14 @@ export function upsertGuest(guest: Guest) {
 /** `confirmed`: the server deleted it, so a late response must not restore it. */
 export function removeGuest(id: string, confirmed = false) {
 	if (confirmed) deleted.add(id);
+	// A guest deleted on another device must not stay in the open drawer: Save,
+	// Check In and Unassign on it would answer 404.
+	if (get(selectedGuest)?.id === id) {
+		selectedGuest.set(null);
+		isDrawerOpen.set(false);
+		drawerStartEditing.set(false);
+		drawerCreateMode.set(false);
+	}
 	const previous = get(guestMap).get(id);
 	if (!previous) return;
 	guestList.update((list) => {

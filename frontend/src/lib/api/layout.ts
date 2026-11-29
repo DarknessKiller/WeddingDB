@@ -29,7 +29,7 @@ export async function saveLayout(wid: string, data: SaveLayoutPayload): Promise<
 			id: id.startsWith('new-') ? '' : id,
 			type, x, y, degree, width, height, name,
 			color: color || '', textColor: textColor || '', strokeColor: strokeColor || '',
-			opacity: opacity > 0 ? opacity : 1, zIndex
+			opacity: Number.isFinite(opacity) && opacity >= 0 && opacity <= 1 ? opacity : 1, zIndex
 		}))
 	};
 	const res = await apiFetch(`/api/weddings/${wid}/layout`, {

@@ -18,7 +18,10 @@ import Map from 'lucide-svelte/icons/map';
   import { listTables, createTable, updateTable, deleteTable, getOccupancy } from '#lib/api/tables.ts';
   import { weddingTables } from '#lib/stores/index.ts';
   import { getLayout, saveLayout } from '#lib/api/layout.ts';
+  import { isNetworkError } from '#lib/api/client.ts';
   import { defaultSlot } from '#lib/utils/layout.ts';
+  import { LIMITS } from '#lib/utils/limits.ts';
+  import { tableName } from '#lib/utils/tableName.ts';
   import { page } from '$app/state';
   import type { BanquetTable, TableOccupancy, HallElement, HallLayoutData } from '#lib/types/index.ts';
 
@@ -62,6 +65,8 @@ import Map from 'lucide-svelte/icons/map';
 
   // Context menu
   let contextMenu = $state<{ x: number; y: number; table: BanquetTable } | null>(null);
+  let contextMenuEl = $state<HTMLElement>();
+  let menuReturnFocus: HTMLElement | null = null;
   const menuWidth = 180;
   const menuHeight = 120;
 
@@ -87,10 +92,14 @@ import Map from 'lucide-svelte/icons/map';
 
   let prevGuestDrawerOpen = $state(false);
   let prevTableDrawerOpen = $state(false);
+  // Only a save makes the loaded layout/occupancy stale; a plain open/close did not.
+  let drawerSaved = $state(false);
   $effect(() => {
     const guestOpen = $isDrawerOpen;
     const tableOpen = showDrawer;
-    if ((prevGuestDrawerOpen && !guestOpen) || (prevTableDrawerOpen && !tableOpen)) {
+    const tableSaved = drawerSaved;
+    if ((prevGuestDrawerOpen && !guestOpen) || (prevTableDrawerOpen && !tableOpen && tableSaved)) {
+      drawerSaved = false;
       loadData().catch((e: any) => addToast(e.message ?? 'Failed to reload tables', 'error'));
     }
     prevGuestDrawerOpen = guestOpen;
@@ -135,6 +144,10 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   function openCreate() {
+    if (tables.length >= LIMITS.maxLayoutTables) {
+      addToast(`Table limit reached (max ${LIMITS.maxLayoutTables})`, 'error');
+      return;
+    }
     editingTable = null;
     formName = '';
     formCapacity = 10;
@@ -143,14 +156,14 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   function openEdit(table: BanquetTable) {
+    contextMenu = null;
     editingTable = table;
     formName = table.name;
     formCapacity = table.capacity;
     formVip = table.isVip;
     showDrawer = true;
-    contextMenu = null;
-    // Occupancy may have changed from another tab/device: refresh the floor.
-    loadData().catch((e: any) => addToast(e.message ?? 'Failed to refresh occupancy', 'error'));
+    // Best-effort floor refresh; the save reads fresh coordinates itself.
+    loadData().catch(() => {});
   }
 
   function closeDrawer() {
@@ -161,9 +174,25 @@ import Map from 'lucide-svelte/icons/map';
   async function handleSave() {
     saving = true;
     // The drawer may close (nulling editingTable) while the request is in flight.
-    // Use the freshest row: a layout move elsewhere must not be reverted by stale x/y/degree.
-    const target = editingTable && (tables.find(t => t.id === editingTable!.id) ?? editingTable);
+    const id = editingTable?.id;
     try {
+      let target: BanquetTable | null = null;
+      if (id) {
+        // Another device may have moved the table: read before writing so the save
+        // cannot put stale x/y/degree over it.
+        try {
+          await loadData();
+        } catch {
+          addToast('Could not refresh the table; save cancelled. Retry.', 'error');
+          return;
+        }
+        target = tables.find(t => t.id === id) ?? null;
+        if (!target) {
+          addToast('Table no longer exists', 'error');
+          closeDrawer();
+          return;
+        }
+      }
       const pos = defaultSlot(tables);
       const data: TableCreateData = {
         name: formName || `Table ${(tables ?? []).length + 1}`,
@@ -175,7 +204,7 @@ import Map from 'lucide-svelte/icons/map';
       };
       if (target) {
         const updated = await updateTable(wid, target.id, data);
-        tables = tables.map(t => t.id === target.id ? updated : t);
+        tables = tables.map(t => t.id === updated.id ? updated : t);
         publishTables();
         addToast('Table updated', 'success');
       } else {
@@ -184,9 +213,10 @@ import Map from 'lucide-svelte/icons/map';
         publishTables();
         addToast('Table created', 'success');
       }
+      drawerSaved = true;
       closeDrawer();
     } catch (e: any) {
-      addToast(e.message ?? 'Save failed', 'error');
+      addToast(isNetworkError(e) ? 'Tables need a connection to save' : (e.message ?? 'Save failed'), 'error');
     } finally {
       saving = false;
     }
@@ -219,8 +249,42 @@ import Map from 'lucide-svelte/icons/map';
 
   function handleCtx(e: MouseEvent, table: BanquetTable) {
     e.preventDefault();
-    contextMenu = { x: e.clientX, y: e.clientY, table };
+    menuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    let { clientX: x, clientY: y } = e;
+    // Keyboard activation (Enter/Space on the trigger) reports (0,0): anchor
+    // the menu to the trigger instead of the top-left corner.
+    if (x === 0 && y === 0 && e.currentTarget instanceof Element) {
+      const r = e.currentTarget.getBoundingClientRect();
+      x = r.left;
+      y = r.bottom;
+    }
+    contextMenu = { x, y, table };
   }
+
+  function menuKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') { e.stopPropagation(); contextMenu = null; }
+    // Tab leaves the menu entirely instead of walking behind the overlay.
+    else if (e.key === 'Tab') contextMenu = null;
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const items = [...(contextMenuEl?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
+      if (!items.length) return;
+      const i = items.indexOf(document.activeElement as HTMLElement);
+      const next = e.key === 'ArrowDown' ? (i + 1) % items.length : (i <= 0 ? items.length - 1 : i - 1);
+      items[next]?.focus();
+    }
+  }
+
+  // Keyboard path: focus the first item on open, restore the trigger on close
+  // unless a dialog (drawer/confirm) took over focus.
+  $effect(() => {
+    if (contextMenu) {
+      contextMenuEl?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    } else if (menuReturnFocus) {
+      if (!document.querySelector('[role="dialog"]')) menuReturnFocus.focus();
+      menuReturnFocus = null;
+    }
+  });
 
   function getMenuStyle(x: number, y: number): string {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
@@ -366,7 +430,7 @@ import Map from 'lucide-svelte/icons/map';
           {#if !editMode}
             <button
               onclick={(e) => { e.stopPropagation(); handleCtx(e, table); }}
-              class="absolute top-2 right-2 p-1.5 rounded-lg opacity-0 group-hover:opacity-100 hover:bg-gray-100 transition-all"
+              class="absolute top-2 right-2 p-1.5 rounded-lg opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 hover:bg-gray-100 transition-all"
               aria-label="Table options"
             >
               <MoreVertical class="w-4 h-4 text-gray-500" />
@@ -391,12 +455,12 @@ import Map from 'lucide-svelte/icons/map';
               <text x="28" y="28" text-anchor="middle" dominant-baseline="central"
                 class="font-bold text-gray-800 group-hover:text-red transition-colors"
                 font-size="15"
-              >{table.name || table.id}</text>
+              >{tableName(table.id, tables, 'Unnamed table')}</text>
             </svg>
           </div>
 
           <div class="text-center">
-            <div class="font-semibold text-xs sm:text-sm text-gray-800">{table.name || `Table ${table.id}`}</div>
+            <div class="font-semibold text-xs sm:text-sm text-gray-800">{tableName(table.id, tables, 'Unnamed table')}</div>
             <div class="text-xs sm:text-xs text-gray-500">{occ.occupied}/{table.capacity} seats</div>
           </div>
 
@@ -417,14 +481,14 @@ import Map from 'lucide-svelte/icons/map';
   <div class="fixed inset-0 z-[599]" onclick={() => contextMenu = null} role="presentation"></div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div onclick={(e) => e.stopPropagation()}
+  <div bind:this={contextMenuEl} role="menu" aria-label="Table actions" tabindex="-1" onclick={(e) => e.stopPropagation()}
     class="fixed z-[600] bg-white/95 backdrop-blur-xl border border-black/[0.06] rounded-xl shadow-xl py-1.5 min-w-[180px]"
-    style={getMenuStyle(contextMenu.x, contextMenu.y)}>
-    <button class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => openEdit(contextMenu!.table)}>
+    style={getMenuStyle(contextMenu.x, contextMenu.y)} onkeydown={menuKeydown}>
+    <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => openEdit(contextMenu!.table)}>
       <Pencil class="w-4 h-4" /> Edit
     </button>
     <hr class="my-1 border-gray-100" />
-    <button class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-red hover:bg-red-50" onclick={() => requestDelete(contextMenu!.table)}>
+    <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-red hover:bg-red-50" onclick={() => requestDelete(contextMenu!.table)}>
       <Trash2 class="w-4 h-4" /> Delete
     </button>
   </div>

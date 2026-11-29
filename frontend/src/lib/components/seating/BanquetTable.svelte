@@ -108,10 +108,10 @@
   }
 
   function seatTextColor(guest: Guest | null): string {
-    if (!guest) return dark ? '#6B7280' : '#9CA3AF';
-    if (guest.checkedIn) return dark ? '#34D399' : '#059669';
-    if (guest.isVip) return dark ? '#FCD34D' : '#B8941F';
-    return dark ? '#F87171' : '#A11217';
+    if (!guest) return dark ? '#D1D5DB' : '#4B5563';
+    if (guest.checkedIn) return dark ? '#34D399' : '#047857';
+    if (guest.isVip) return dark ? '#FCD34D' : '#6B5200';
+    return dark ? '#FCA5A5' : '#A11217';
   }
 
   const ringColor = $derived(
@@ -169,7 +169,7 @@
 
     <!-- Table name -->
     <KText
-      text={table.name || table.id}
+      text={table.name || 'Table'}
       fontSize={16}
       fontStyle="bold"
       fill={dark ? '#E5E7EB' : '#1F2937'}

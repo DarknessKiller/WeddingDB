@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { changedTables, rebaseTables, rebaseElements, defaultSlot, reorderElements, clampHallSize, clampElementSize, HALL_MIN, HALL_MAX, ELEMENT_MIN, ELEMENT_MAX } from './layout';
+import { changedTables, rebaseTables, rebaseElements, defaultSlot, reorderElements, clampHallSize, clampElementSize, shouldBlockHallNavigation, HALL_MIN, HALL_MAX, ELEMENT_MIN, ELEMENT_MAX } from './layout';
 import type { BanquetTable, HallElement } from '#lib/types/index.ts';
 
 const t = (x: number, y: number): BanquetTable => ({
@@ -11,25 +11,71 @@ const el = (id: string, zIndex: number): HallElement => ({
 	name: '', color: '', textColor: '', strokeColor: '', opacity: 1, zIndex
 });
 
+describe('shouldBlockHallNavigation', () => {
+	const nav = { shallow: false, type: 'goto', to: { url: { href: '/w1/tables' } } };
+
+	it('lets a clean editor leave', () => {
+		expect(shouldBlockHallNavigation(nav, false, false)).toBe(false);
+	});
+	it('blocks a dirty editor', () => {
+		expect(shouldBlockHallNavigation(nav, true, false)).toBe(true);
+	});
+	it('lets the confirmed action through', () => {
+		expect(shouldBlockHallNavigation(nav, true, true)).toBe(false);
+	});
+	it('never blocks a shallow goto that keeps the editor mounted', () => {
+		expect(shouldBlockHallNavigation({ ...nav, shallow: true }, true, false)).toBe(false);
+	});
+	it('does not block without a target', () => {
+		expect(shouldBlockHallNavigation(null, true, false)).toBe(false);
+		expect(shouldBlockHallNavigation({ shallow: false, type: 'goto', to: { url: {} } }, true, false)).toBe(false);
+	});
+});
+
 describe('defaultSlot', () => {
+	const firstY = 5 + 90 / 20;
 	it('returns first slot when empty', () => {
 		const slot = defaultSlot([]);
 		expect(slot.x).toBeCloseTo(100 / 6, 5);
-		expect(slot.y).toBeCloseTo(15, 5);
+		expect(slot.y).toBeCloseTo(firstY, 5);
 	});
 	it('advances along the row', () => {
-		const slot = defaultSlot([t(100 / 6, 15)]);
+		const slot = defaultSlot([t(100 / 6, firstY)]);
 		expect(slot.x).toBeCloseTo((100 / 6) * 2, 5);
-		expect(slot.y).toBeCloseTo(15, 5);
+		expect(slot.y).toBeCloseTo(firstY, 5);
 	});
 	it('wraps to next row after 5 columns', () => {
 		const tables = [
-			t(100 / 6, 15), t((100 / 6) * 2, 15), t((100 / 6) * 3, 15),
-			t((100 / 6) * 4, 15), t((100 / 6) * 5, 15)
+			t(100 / 6, firstY), t((100 / 6) * 2, firstY), t((100 / 6) * 3, firstY),
+			t((100 / 6) * 4, firstY), t((100 / 6) * 5, firstY)
 		];
 		const slot = defaultSlot(tables);
 		expect(slot.x).toBeCloseTo(100 / 6, 5);
-		expect(slot.y).toBeCloseTo(30, 5);
+		expect(slot.y).toBeCloseTo(5 + (90 / 20) * 2, 5);
+	});
+	it('keeps all 100 default slots inside 0–100 and distinct', () => {
+		const tables: BanquetTable[] = [];
+		for (let i = 0; i < 100; i++) {
+			const slot = defaultSlot(tables);
+			expect(slot.x).toBeGreaterThanOrEqual(0);
+			expect(slot.x).toBeLessThanOrEqual(100);
+			expect(slot.y).toBeGreaterThanOrEqual(0);
+			expect(slot.y).toBeLessThanOrEqual(100);
+			expect(tables.some((p) => Math.round(p.x) === Math.round(slot.x) && Math.round(p.y) === Math.round(slot.y))).toBe(false);
+			tables.push(t(slot.x, slot.y));
+		}
+	});
+	it('stays inside 0–100 past 30 tables, where the old grid left the allowed range', () => {
+		const tables: BanquetTable[] = [];
+		for (let i = 0; i < 30; i++) {
+			const slot = defaultSlot(tables);
+			tables.push(t(slot.x, slot.y));
+		}
+		const slot = defaultSlot(tables);
+		expect(slot.x).toBeGreaterThanOrEqual(0);
+		expect(slot.x).toBeLessThanOrEqual(100);
+		expect(slot.y).toBeGreaterThanOrEqual(0);
+		expect(slot.y).toBeLessThanOrEqual(100);
 	});
 });
 

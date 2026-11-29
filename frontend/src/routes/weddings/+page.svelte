@@ -2,7 +2,8 @@
   import { onMount, onDestroy } from 'svelte';
   import { goto } from '$app/navigation';
   import { addToast, getAuth, setAuth } from '#lib/stores/index.ts';
-  import { clearGuestCaches } from '#lib/stores/guestEvents.ts';
+  import { clearGuestCache } from '#lib/stores/guestEvents.ts';
+  import { removeQueue, removeKioskCache } from '#lib/offline/queue.ts';
   import { weddingId, setWeddingId } from '#lib/stores/weddingId.ts';
   import { listWeddings, createWedding, updateWedding, deleteWedding, type Wedding } from '#lib/api/weddings.ts';
   import Plus from 'lucide-svelte/icons/plus';
@@ -10,6 +11,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
 import Trash2 from 'lucide-svelte/icons/trash-2';
 import X from 'lucide-svelte/icons/x';
 import Calendar from 'lucide-svelte/icons/calendar';
+import AlertCircle from 'lucide-svelte/icons/alert-circle';
 import Check from 'lucide-svelte/icons/check';
 import ChevronRight from 'lucide-svelte/icons/chevron-right';
   import dayjs from 'dayjs';
@@ -19,6 +21,8 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
 
   let weddings = $state<Wedding[]>([]);
   let loading = $state(true);
+  // A failed list request must not offer "Create Wedding" as if the list were empty.
+  let loadError = $state('');
   let selecting = $state<string | null>(null);
   let auth = $state<ReturnType<typeof getAuth> | null>(null);
   let currentWeddingId = $state('');
@@ -46,9 +50,13 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
 
   async function loadWeddings() {
     loading = true;
-    try { weddings = await listWeddings(); }
-    catch (e: any) { addToast(e.message ?? 'Failed to load weddings', 'error'); }
-    finally { loading = false; }
+    try {
+      weddings = await listWeddings();
+      loadError = '';
+    } catch (e: any) {
+      loadError = e.message ?? 'Failed to load weddings';
+      addToast(loadError, 'error');
+    } finally { loading = false; }
   }
 
   async function selectWedding(w: Wedding) {
@@ -122,7 +130,11 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
       await deleteWedding(w.id);
       weddings = weddings.filter(x => x.id !== w.id);
       // The remembered wedding is gone: reopening it would 404 every load.
-      if (w.id === currentWeddingId) { setWeddingId(''); clearGuestCaches(); }
+      // Only this wedding's cache and queue go: other weddings on this device keep theirs.
+      clearGuestCache(w.id);
+      removeQueue(w.id);
+      removeKioskCache(w.id);
+      if (w.id === currentWeddingId) setWeddingId('');
       addToast(`${w.name} deleted`, 'info');
     } catch (e: any) { addToast(e.message ?? 'Delete failed', 'error'); }
   }
@@ -147,6 +159,16 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
           {#each Array(3) as _}
             <div class="h-14 bg-gray-50 rounded-xl animate-pulse"></div>
           {/each}
+        </div>
+      {:else if loadError}
+        <div class="text-center py-4">
+          <AlertCircle class="w-10 h-10 text-red mx-auto mb-3" />
+          <p class="text-sm font-medium text-red mb-1">Failed to load weddings</p>
+          <p class="text-sm text-gray-500 mb-4">{loadError}</p>
+          <button onclick={() => loadWeddings()}
+            class="w-full px-4 py-2.5 bg-deep-red text-white rounded-xl text-sm font-semibold hover:bg-deep-red/90 transition-colors">
+            Retry
+          </button>
         </div>
       {:else if weddings.length === 0 && auth?.role === 'admin'}
         <div class="text-center py-4">

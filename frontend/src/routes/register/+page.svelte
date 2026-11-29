@@ -73,7 +73,7 @@ import Mail from 'lucide-svelte/icons/mail';
 
       <div class="form-field">
         <label for="email" class="form-label">Email</label>
-        <input id="email" type="email" bind:value={email} required maxlength={LIMITS.email} class="form-input" placeholder="you@example.com" />
+        <input id="email" type="email" bind:value={email} required maxlength={LIMITS.email} autocomplete="username" class="form-input" placeholder="you@example.com" />
       </div>
 
       <div class="form-field">
@@ -86,6 +86,7 @@ import Mail from 'lucide-svelte/icons/mail';
             required
             minlength="8"
             maxlength={LIMITS.password}
+            autocomplete="new-password"
             pattern={PASSWORD_PATTERN}
             class="form-input password-input"
             placeholder="Min 8 characters"
@@ -106,6 +107,7 @@ import Mail from 'lucide-svelte/icons/mail';
           required
           minlength="8"
           maxlength={LIMITS.password}
+          autocomplete="new-password"
           pattern={PASSWORD_PATTERN}
           class="form-input"
           class:input-error={passwordMismatch}

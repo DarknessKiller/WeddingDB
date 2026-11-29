@@ -41,7 +41,11 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
     if (res.status !== 401) return res;
     const r = await fetch('/api/auth/refresh', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      // The backend blacklists the replaced access token's jti only off this header.
+      headers: {
+        'Content-Type': 'application/json',
+        ...(loginAccessToken ? { Authorization: `Bearer ${loginAccessToken}` } : {})
+      },
       body: JSON.stringify({ refreshToken: loginRefreshToken })
     });
     if (r.ok) {
@@ -175,6 +179,7 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
           <input
             id="email"
             type="email"
+            autocomplete="username"
             bind:value={email}
             required
             maxlength={LIMITS.email}
@@ -189,6 +194,7 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
             <input
               id="password"
               type={showPassword ? 'text' : 'password'}
+              autocomplete="current-password"
               bind:value={password}
               required
               maxlength={LIMITS.password}

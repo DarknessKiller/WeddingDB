@@ -5,7 +5,10 @@ import type { GuestResponse } from '#lib/api/guests.ts';
 import { toGuest } from '#lib/utils/guestTransform.ts';
 
 vi.mock('#lib/stores/index.ts', () => ({
-	selectedGuest: { get: () => null, set: vi.fn(), update: vi.fn(), subscribe: vi.fn(() => vi.fn()) }
+	selectedGuest: { get: () => null, set: vi.fn(), update: vi.fn(), subscribe: vi.fn(() => vi.fn()) },
+	isDrawerOpen: { set: vi.fn() },
+	drawerStartEditing: { set: vi.fn() },
+	drawerCreateMode: { set: vi.fn() }
 }));
 vi.mock('#lib/api/sse.ts', () => ({
 	connectSSE: () => ({ onEvent: () => () => {}, onStatus: () => () => {} }),

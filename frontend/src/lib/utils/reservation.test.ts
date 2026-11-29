@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { reservationSchema } from './reservation';
 import { LIMITS } from './limits';
-import { seatSelectionError, closestEmptySeats, seatOccupant } from './reservation.ts';
+import { seatSelectionError, closestEmptySeats, seatOccupant, tableHeadcount, reservationDirty } from './reservation.ts';
 
 const base = { name: 'Alice', pax: 1, rsvp: 'pending' as const };
 
@@ -48,6 +48,35 @@ describe('closestEmptySeats', () => {
 	it('returns nothing when the party does not fit', () => {
 		expect(closestEmptySeats(3, new Set([1, 3]), 2)).toEqual([]);
 	});
+
+	it('returns nothing when the unseated headcount leaves no room for the party', () => {
+		// Capacity 10, 6 pax on the table with no seat: seats look free but the server says full.
+		expect(closestEmptySeats(10, new Set(), 5, 6)).toEqual([]);
+		expect(closestEmptySeats(10, new Set(), 4, 6)).toEqual([1, 2, 3, 4]);
+	});
+	it('treats a headcount that exactly fills the table as full', () => {
+		expect(closestEmptySeats(4, new Set([1]), 3, 2)).toEqual([]);
+		expect(closestEmptySeats(4, new Set([1]), 3, 1)).toEqual([2, 3, 4]);
+	});
+});
+
+describe('tableHeadcount', () => {
+	const guests = [
+		{ tableId: 't1', seatNumber: 1, pax: 2 },
+		{ tableId: 't1', seatNumber: null, pax: 4 },
+		{ tableId: null, seatNumber: null, pax: 3 },
+		{ tableId: 't2', seatNumber: 1, pax: 1 },
+	];
+
+	it('counts seated and unseated pax on the table only', () => {
+		expect(tableHeadcount(guests, 't1')).toBe(6);
+		expect(tableHeadcount(guests, 't2')).toBe(1);
+		expect(tableHeadcount(guests, 'missing')).toBe(0);
+	});
+
+	it('lets the caller drop the guest being moved', () => {
+		expect(tableHeadcount(guests.filter(g => g.pax !== 2), 't1')).toBe(4);
+	});
 });
 
 describe('seatOccupant', () => {
@@ -65,6 +94,65 @@ describe('seatOccupant', () => {
 		expect(seatOccupant(guests, 't1', 3)).toBeUndefined();
 		expect(seatOccupant(guests, 't1', 7)).toBeUndefined();
 		expect(seatOccupant(guests, 't2', 5)).toBeUndefined();
+	});
+});
+
+describe('guestFormSchema angbao', () => {
+	it('accepts the numeric string the drawer loads a saved angbao into', async () => {
+		const { guestFormSchema } = await import('./reservation.ts');
+		const ok = guestFormSchema.safeParse({ name: 'A', pax: 1, angbaoAmt: '50' });
+		expect(ok.success).toBe(true);
+		expect(ok.data?.angbaoAmt).toBe(50);
+	});
+
+	it('keeps the integer and range checks on that string', async () => {
+		const { guestFormSchema } = await import('./reservation.ts');
+		for (const angbaoAmt of ['1.5', '-1', 'abc', String(LIMITS.angbaoAmt + 1)]) {
+			expect(guestFormSchema.safeParse({ name: 'A', pax: 1, angbaoAmt }).success, angbaoAmt).toBe(false);
+		}
+	});
+
+	it('leaves an empty field empty rather than coercing it to 0', async () => {
+		const { guestFormSchema } = await import('./reservation.ts');
+		const ok = guestFormSchema.safeParse({ name: 'A', pax: 1, angbaoAmt: '' });
+		expect(ok.success).toBe(true);
+		expect(ok.data?.angbaoAmt).toBeUndefined();
+	});
+
+	it('treats a whitespace-only field as no angbao, not RM0', async () => {
+		const { guestFormSchema } = await import('./reservation.ts');
+		const ok = guestFormSchema.safeParse({ name: 'A', pax: 1, angbaoAmt: '  ' });
+		expect(ok.success).toBe(true);
+		expect(ok.data?.angbaoAmt).toBeUndefined();
+	});
+
+	it('keeps a literal zero, a null and a missing field valid', async () => {
+		const { guestFormSchema } = await import('./reservation.ts');
+		const zero = guestFormSchema.safeParse({ name: 'A', pax: 1, angbaoAmt: '0' });
+		expect(zero.success).toBe(true);
+		expect(zero.data?.angbaoAmt).toBe(0);
+		expect(guestFormSchema.safeParse({ name: 'A', pax: 1, angbaoAmt: null }).success).toBe(true);
+		expect(guestFormSchema.safeParse({ name: 'A', pax: 1 }).success).toBe(true);
+		expect(guestFormSchema.safeParse({ name: 'A', pax: 1, angbaoAmt: 'abc' }).success).toBe(false);
+	});
+});
+
+describe('reservationDirty', () => {
+	const initial = { name: '', email: '', pax: 1, rsvp: 'pending' as const, tableId: null, seatNumbers: [], dietary: [], notes: '', isVip: false };
+
+	it('is clean when nothing changed', () => {
+		expect(reservationDirty({ ...initial }, initial)).toBe(false);
+	});
+
+	it('is dirty after one field changes', () => {
+		expect(reservationDirty({ ...initial, name: 'Alice' }, initial)).toBe(true);
+		expect(reservationDirty({ ...initial, tableId: 't1', seatNumbers: [2] }, initial)).toBe(true);
+	});
+
+	it('is clean again when a value is reverted', () => {
+		const form = { ...initial, name: 'Alice' };
+		form.name = '';
+		expect(reservationDirty(form, initial)).toBe(false);
 	});
 });
 

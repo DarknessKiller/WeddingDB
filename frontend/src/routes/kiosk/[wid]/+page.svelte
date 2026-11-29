@@ -1,12 +1,13 @@
 <script lang="ts">
   import HallMap from '#lib/components/seating/HallMap.svelte';
-  import { publicListGuests } from '#lib/api/public.ts';
+  import { publicListGuests, isKioskRefusal } from '#lib/api/public.ts';
   import { getPublicLayout } from '#lib/api/layout.ts';
-  import { withTimeout } from '#lib/api/client.ts';
+  import { withTimeout, useCachedFallback } from '#lib/api/client.ts';
   import { cacheGuests, loadCachedGuests } from '#lib/offline/queue.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
   import { cn, getInitials } from '#lib/utils/index.ts';
   import { formatSeatRange, formatPartySize } from '#lib/utils/seat.ts';
+  import { tableName } from '#lib/utils/tableName.ts';
   import Maximize from 'lucide-svelte/icons/maximize';
 import Minimize from 'lucide-svelte/icons/minimize';
 import Monitor from 'lucide-svelte/icons/monitor';
@@ -61,13 +62,12 @@ import X from 'lucide-svelte/icons/x';
   let hallHeight = $state(1000);
   let selectedGuest = $state<Guest | null>(null);
   let isFullscreen = $state(false);
-  let currentTime = $state(new Date());
-  let timer: ReturnType<typeof setInterval>;
   // AbortController tied to the page lifecycle: aborted on destroy so slow
   // responses (e.g. network handoff) cannot stack after navigation/refresh.
   let pageAbort = new AbortController();
 
-  // Guest list polling: kiosks run for hours, so re-fetch every 60s.
+  // Guest list polling: kiosks run for hours, so re-fetch every 15s. A seat
+  // assigned after the last poll must not read as unseated for long.
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let guestsInFlight = false;
   // Token identifying the newest loadGuests call. A superseded call (retry
@@ -76,7 +76,9 @@ import X from 'lucide-svelte/icons/x';
   async function loadGuests(signal?: AbortSignal) {
     if (guestsInFlight) return; // skip while a fetch is still in flight
     guestsInFlight = true;
-    guestsLoading = true;
+    // Only the first load (or one after a failure with no cached list) shows
+    // the loading copy; a 15s poll must not replace a no-match result.
+    guestsLoading = !guestsLoaded;
     const req = ++guestsRequest;
     const wid = page.params.wid ?? '';
     try {
@@ -86,20 +88,50 @@ import X from 'lucide-svelte/icons/x';
       showingCachedGuests = false;
       guestsLoaded = true;
       guestsError = false;
+      reconcileSelectedGuest();
     } catch (e) {
       if (signal?.aborted || req !== guestsRequest) return; // cancelled; not a load failure
       guestsError = true;
+      // A refusal (rights removed, deleted wedding) means the kiosk must stop
+      // showing this guest list at all — cached names included.
+      if (isKioskRefusal(e)) {
+        allGuests = [];
+        selectedGuest = null;
+        guestsLoaded = false;
+        showingCachedGuests = false;
+        return;
+      }
       showingCachedGuests = guestsLoaded;
-      if (!allGuests.length) {
+      // Only a network failure may fall back to cache. A 403 (rights removed),
+      // 404 or 410 is a server refusal, not offline: showing cached names would
+      // keep rendering a wedding the server just denied.
+      if (!allGuests.length && useCachedFallback(true, e)) {
         const cached = loadCachedGuests<Guest>(wid);
         if (cached?.length) {
           allGuests = cached;
           showingCachedGuests = true;
+          reconcileSelectedGuest();
         }
       }
     } finally {
       if (req === guestsRequest) { guestsInFlight = false; guestsLoading = false; }
     }
+  }
+
+  // A poll can move or delete the selected guest; keep the sheet on current data.
+  function reconcileSelectedGuest() {
+    const current = selectedGuest;
+    if (!current) return;
+    const fresh = allGuests.find(g => g.id === current.id);
+    if (fresh) {
+      selectedGuest = fresh;
+      return;
+    }
+    // Vanished from the list: drop back to search without stealing focus.
+    selectedGuest = null;
+    query = '';
+    sheetCollapsed = false;
+    sheetY = 0;
   }
 
   // Refetched with the guest poll so a settings change reaches the kiosk
@@ -135,7 +167,10 @@ import X from 'lucide-svelte/icons/x';
   }
 
   function onKioskVisible() {
-    if (document.visibilityState === 'visible') loadKioskConfig();
+    if (document.visibilityState !== 'visible') return;
+    // A hidden or throttled tab missed polls: refresh guests as well as config.
+    loadKioskConfig();
+    loadGuests(pageAbort.signal);
   }
 
   // Kiosk customization
@@ -181,14 +216,18 @@ import X from 'lucide-svelte/icons/x';
   });
 
   let selectedTable = $derived(selectedGuest?.tableId ? tables.find(t => t.id === selectedGuest!.tableId) ?? null : null);
-  let selectedTableName = $derived(selectedTable?.name ?? selectedGuest?.tableId ?? '—');
+  // A table created after the last layout poll has no name yet: blank, never its id.
+  let selectedTableName = $derived(selectedTable?.name.trim() ?? '');
   let hasValidTable = $derived(selectedGuest?.tableId != null && selectedTable !== null);
+  // Seated, but the loaded layout does not hold that table yet: unknown, not unseated.
+  let seatTableMissing = $derived(selectedGuest?.tableId != null && selectedTable === null);
   // "Table " prefix for the badge, skipped when the name already carries it.
-  let selectedTableLabel = $derived(
-    /^table\b/i.test(selectedTableName.trim()) ? selectedTableName : `Table ${selectedTableName}`
-  );
+  function withTablePrefix(name: string) {
+    return /^table\b/i.test(name) ? name : `Table ${name}`;
+  }
+  let selectedTableLabel = $derived(selectedTableName ? withTablePrefix(selectedTableName) : 'Table');
   // The card header already prints "TABLE", so the value drops the word.
-  let selectedTableValue = $derived(selectedTableName.replace(/^table\s+/i, ''));
+  let selectedTableValue = $derived(selectedTableName.replace(/^table\s+/i, '') || 'your table');
 
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   function armIdleReset() {
@@ -199,6 +238,8 @@ import X from 'lucide-svelte/icons/x';
   function onKioskActivity() { armIdleReset(); }
   function clearSearch() { query = ''; }
 
+  function onFullscreenChange() { isFullscreen = !!document.fullscreenElement; }
+
   onMount(() => {
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
     prefersReducedMotion = mq.matches;
@@ -207,19 +248,18 @@ import X from 'lucide-svelte/icons/x';
 
     const wid = page.params.wid ?? '';
     if (wid) setWeddingId(wid);
-    // formatTime renders minute granularity, so ticking once per minute is enough.
-    timer = setInterval(() => currentTime = new Date(), 60_000);
     loadGuests(pageAbort.signal);
-    pollTimer = setInterval(() => { loadGuests(pageAbort.signal); loadKioskConfig(); loadLayout(); }, 60_000);
+    pollTimer = setInterval(() => { loadGuests(pageAbort.signal); loadKioskConfig(); loadLayout(); }, 15_000);
     loadLayout();
     loadKioskConfig();
     document.addEventListener('pointerdown', onKioskActivity, { passive: true });
     document.addEventListener('keydown', onKioskActivity);
     document.addEventListener('visibilitychange', onKioskVisible);
+    // Escape or a browser gesture can leave fullscreen without the button.
+    document.addEventListener('fullscreenchange', onFullscreenChange);
   });
 
   onDestroy(() => {
-    clearInterval(timer);
     if (pollTimer) clearInterval(pollTimer);
     document.removeEventListener('pointerdown', onKioskActivity);
     document.removeEventListener('keydown', onKioskActivity);
@@ -228,6 +268,7 @@ import X from 'lucide-svelte/icons/x';
     pageAbort.abort(); // cancel any in-flight initial fetches
     pageAbort = new AbortController(); // fresh controller if component remounts
     document.removeEventListener('visibilitychange', onKioskVisible);
+    document.removeEventListener('fullscreenchange', onFullscreenChange);
     if (mqHandler) {
       const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
       mq.removeEventListener('change', mqHandler);
@@ -236,11 +277,12 @@ import X from 'lucide-svelte/icons/x';
 
   function toggleFullscreen() {
     if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen();
-      isFullscreen = true;
+      // A denied request leaves fullscreenElement null: report what actually happened.
+      document.documentElement.requestFullscreen()
+        .then(() => { isFullscreen = !!document.fullscreenElement; })
+        .catch(() => { isFullscreen = false; });
     } else {
-      document.exitFullscreen();
-      isFullscreen = false;
+      document.exitFullscreen().finally(() => { isFullscreen = !!document.fullscreenElement; });
     }
   }
 
@@ -250,6 +292,9 @@ import X from 'lucide-svelte/icons/x';
     sheetCollapsed = false;
     sheetY = 0;
     sheetVelocity = 0;
+    // Seated since the last poll: the layout is older than the guest list, so
+    // fetch it now instead of showing the guest as unseated.
+    if (guest.tableId != null && !tables.some(t => t.id === guest.tableId)) loadLayout();
   }
 
   async function backToSearch() {
@@ -260,10 +305,6 @@ import X from 'lucide-svelte/icons/x';
     await tick();
     searchInput?.focus();
   }
-  function formatTime(d: Date) {
-    return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-  }
-
   function formatDate(d: Date) {
     return d.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
   }
@@ -537,6 +578,11 @@ import X from 'lucide-svelte/icons/x';
             {/if}
           </div>
         </div>
+      {:else if seatTableMissing}
+        <div class="bottom-sheet sheet-content" role="status">
+          Seating is updating. Please ask the reception desk.
+          <button class="retry-btn" onclick={retry}>Retry</button>
+        </div>
       {:else}
         <div class="bottom-sheet" style="transform: translateY({sheetY}px);">
           <button type="button" class="sheet-handle" aria-label="Toggle seating details" aria-expanded={!sheetCollapsed}
@@ -644,7 +690,8 @@ import X from 'lucide-svelte/icons/x';
                   </div>
                   <div class="result-meta">
                     {#if guest.tableId}
-                      <span class="meta-item"><MapPin class="icon-xs" />Table {tables.find(t => t.id === guest.tableId)?.name ?? guest.tableId}</span>
+                      {@const label = tableName(guest.tableId, tables, '')}
+                      <span class="meta-item"><MapPin class="icon-xs" />{label ? withTablePrefix(label) : 'Seating is updating'}</span>
                       {#if $showSeatNumbers}<span class="meta-item">{formatSeatRange(guest.seatNumber, guest.pax)}</span>{/if}
                       <span class="meta-item">{formatPartySize(guest.pax)}</span>
                     {:else}
@@ -1479,7 +1526,6 @@ import X from 'lucide-svelte/icons/x';
 
   /* ---------- Utility ---------- */
   .text-red { color: #A11217; }
-  .text-gold { color: var(--color-gold-ink); }
   .fill-gold { fill: #D4AF37; }
   .text-gray-500 { color: #6b7280; }
   .font-bold { font-weight: 700; }

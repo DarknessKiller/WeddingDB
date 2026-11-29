@@ -1,5 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
+  import { onMount } from 'svelte';
   import { sidebarCollapsed, getAuth, clearAuth } from '#lib/stores/index.ts';
   import { setWeddingId } from '#lib/stores/weddingId.ts';
   import { clearGuestCaches, clearGuestStores } from '#lib/stores/guestEvents.ts';
@@ -42,6 +43,16 @@ import LogOut from 'lucide-svelte/icons/log-out';
     return goto('/login', { replaceState: true });
   }
 
+  // Escape closes the open nav. A dialog on top swallows the key first
+  // (registerEscape stops it in the capture phase).
+  onMount(() => {
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !$sidebarCollapsed) $sidebarCollapsed = true;
+    };
+    window.addEventListener('keydown', onKeydown);
+    return () => window.removeEventListener('keydown', onKeydown);
+  });
+
   async function endSession() {
     const { refreshToken, accessToken } = getAuth();
     if (refreshToken) {
@@ -72,6 +83,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
     onclick={() => $sidebarCollapsed = !$sidebarCollapsed}
     class="header-menu-btn"
     aria-label="Toggle menu"
+    aria-expanded={!$sidebarCollapsed}
   >
     {#if $sidebarCollapsed}
       <Menu class="w-5 h-5" />

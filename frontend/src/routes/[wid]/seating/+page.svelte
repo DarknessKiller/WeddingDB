@@ -1,7 +1,7 @@
 <script lang="ts">
   import HallMap from '#lib/components/seating/HallMap.svelte';
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
-  import { selectedGuest, isDrawerOpen, addToast } from '#lib/stores/index.ts';
+  import { selectedGuest, isDrawerOpen, addToast, weddingTables } from '#lib/stores/index.ts';
   import { guestList, tableOccupancy } from '#lib/stores/guestEvents.ts';
   import { goto } from '$app/navigation';
   import { assignSeat, checkInGuest, checkOutGuest, ConflictError } from '#lib/api/guests.ts';
@@ -10,6 +10,7 @@
   import Badge from '#lib/components/ui/Badge.svelte';
   import { cn, getInitials } from '#lib/utils/index.ts';
   import { seatOccupant } from '#lib/utils/reservation.ts';
+  import { tableName } from '#lib/utils/tableName.ts';
   import { page } from '$app/state';
   import Users from 'lucide-svelte/icons/users';
 import Star from 'lucide-svelte/icons/star';
@@ -162,6 +163,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
   );
 
   function handleTableClick(id: string) {
+    // A pending seat was picked for the table it was tapped on, not the next one.
+    assigningSeat = null;
+    guestSearch = '';
     selectedTableId = selectedTableId === id ? null : id;
     showMobilePanel = selectedTableId !== null;
   }
@@ -170,7 +174,13 @@ import Pencil from 'lucide-svelte/icons/pencil';
     if (guest) {
       $selectedGuest = guest;
       $isDrawerOpen = true;
+      return;
     }
+    // Empty seat: the panel says "Click to assign", so open it for this seat.
+    selectedTableId = tableId;
+    showMobilePanel = true;
+    assigningSeat = seatNum;
+    guestSearch = '';
   }
 
   function closePanel() {
@@ -183,10 +193,12 @@ import Pencil from 'lucide-svelte/icons/pencil';
   async function assignGuestToSeat(guest: Guest, seatNum: number) {
     if (!selectedTable) return;
     try {
-      await assignSeat(wid, guest.id, String(selectedTable.id), seatNum);
+      const result = await assignSeat(wid, guest.id, String(selectedTable.id), seatNum);
       assigningSeat = null;
       guestSearch = '';
-      addToast(`${guest.name} assigned to seat ${seatNum}`, 'success');
+      // A queued seat is not assigned yet: do not claim it.
+      if (result === 'queued') addToast(`${guest.name} queued offline; not applied yet`, 'info');
+      else addToast(`${guest.name} assigned to seat ${seatNum}`, 'success');
     } catch (e: any) {
       addToast(e.message ?? 'Assignment failed', 'error');
     }
@@ -207,10 +219,11 @@ import Pencil from 'lucide-svelte/icons/pencil';
     const target = checkinGuest;
     checkingIn = true;
     try {
-      await checkInGuest(wid, target.id, notes);
+      const status = await checkInGuest(wid, target.id, notes);
       // Notes and the check-in flags come back through the store.
       showCheckinModal = false;
-      addToast(`${target.name} checked in`, 'success');
+      if (status === 'queued') addToast(`${target.name} check-in queued offline; not checked in yet`, 'info');
+      else addToast(`${target.name} checked in`, 'success');
     } catch (e: any) {
       if (e instanceof ConflictError) {
         // Another receptionist checked the guest in first.
@@ -226,8 +239,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
 
   async function handleCheckOut(guest: Guest) {
     try {
-      await checkOutGuest(wid, guest.id);
-      addToast(`${guest.name} checked out`, 'success');
+      const status = await checkOutGuest(wid, guest.id);
+      if (status === 'queued') addToast(`${guest.name} check-out queued offline; not checked out yet`, 'info');
+      else addToast(`${guest.name} checked out`, 'success');
     } catch (e: any) {
       addToast(e.message ?? 'Check-out failed', 'error');
     }
@@ -243,7 +257,14 @@ import Pencil from 'lucide-svelte/icons/pencil';
       });
       addToast('Layout saved', 'success');
       editMode = false;
-      await loadData();
+      // Guests bulk move and the drawer read $weddingTables: publish the saved
+      // capacities or they validate against the old numbers. The save already
+      // landed, so a failed reload must not report the save as failed.
+      try {
+        if (await loadData()) weddingTables.set({ wid, tables: allTables });
+      } catch {
+        addToast('Layout saved; table list will refresh on the next load', 'info');
+      }
     } catch (e: any) {
       addToast(e.message ?? 'Save failed', 'error');
     }
@@ -328,14 +349,14 @@ import Pencil from 'lucide-svelte/icons/pencil';
       <div class="flex items-center justify-between px-5 py-4 border-b border-gray-100">
         <div class="flex items-center gap-3">
           <div class="w-10 h-10 rounded-xl bg-red-50 border border-red-100 flex items-center justify-center text-red font-bold text-lg">
-            {selectedTable.name || selectedTable.id}
+            {tableName(selectedTable.id, allTables, 'Table')}
           </div>
           <div>
-            <div class="font-semibold text-gray-900">{selectedTable.name || `Table ${selectedTable.id}`}</div>
+            <div class="font-semibold text-gray-900">{tableName(selectedTable.id, allTables, 'Table')}</div>
             <div class="text-xs text-gray-500">
               {selectedOccupancy?.occupied ?? 0} of {selectedTable.capacity} seats
               {#if selectedTable.isVip}
-                <span class="text-gold font-semibold">• VIP</span>
+                <span class="text-gold-ink font-semibold">• VIP</span>
               {/if}
             </div>
           </div>
@@ -373,6 +394,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
                 $isDrawerOpen = true;
               } else {
                 assigningSeat = seatNum;
+                guestSearch = '';
               }
             }}
           >
@@ -380,7 +402,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
               "w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0 border-2 transition-colors",
               guest?.checkedIn ? "bg-emerald-50 border-emerald-400 text-emerald-700" :
               guest ? "bg-red-50 border-red text-red" :
-              assigningSeat === seatNum ? "border-dashed border-gold text-gold" :
+              assigningSeat === seatNum ? "border-dashed border-gold text-gold-ink" :
               "bg-gray-50 border-gray-200 text-gray-500"
             )}>
               {seatNum}
@@ -417,15 +439,16 @@ import Pencil from 'lucide-svelte/icons/pencil';
         <div class="px-5 py-3 border-t border-gray-100 space-y-2">
           <div class="flex items-center justify-between">
             <span class="text-xs font-semibold text-gray-500">Assign Seat {assigningSeat}</span>
-            <button onclick={() => assigningSeat = null} class="text-xs text-gray-500 hover:text-gray-600">Cancel</button>
+            <button onclick={() => assigningSeat = null} class="text-xs text-gray-500 hover:text-gray-600 px-3 py-2 min-h-11">Cancel</button>
           </div>
           <div class="relative">
             <Search class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
             <input
               type="text"
               placeholder="Search unassigned guests..."
+              aria-label="Search unassigned guests"
               bind:value={guestSearch}
-              class="w-full pl-9 pr-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gold outline-none"
+              class="w-full pl-9 pr-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gold min-h-11"
             />
           </div>
           <div class="max-h-[200px] overflow-y-auto space-y-1">
@@ -487,10 +510,10 @@ import Pencil from 'lucide-svelte/icons/pencil';
       <div class="flex items-center px-4 py-3 border-b border-gray-100">
         <div class="flex items-center gap-3">
           <div class="w-9 h-9 rounded-xl bg-red-50 border border-red-100 flex items-center justify-center text-red font-bold text-sm">
-            {selectedTable.name || selectedTable.id}
+            {tableName(selectedTable.id, allTables, 'Table')}
           </div>
           <div>
-            <div class="font-semibold text-gray-900 text-sm">{selectedTable.name || `Table ${selectedTable.id}`}</div>
+            <div class="font-semibold text-gray-900 text-sm">{tableName(selectedTable.id, allTables, 'Table')}</div>
             <div class="text-xs text-gray-500">
               {selectedOccupancy?.occupied ?? 0}/{selectedTable.capacity}
               {#if selectedTable.isVip}• VIP{/if}
@@ -507,14 +530,18 @@ import Pencil from 'lucide-svelte/icons/pencil';
       </div>
 
       <!-- Seat Grid (compact) -->
+      {#if assigningSeat === null}
       <div class="overflow-y-auto px-4 py-3" style="max-height: calc(60vh - 120px);">
         <div class="grid grid-cols-2 gap-2">
           {#each Array(selectedTable.capacity) as _, seatIdx}
             {@const seatNum = seatIdx + 1}
             {@const guest = seatOccupant(selectedTableGuests, String(selectedTable.id), seatNum)}
             <button
-              class="flex items-center gap-2 p-2 rounded-lg text-left {guest ? 'bg-gray-50' : 'bg-white border border-gray-100'}"
-              onclick={() => { if (guest) { $selectedGuest = guest; $isDrawerOpen = true; } }}
+              class="flex items-center gap-2 p-2 rounded-lg text-left min-h-11 {guest ? 'bg-gray-50' : 'bg-white border border-gray-100'}"
+              onclick={() => {
+                if (guest) { $selectedGuest = guest; $isDrawerOpen = true; }
+                else { assigningSeat = seatNum; guestSearch = ''; }
+              }}
             >
               <div class={cn(
                 "w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0 border-2",
@@ -529,13 +556,50 @@ import Pencil from 'lucide-svelte/icons/pencil';
                   <div class="text-xs font-semibold text-gray-900 truncate">{guest.name}</div>
                   <div class="text-xs text-gray-500">{guest.pax} pax</div>
                 {:else}
-                  <div class="text-xs text-gray-500 italic">Empty</div>
+                  <div class="text-xs text-gray-500 italic">Tap to assign</div>
                 {/if}
               </div>
             </button>
           {/each}
         </div>
       </div>
+      {:else}
+        <!-- Assign guest to the tapped seat: same search and call as the desktop panel -->
+        <div class="overflow-y-auto px-4 py-3 space-y-2" style="max-height: calc(60vh - 120px);">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-gray-500">Assign Seat {assigningSeat}</span>
+            <button onclick={() => { assigningSeat = null; guestSearch = ''; }} class="text-xs text-gray-500 hover:text-gray-600 px-3 py-2 min-h-11">Cancel</button>
+          </div>
+          <div class="relative">
+            <Search class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
+            <input
+              type="search"
+              placeholder="Search unassigned guests..."
+              aria-label="Search unassigned guests"
+              bind:value={guestSearch}
+              class="w-full pl-9 pr-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gold min-h-11"
+            />
+          </div>
+          <div class="space-y-1">
+            {#each filteredUnassignedGuests as guest}
+              <button
+                onclick={() => assignGuestToSeat(guest, assigningSeat!)}
+                class="w-full flex items-center gap-3 p-2 min-h-11 rounded-lg hover:bg-gray-50 text-left transition-colors"
+              >
+                <div class="w-8 h-8 rounded-full bg-red-50 text-red flex items-center justify-center text-xs font-bold">
+                  {getInitials(guest.name)}
+                </div>
+                <div class="flex-1 min-w-0">
+                  <div class="text-sm font-medium text-gray-900 truncate">{guest.name}</div>
+                  <div class="text-xs text-gray-500">{guest.pax} pax</div>
+                </div>
+              </button>
+            {:else}
+              <p class="text-xs text-gray-500 text-center py-2">No unassigned guests</p>
+            {/each}
+          </div>
+        </div>
+      {/if}
     </div>
   {/if}
 </div>

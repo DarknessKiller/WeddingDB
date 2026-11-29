@@ -4,7 +4,10 @@ import type { TableOccupancy } from '#lib/types/index.ts';
 
 async function fetchJSON<T>(path: string): Promise<T> {
   const res = await apiFetch(path);
-  if (!res.ok) throw new Error(`API ${res.status}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new Error(err?.title || `API ${res.status}`);
+  }
   return res.json();
 }
 

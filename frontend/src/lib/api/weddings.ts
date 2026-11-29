@@ -29,13 +29,19 @@ export interface WeddingCreateData {
 
 export async function listWeddings(): Promise<Wedding[]> {
 	const res = await apiFetch('/api/weddings');
-	if (!res.ok) throw new Error('Failed to list weddings');
+	if (!res.ok) {
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to list weddings');
+	}
 	return res.json();
 }
 
 export async function getWedding(id: string): Promise<Wedding> {
 	const res = await apiFetch(`/api/weddings/${id}`);
-	if (!res.ok) throw new Error('Failed to get wedding');
+	if (!res.ok) {
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to get wedding');
+	}
 	return res.json();
 }
 
@@ -45,8 +51,8 @@ export async function createWedding(data: WeddingCreateData): Promise<Wedding> {
 		body: JSON.stringify(data),
 	});
 	if (!res.ok) {
-		const err = await res.json().catch(() => ({ title: 'Failed to create wedding' }));
-		throw new Error(err.title || 'Failed to create wedding');
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to create wedding');
 	}
 	return res.json();
 }
@@ -56,7 +62,10 @@ export async function updateWedding(id: string, data: WeddingCreateData): Promis
 		method: 'PUT',
 		body: JSON.stringify(data),
 	});
-	if (!res.ok) throw new Error('Failed to update wedding');
+	if (!res.ok) {
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to update wedding');
+	}
 	return res.json();
 }
 
@@ -64,7 +73,10 @@ export async function deleteWedding(id: string): Promise<void> {
 	const res = await apiFetch(`/api/weddings/${id}`, {
 		method: 'DELETE',
 	});
-	if (!res.ok) throw new Error('Failed to delete wedding');
+	if (!res.ok) {
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to delete wedding');
+	}
 }
 
 // All fields optional: the API leaves omitted fields unchanged.
@@ -91,6 +103,9 @@ export async function updateKioskSettings(id: string, settings: KioskSettings): 
 		method: 'PUT',
 		body: JSON.stringify(settings),
 	});
-	if (!res.ok) throw new Error('Failed to update kiosk settings');
+	if (!res.ok) {
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to update kiosk settings');
+	}
 	return res.json();
 }

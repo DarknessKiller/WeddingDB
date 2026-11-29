@@ -50,6 +50,9 @@ class SSEClient {
 			watchdog = setTimeout(() => { stalled = true; controller.abort(); }, STALL_MS);
 		};
 		try {
+			// Armed before the handshake too: a proxy can accept the connection and
+			// never send headers, so fetch never settles and nothing else fires.
+			arm();
 			const response = await fetch(`/api/weddings/${weddingId}/events`, {
 				headers: { Authorization: `Bearer ${accessToken}` },
 				signal: controller.signal

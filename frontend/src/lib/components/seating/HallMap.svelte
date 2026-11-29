@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
-  import { beforeNavigate, goto } from '$app/navigation';
+  import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
   import BanquetTableComponent from './BanquetTable.svelte';
   import HallElementNode from './HallElementNode.svelte';
   import EditToolbar from './EditToolbar.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
   import type { BanquetTable as BanquetTableType, HallElement, Guest } from '#lib/types/index.ts';
-  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements } from '#lib/utils/layout.ts';
+  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements, shouldBlockHallNavigation } from '#lib/utils/layout.ts';
   import { getLayout } from '#lib/api/layout.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
   import { get } from 'svelte/store';
@@ -177,10 +177,8 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   beforeNavigate((nav) => {
-    if (nav.shallow && nav.type === 'goto') return;
-    if (!dirty || skipGuard) return;
     const href = nav.to?.url.href;
-    if (!href) return;
+    if (!shouldBlockHallNavigation(nav, dirty, skipGuard) || !href) return;
     nav.cancel();
     pendingAction = () => {
       skipGuard = true;
@@ -191,6 +189,12 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
       }
     };
     discardOpen = true;
+  });
+
+  // A same-route goto (e.g. closing edit mode) keeps this component mounted, so
+  // the skip flag must be cleared or every later navigation skips the guard.
+  afterNavigate(() => {
+    skipGuard = false;
   });
 
   $effect(() => {
@@ -792,7 +796,6 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     let height = editHallHeight;
     let tables = baseline ? changedTables(editTables, baseline.tables) : editTables;
     if (baseline) {
-      // Offline or failed read: save the snapshot as is; the server error then shows.
       try {
         const remote = await getLayout(get(weddingId));
         elements = rebaseElements(editElements, baseline.elements, remote.elements);
@@ -800,7 +803,12 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
         // Hall size the editor left alone keeps another device's resize.
         if (width === baseline.hallWidth) width = remote.hallWidth;
         if (height === baseline.hallHeight) height = remote.hallHeight;
-      } catch { /* keep snapshot */ }
+      } catch {
+        // The PATCH replaces the whole element set, so saving an unreconciled
+        // snapshot would delete what another device added meanwhile.
+        addToast('Could not check for newer layout changes; save cancelled. Retry.', 'error');
+        return;
+      }
     }
     await onSaveLayout?.(tables, elements, width, height);
   }

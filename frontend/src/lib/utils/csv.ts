@@ -94,25 +94,48 @@ export interface CsvGuestRow {
 // resolveImportTables matches a CSV table name to a known table and drops the
 // seat when the table did not resolve: the API rejects a seat without a table.
 // A seat range past the table's capacity is dropped too: the API rejects the
-// whole import for one such row.
+// whole import for one such row, so a duplicate seat or a table past its pax cap
+// leaves only the bad row unassigned instead of failing the file.
 export function resolveImportTables<T extends { table?: string; seat?: number; pax?: number }>(
 	rows: T[],
-	tables: { id: string; name: string; capacity: number }[]
+	tables: { id: string; name: string; capacity: number }[],
+	existingPax: Record<string, number> = {}
 ): { rows: (T & { tableId?: string; seat?: number })[]; unresolved: number } {
 	let unresolved = 0;
+	// Seats claimed by earlier rows of the same file, and pax per table (seated or
+	// not): the server caps a table by total headcount, including guests already
+	// on it, so the cap starts from the current headcount.
+	const used = new Map<string, Set<number>>();
+	const paxIn = new Map(Object.entries(existingPax));
 	const resolved = rows.map((g) => {
 		if (!g.table) {
 			if (g.seat !== undefined) unresolved++;
 			return { ...g, seat: undefined };
 		}
 		const match = tables.find((t) => t.name.toLowerCase() === g.table!.toLowerCase());
-		if (!match) unresolved++;
-		let seat = match ? g.seat : undefined;
-		if (seat !== undefined && (seat < 1 || seat + (g.pax ?? 1) - 1 > match!.capacity)) {
+		if (!match) {
 			unresolved++;
-			seat = undefined;
+			return { ...g, tableId: undefined, seat: undefined };
 		}
-		return { ...g, tableId: match?.id, seat };
+		const pax = g.pax ?? 1;
+		if ((paxIn.get(match.id) ?? 0) + pax > match.capacity) {
+			unresolved++;
+			return { ...g, tableId: undefined, seat: undefined };
+		}
+		paxIn.set(match.id, (paxIn.get(match.id) ?? 0) + pax);
+		let seat = g.seat;
+		if (seat !== undefined) {
+			const taken = used.get(match.id) ?? new Set<number>();
+			const seats = Array.from({ length: pax }, (_, i) => seat! + i);
+			if (seat < 1 || seats.some((s) => s > match.capacity || taken.has(s))) {
+				unresolved++;
+				seat = undefined;
+			} else {
+				for (const s of seats) taken.add(s);
+				used.set(match.id, taken);
+			}
+		}
+		return { ...g, tableId: match.id, seat };
 	});
 	return { rows: resolved, unresolved };
 }

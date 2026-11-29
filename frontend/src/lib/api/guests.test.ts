@@ -57,7 +57,7 @@ describe('offline optimistic patch', () => {
 		vi.mocked(apiFetch).mockRejectedValue(new TypeError('Failed to fetch'));
 		vi.useFakeTimers({ now: new Date('2030-01-01T00:00:00Z') });
 
-		const created = await createGuest('w1', { name: 'A', pax: 2, rsvp: 'pending', isVip: false, notes: '', dietary: [] });
+		const { guest: created } = await createGuest('w1', { name: 'A', pax: 2, rsvp: 'pending', isVip: false, notes: '', dietary: [] });
 		// A server row stamped with real time must still apply after that fast clock.
 		applyGuestResponse({ ...created, name: 'Server', updatedAt: '2026-01-01T00:00:00Z' });
 
@@ -119,7 +119,7 @@ describe('lost response retry', () => {
 		const { apiFetch } = await import('#lib/api/client.ts');
 		vi.mocked(apiFetch).mockRejectedValue(new TypeError('Failed to fetch'));
 
-		const created = await createGuest('w1', { name: 'A', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [] });
+		const { guest: created } = await createGuest('w1', { name: 'A', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [] });
 
 		const sent = JSON.parse(vi.mocked(apiFetch).mock.calls.at(-1)![1]!.body as string);
 		expect(sent.id).toMatch(/^[A-Za-z0-9_-]{22}$/);
@@ -272,5 +272,134 @@ describe('online success after the SSE echo', () => {
 
 		expect(JSON.parse(store.get('offline_queue_w1')!).map((m: { baseUpdatedAt: string }) => m.baseUpdatedAt))
 			.toEqual(['2026-01-01T00:00:00.000Z', '2026-01-01T10:00:00.000Z']);
+	});
+});
+
+describe('shared list fetch', () => {
+	const page = { ok: true, status: 200, json: async () => ({ guests: [], total: 0, nextCursor: null }) } as Response;
+
+	it('serves two concurrent fetchAllGuests calls from one request chain', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { fetchAllGuests } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockClear();
+		vi.mocked(apiFetch).mockResolvedValue(page);
+
+		await Promise.all([fetchAllGuests('w1'), fetchAllGuests('w1')]);
+
+		expect(apiFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects both callers on failure and refetches on the next call', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { fetchAllGuests } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockClear();
+		vi.mocked(apiFetch).mockResolvedValue({ ok: false, status: 500, json: async () => ({ title: 'list exploded' }) } as Response);
+
+		await expect(Promise.all([fetchAllGuests('w2'), fetchAllGuests('w2')])).rejects.toThrow('list exploded');
+		expect(apiFetch).toHaveBeenCalledTimes(1);
+
+		vi.mocked(apiFetch).mockResolvedValue(page);
+		await expect(fetchAllGuests('w2')).resolves.toEqual([]);
+		expect(apiFetch).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe('write status', () => {
+	const row = (over: Record<string, unknown> = {}) => ({ id: 'g1', weddingId: 'w1', name: 'A', email: '', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: null, giftItem: null, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', ...over });
+	const seed = async () => {
+		const { setWeddingId } = await import('#lib/stores/weddingId.ts');
+		const { seedGuests } = await import('#lib/stores/guestEvents.ts');
+		const { toGuest } = await import('#lib/utils/guestTransform.ts');
+		setWeddingId('w1');
+		seedGuests([toGuest(row())], 'w1');
+	};
+
+	it('reports an online create as applied, with the server row', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { createGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockResolvedValue({ ok: true, status: 201, json: async () => row({ id: 'g9' }) } as Response);
+
+		await expect(createGuest('w1', { name: 'A', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [] }))
+			.resolves.toMatchObject({ status: 'applied', guest: { id: 'g9' } });
+	});
+
+	it('reports a create that never reached the server as queued', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { createGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockRejectedValue(new TypeError('Failed to fetch'));
+
+		const { guest, status } = await createGuest('w1', { name: 'A', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [] });
+
+		expect(status).toBe('queued');
+		expect(guest.name).toBe('A');
+	});
+
+	it('reports an online update as applied, with the server row', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		await seed();
+		const { updateGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockResolvedValue({ ok: true, status: 200, json: async () => row({ name: 'B' }) } as Response);
+
+		await expect(updateGuest('w1', 'g1', { name: 'B' })).resolves.toMatchObject({ status: 'applied', guest: { name: 'B' } });
+	});
+
+	it('reports a queued update with the offline echo', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		await seed();
+		const { updateGuest } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockRejectedValue(new TypeError('Failed to fetch'));
+
+		const { guest, status } = await updateGuest('w1', 'g1', { name: 'B' });
+
+		expect(status).toBe('queued');
+		expect(guest?.name).toBe('B');
+	});
+
+	it.each([
+		['checkInGuest', (m: typeof import('./guests')) => m.checkInGuest('w1', 'g1')],
+		['checkOutGuest', (m: typeof import('./guests')) => m.checkOutGuest('w1', 'g1')],
+		['unassignSeat', (m: typeof import('./guests')) => m.unassignSeat('w1', 'g1')],
+	])('%s reports applied when the server took it', async (_name, call) => {
+		vi.stubGlobal('navigator', { onLine: true });
+		await seed();
+		const mod = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockResolvedValue({ ok: true, status: 200, json: async () => row() } as Response);
+
+		await expect(call(mod)).resolves.toBe('applied');
+	});
+
+	it.each([
+		['checkInGuest', (m: typeof import('./guests')) => m.checkInGuest('w1', 'g1')],
+		['checkOutGuest', (m: typeof import('./guests')) => m.checkOutGuest('w1', 'g1')],
+		['unassignSeat', (m: typeof import('./guests')) => m.unassignSeat('w1', 'g1')],
+	])('%s reports queued when the request never landed', async (_name, call) => {
+		vi.stubGlobal('navigator', { onLine: true });
+		await seed();
+		const mod = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockRejectedValue(new TypeError('Failed to fetch'));
+
+		await expect(call(mod)).resolves.toBe('queued');
+		expect(JSON.parse(store.get('offline_queue_w1')!)).toHaveLength(1);
+	});
+
+	it('imports into the wedding it is given, not the current one', async () => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const { setWeddingId } = await import('#lib/stores/weddingId.ts');
+		const { bulkImportGuests } = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		setWeddingId('wA');
+		vi.mocked(apiFetch).mockResolvedValue({ ok: true, status: 200, json: async () => ({ imported: 0 }) } as Response);
+
+		await bulkImportGuests('wB', [{ name: 'A', pax: 1 }]);
+
+		expect(vi.mocked(apiFetch).mock.calls.at(-1)![0]).toBe('/api/weddings/wB/guests/import');
 	});
 });

@@ -1,5 +1,17 @@
 import type { BanquetTable, HallElement } from '#lib/types/index.ts';
 
+// The one navigation decision the hall editor's beforeNavigate makes: block only a real
+// in-app departure with unsaved edits. A shallow goto keeps the component mounted, so it never blocks.
+export function shouldBlockHallNavigation(
+	nav: { shallow?: boolean; type?: string; to?: { url?: { href?: string } } | null } | null,
+	dirty: boolean,
+	skipGuard: boolean,
+): boolean {
+	if (!nav || (nav.shallow && nav.type === 'goto')) return false;
+	if (!dirty || skipGuard) return false;
+	return !!nav.to?.url?.href;
+}
+
 // Hall size bounds the layout editor enforces before saving: the API only
 // rejects non-positive values, so a typo must not reach it.
 export const HALL_MIN = 200;
@@ -24,7 +36,8 @@ export function defaultSlot(tables: BanquetTable[]): { x: number; y: number } {
 	for (let row = 1; row <= 20; row++) {
 		for (let col = 1; col <= 5; col++) {
 			const x = (100 / 6) * col;
-			const y = 15 * row;
+			// Spread the 20 rows inside the 0–100 the API accepts.
+			const y = 5 + (90 / 20) * row;
 			if (!taken.has(`${Math.round(x)},${Math.round(y)}`)) {
 				return { x, y };
 			}

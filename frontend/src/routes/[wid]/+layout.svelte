@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { isNetworkError } from '#lib/api/client.ts';
+  import { useCachedFallback } from '#lib/api/client.ts';
   import Sidebar from '#lib/components/layout/Sidebar.svelte';
   import Header from '#lib/components/layout/Header.svelte';
   import Drawer from '#lib/components/ui/Drawer.svelte';
@@ -12,7 +12,8 @@
   import { getQueue, syncQueue } from '#lib/offline/queue.ts';
   import { getWedding } from '#lib/api/weddings.ts';
   import { listTables } from '#lib/api/tables.ts';
-  import { guestList, initializeSSE, keepQueuedRows, readCachedGuests, refreshGuests } from '#lib/stores/guestEvents.ts';
+  import { guestList, guestLoadState, initializeSSE, keepQueuedRows, readCachedGuests, refreshGuests } from '#lib/stores/guestEvents.ts';
+  import { get } from 'svelte/store';
   import { toGuest } from '#lib/utils/guestTransform.ts';
 
   let { children } = $props();
@@ -24,6 +25,8 @@
   let offline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
   let queued = $state(0);
   let loadError = $state(false);
+  // The list on screen came from the offline cache, not a live fetch.
+  let stale = $state(false);
   // Queue sync and guest loading fail independently; one banner each.
   let syncError = $state(false);
   // The current wedding's drain+reseed, so "Sync now" takes the same path as reconnect.
@@ -40,13 +43,16 @@
   // the live list with the last seed and undo check-ins made since.
   const loadGuests = async (forWid: string, allowCache = false) => {
     try {
-      return (await fetchAllGuests(forWid)).map(toGuest);
+      const list = (await fetchAllGuests(forWid)).map(toGuest);
+      stale = false;
+      return list;
     } catch (e) {
       // Only a network failure may fall back to cache. A 403 or other 4xx is
       // not offline, and showing another session's cached guests would leak them.
-      if (!allowCache || !isNetworkError(e)) throw e;
+      if (!useCachedFallback(allowCache, e)) throw e;
       const cached = readCachedGuests(forWid);
-      if (cached) return cached;
+      // A timeout while nominally online lands here too: say the list is saved data.
+      if (cached) { stale = true; return cached; }
       throw e;
     }
   };
@@ -65,6 +71,7 @@
     // Do not show the previous wedding's tables, count or seat setting until
     // this wedding's fetches land (or fail).
     weddingTables.set({ wid: '', tables: [] });
+    stale = false;
     showSeatNumbers.set(false);
     weddingTitle.set('');
     $isDrawerOpen = false;
@@ -94,7 +101,15 @@
         // and skipping would leave events missed during the gap unloaded.
         syncError = true;
       }
-      const list = await loadKeepingQueued();
+      let list;
+      try {
+        list = await loadKeepingQueued();
+      } catch (e) {
+        // A failed first load must show. A seeded list stays usable, so a resync
+        // that timed out after a stream drop keeps its rows and no banner.
+        if (!cancelled && get(guestLoadState) !== 'ready') loadError = true;
+        throw e;
+      }
       // The list is up: a banner from an earlier failed load is stale now.
       if (!cancelled) { loadError = false; refreshQueued(); }
       return list;
@@ -105,10 +120,13 @@
     let metaError = false;
     const loadMeta = (forWid2: string) => {
       listTables(forWid2).then((t) => {
-        if (!cancelled) weddingTables.set({ wid: forWid2, tables: t });
+        if (!cancelled) weddingTables.set({ wid: forWid2, tables: t, failed: false });
       }).catch((e: any) => {
         if (cancelled) return;
         metaError = true;
+        // Mark the failure: an empty list here is "could not load", not "no tables".
+        const prev = get(weddingTables);
+        weddingTables.set({ wid: forWid2, tables: prev.wid === forWid2 ? prev.tables : [], failed: true });
         addToast(e?.message ?? 'Failed to load tables', 'error');
       });
       getWedding(forWid2).then((w) => {
@@ -148,7 +166,7 @@
           loadError = false;
           refreshQueued();
         } catch {
-          if (!cancelled) loadError = true;
+          if (!cancelled && get(guestLoadState) !== 'ready') loadError = true;
         }
         // Idempotent, and only after a failure: retry / reconnect recover the meta.
         if (metaError && !cancelled) { metaError = false; loadMeta(forWid); }
@@ -265,6 +283,9 @@
         <div class="offline-banner" role="status">Offline — changes queued{queued ? ` (${queued})` : ''}</div>
       {:else if queued}
         <div class="offline-banner queued" role="status">{queued} queued — syncing on reconnect <button onclick={() => syncNow?.()}>Sync now</button></div>
+      {/if}
+      {#if stale && !offline}
+        <div class="offline-banner" role="status">Showing saved guests — live data unavailable <button onclick={retryGuests}>Retry</button></div>
       {/if}
       {#if loadError}
         <div class="offline-banner" role="status">Could not load guests <button onclick={retryGuests}>Retry</button></div>

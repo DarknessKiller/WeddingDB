@@ -97,6 +97,7 @@ import KeyRound from 'lucide-svelte/icons/key-round';
             required
             minlength="8"
             maxlength={LIMITS.password}
+            autocomplete="new-password"
             pattern={PASSWORD_PATTERN}
             class="form-input password-input"
             placeholder="Min 8 chars, letter + number + symbol"
@@ -117,6 +118,7 @@ import KeyRound from 'lucide-svelte/icons/key-round';
           required
           minlength="8"
           maxlength={LIMITS.password}
+          autocomplete="new-password"
           pattern={PASSWORD_PATTERN}
           class="form-input"
           class:input-error={passwordMismatch}

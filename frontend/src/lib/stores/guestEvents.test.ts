@@ -2,14 +2,24 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 import type { Guest } from '#lib/types/index.ts';
 
-vi.mock('#lib/stores/index.ts', () => ({
-	selectedGuest: { set: vi.fn(), update: vi.fn(), subscribe: vi.fn(() => vi.fn()) },
-	getAuth: () => ({ accessToken: 'test-token' })
-}));
+// Real wedding ids are 22-char base64url (an encoded UUID), not 'w1'.
+const { WID } = vi.hoisted(() => ({ WID: 'AQIDBAUGBwgJCgsMDQ4PEA' }));
+
+vi.mock('#lib/stores/index.ts', async () => {
+	const { writable } = await import('svelte/store');
+	return {
+		selectedGuest: writable(null),
+		isDrawerOpen: writable(false),
+		drawerStartEditing: writable(false),
+		drawerCreateMode: writable(false),
+		addToast: vi.fn(),
+		getAuth: () => ({ accessToken: 'test-token' })
+	};
+});
 
 vi.mock('#lib/stores/weddingId.ts', () => ({
-	// subscribe must invoke the callback so svelte's get() returns 'w1'
-	weddingId: { get: () => 'w1', subscribe: vi.fn((run: (v: string) => void) => { run('w1'); return () => {}; }), set: vi.fn(), update: vi.fn() }
+	// subscribe must invoke the callback so svelte's get() returns WID
+	weddingId: { get: () => WID, subscribe: vi.fn((run: (v: string) => void) => { run(WID); return () => {}; }), set: vi.fn(), update: vi.fn() }
 }));
 
 // Captures the SSE event handler so tests can drive handleGuestEvent.
@@ -52,7 +62,7 @@ function makeEvent(overrides: Record<string, unknown> = {}) {
 	return {
 		type: 'update',
 		guestId: 'g1',
-		weddingId: 'w1',
+		weddingId: WID,
 		timestamp: Date.now(),
 		guest: {
 			id: 'g1', name: 'Alice', email: '', pax: 2, rsvp: 'confirmed',
@@ -204,7 +214,7 @@ describe('stale wedding data', () => {
 		const store = stubStorage();
 		try {
 			const { seedGuests, guestList } = await freshModule();
-			// Current wedding is 'w1'; these rows belong to the one opened before.
+			// Current wedding is WID; these rows belong to the one opened before.
 			seedGuests([makeGuest({ id: 'old' })], 'w0');
 
 			expect(get(guestList)).toHaveLength(0);
@@ -215,7 +225,7 @@ describe('stale wedding data', () => {
 	it('a stale fetch for another wedding does not close the current seed window', async () => {
 		const { initializeSSE, refreshGuests, seedGuests, guestList } = await freshModule();
 		initializeSSE(() => Promise.resolve([]));
-		void refreshGuests(() => new Promise(() => {}), 'w1');
+		void refreshGuests(() => new Promise(() => {}), WID);
 		// Late rows for the wedding we already left: only w0's window may close.
 		seedGuests([makeGuest({ id: 'late' })], 'w0');
 
@@ -223,7 +233,7 @@ describe('stale wedding data', () => {
 		sseState.eventHandler!(makeEvent({ type: 'create', guest: { id: 'g9', name: 'Zoe', email: '', pax: 1, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: null, giftItem: null } }));
 		expect(get(guestList)).toHaveLength(0);
 
-		seedGuests([], 'w1');
+		seedGuests([], WID);
 		expect(get(guestList).map(g => g.id)).toEqual(['g9']);
 	});
 
@@ -275,7 +285,7 @@ describe('stale wedding data', () => {
 		const store = stubStorage();
 		try {
 			const { seedGuests, clearGuestCaches } = await freshModule();
-			seedGuests([makeGuest({ email: 'a@b.c' })], 'w1');
+			seedGuests([makeGuest({ email: 'a@b.c' })], WID);
 			store.set('offline_queue_w1', '[{"mutationId":"m1"}]');
 
 			clearGuestCaches();
@@ -297,6 +307,19 @@ describe('stale wedding data', () => {
 		sseState.eventHandler!(makeEvent({ guest: { id: 'g1', name: 'Newest', email: '', pax: 2, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: 't1', seatNum: 1, checkedInAt: null, angbaoAmt: null, giftItem: null, updatedAt: '2026-01-01T11:00:00Z' } }));
 		expect(get(guestList)[0].name).toBe('Newest');
 	});
+
+	it('ignores an event published for another wedding', async () => {
+		const { initializeSSE, seedGuests, guestList } = await freshModule();
+		initializeSSE(() => Promise.resolve([]));
+		seedGuests([makeGuest({ id: 'g1', name: 'Alice' })]);
+
+		// A stream opened for another wedding must not touch this list.
+		sseState.eventHandler!(makeEvent({ weddingId: '00000000-0000-0000-0000-000000000001', guest: { id: 'g1', name: 'Other', email: '', pax: 2, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: 't1', seatNum: 1, checkedInAt: null, angbaoAmt: null, giftItem: null } }));
+		expect(get(guestList)[0].name).toBe('Alice');
+
+		sseState.eventHandler!(makeEvent({ weddingId: WID, guest: { id: 'g1', name: 'Live', email: '', pax: 2, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: 't1', seatNum: 1, checkedInAt: null, angbaoAmt: null, giftItem: null } }));
+		expect(get(guestList)[0].name).toBe('Live');
+	});
 });
 
 describe('offline guest cache', () => {
@@ -307,7 +330,7 @@ describe('offline guest cache', () => {
 			const { seedGuests, readCachedGuests } = await freshModule();
 			seedGuests([makeGuest({ tableId: 't1', seatNumber: 3, dietaryRequirements: ['vegan'], angbaoAmount: 88, checkedIn: true, checkedInAt: new Date('2026-01-01T10:00:00Z') })]);
 
-			const [cached] = readCachedGuests('w1') ?? [];
+			const [cached] = readCachedGuests(WID) ?? [];
 			expect(cached).toMatchObject({ tableId: 't1', seatNumber: 3, dietaryRequirements: ['vegan'], angbaoAmount: 88, checkedIn: true });
 			expect(cached.checkedInAt).toBeInstanceOf(Date);
 			expect(readCachedGuests('other')).toBeNull();
@@ -325,12 +348,30 @@ describe('cache and queue replay', () => {
 			const { seedGuests, readCachedGuests, keepQueuedRows } = await freshModule();
 			const queue = [{ op: 'checkin' as const, guestId: 'g1', payload: { notes: 'gift' } }, { op: 'checkout' as const, guestId: 'g1' }];
 			seedGuests(keepQueuedRows([makeGuest({ notes: 'orig' })], queue));
-			expect(readCachedGuests('w1')?.[0].notes).toBe('orig');
+			expect(readCachedGuests(WID)?.[0].notes).toBe('orig');
 
 			// Remount while offline: initial load falls back to the cache.
-			seedGuests(keepQueuedRows(readCachedGuests('w1')!, queue));
-			expect(readCachedGuests('w1')?.[0].notes).toBe('orig');
+			seedGuests(keepQueuedRows(readCachedGuests(WID)!, queue));
+			expect(readCachedGuests(WID)?.[0].notes).toBe('orig');
 			expect(get((await import('./guestEvents')).guestMap).get('g1')?.notes).toBe('orig\ngift');
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('warns about a full disk once when every offline copy write fails', async () => {
+		vi.stubGlobal('localStorage', {
+			getItem: () => null,
+			setItem: (k: string) => { if (k.startsWith('offline_cache_')) throw new DOMException('full', 'QuotaExceededError'); },
+			removeItem: () => {}
+		});
+		try {
+			const { seedGuests } = await freshModule();
+			const { addToast } = await import('#lib/stores/index.ts');
+			seedGuests([makeGuest({ id: 'g1' })]);
+			seedGuests([makeGuest({ id: 'g1' })]);
+			expect(addToast).toHaveBeenCalledTimes(1);
+			expect(addToast).toHaveBeenCalledWith('Offline copy not saved (device storage full)', 'error');
 		} finally {
 			vi.unstubAllGlobals();
 		}
@@ -349,8 +390,8 @@ describe('reload window', () => {
 		const { initializeSSE, refreshGuests, guestList } = await freshModule();
 		initializeSSE();
 		const first = deferred(), second = deferred();
-		const a = refreshGuests(() => first.promise, 'w1');
-		const b = refreshGuests(() => second.promise, 'w1');
+		const a = refreshGuests(() => first.promise, WID);
+		const b = refreshGuests(() => second.promise, WID);
 
 		first.resolve([makeGuest({ name: 'Snap A', updatedAt: new Date('2026-01-01T10:00:00Z') })]);
 		await a;
@@ -366,8 +407,8 @@ describe('reload window', () => {
 	it('an older reload landing after a newer one does not overwrite it', async () => {
 		const { refreshGuests, guestList } = await freshModule();
 		const first = deferred(), second = deferred();
-		const a = refreshGuests(() => first.promise, 'w1');
-		const b = refreshGuests(() => second.promise, 'w1');
+		const a = refreshGuests(() => first.promise, WID);
+		const b = refreshGuests(() => second.promise, WID);
 
 		second.resolve([makeGuest({ name: 'Newer' })]);
 		await b;
@@ -385,8 +426,44 @@ describe('reload window', () => {
 	});
 });
 
+describe('drawer state on removal', () => {
+	async function withDrawerOpen() {
+		const mod = await freshModule();
+		const stores = await import('#lib/stores/index.ts');
+		mod.seedGuests([makeGuest({ id: 'g1' }), makeGuest({ id: 'g2' })]);
+		stores.selectedGuest.set(get(mod.guestList)[0]);
+		stores.isDrawerOpen.set(true);
+		stores.drawerStartEditing.set(true);
+		stores.drawerCreateMode.set(true);
+		return { mod, stores };
+	}
+
+	it('clears the drawer when the selected guest is removed', async () => {
+		const { mod, stores } = await withDrawerOpen();
+
+		mod.removeGuest('g1', true);
+
+		expect(get(stores.selectedGuest)).toBeNull();
+		expect(get(stores.isDrawerOpen)).toBe(false);
+		expect(get(stores.drawerStartEditing)).toBe(false);
+		expect(get(stores.drawerCreateMode)).toBe(false);
+	});
+
+	it('leaves the drawer alone when a different guest is removed', async () => {
+		const { mod, stores } = await withDrawerOpen();
+		const selected = get(stores.selectedGuest);
+
+		mod.removeGuest('g2');
+
+		expect(get(stores.selectedGuest)).toBe(selected);
+		expect(get(stores.isDrawerOpen)).toBe(true);
+		expect(get(stores.drawerStartEditing)).toBe(true);
+		expect(get(stores.drawerCreateMode)).toBe(true);
+	});
+});
+
 describe('deleted guests', () => {
-	const resp = (name: string, at: string) => ({ id: 'g1', weddingId: 'w1', name, email: '', pax: 2, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: null, giftItem: null, createdAt: '2026-01-01T00:00:00Z', updatedAt: at });
+	const resp = (name: string, at: string) => ({ id: 'g1', weddingId: WID, name, email: '', pax: 2, rsvp: 'confirmed', isVip: false, notes: '', dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: null, giftItem: null, createdAt: '2026-01-01T00:00:00Z', updatedAt: at });
 
 	it('a late response cannot bring back a guest the server deleted', async () => {
 		const { seedGuests, removeGuest, applyGuestResponse, guestList } = await freshModule();
@@ -471,5 +548,78 @@ describe('keepQueuedRows', () => {
 		expect(byId.get('g4')).toMatchObject({ checkedIn: false, checkedInAt: undefined });
 		// A create the server has not seen has no server stamp to compare against.
 		expect(byId.get('g5')).toMatchObject({ name: 'E new', pax: 4, rsvp: 'pending', updatedAt: undefined });
+	});
+});
+
+describe('guest load state', () => {
+	it('starts loading, turns ready on a seed and error on a failed load', async () => {
+		const { guestLoadState, seedGuests, refreshGuests } = await freshModule();
+		expect(get(guestLoadState)).toBe('loading');
+
+		seedGuests([makeGuest({ id: 'g1' })]);
+		expect(get(guestLoadState)).toBe('ready');
+
+		await expect(refreshGuests(() => Promise.reject(new Error('offline')), WID)).rejects.toThrow('offline');
+		expect(get(guestLoadState)).toBe('error');
+	});
+
+	it('a successful reload clears an earlier error', async () => {
+		const { guestLoadState, refreshGuests } = await freshModule();
+		await expect(refreshGuests(() => Promise.reject(new Error('offline')), WID)).rejects.toThrow('offline');
+		expect(get(guestLoadState)).toBe('error');
+
+		await refreshGuests(() => Promise.resolve([makeGuest({ id: 'g1' })]), WID);
+		expect(get(guestLoadState)).toBe('ready');
+	});
+
+	it('a failed resync after a seeded load keeps ready and the list', async () => {
+		const { guestLoadState, refreshGuests, guestList } = await freshModule();
+		await refreshGuests(() => Promise.resolve([makeGuest({ id: 'g1', name: 'Alice' })]), WID);
+		expect(get(guestLoadState)).toBe('ready');
+
+		await expect(refreshGuests(() => Promise.reject(new Error('offline')), WID)).rejects.toThrow('offline');
+		expect(get(guestLoadState)).toBe('ready');
+		expect(get(guestList).map(g => g.name)).toEqual(['Alice']);
+	});
+
+	it('retry after a failed seed shows loading, then ready', async () => {
+		const { guestLoadState, refreshGuests } = await freshModule();
+		await expect(refreshGuests(() => Promise.reject(new Error('offline')), WID)).rejects.toThrow('offline');
+		expect(get(guestLoadState)).toBe('error');
+
+		let land: (guests: Guest[]) => void = () => {};
+		const pending = refreshGuests(() => new Promise<Guest[]>((resolve) => { land = resolve; }), WID);
+		expect(get(guestLoadState)).toBe('loading');
+
+		land([makeGuest({ id: 'g1' })]);
+		await pending;
+		expect(get(guestLoadState)).toBe('ready');
+	});
+
+	describe('SSE connect resync', () => {
+		it('skips the first connect once seeded but always resyncs a reconnect', async () => {
+			const { initializeSSE, refreshGuests } = await freshModule();
+			const resync = vi.fn(() => Promise.resolve([makeGuest({ id: 'g1' })]));
+			initializeSSE(resync);
+
+			sseState.statusHandler!('connected', false);
+			await vi.waitFor(() => expect(resync).toHaveBeenCalledTimes(1));
+
+			// Seed landed, so a plain first-connect status must not start a second chain.
+			await refreshGuests(resync, WID);
+			sseState.statusHandler!('connected', false);
+			await Promise.resolve();
+			expect(resync).toHaveBeenCalledTimes(2);
+
+			sseState.statusHandler!('connected', true);
+			await vi.waitFor(() => expect(resync).toHaveBeenCalledTimes(3));
+		});
+	});
+
+	it('clearGuestStores goes back to loading', async () => {
+		const { guestLoadState, seedGuests, clearGuestStores } = await freshModule();
+		seedGuests([makeGuest({ id: 'g1' })]);
+		clearGuestStores();
+		expect(get(guestLoadState)).toBe('loading');
 	});
 });

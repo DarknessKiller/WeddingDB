@@ -2,7 +2,7 @@ import { apiFetch, isNetworkError } from './client';
 import { get } from 'svelte/store';
 import { weddingId as currentWeddingId } from '#lib/stores/weddingId.ts';
 import { applyGuestResponse, guestMap, removeGuest, serverStamp, upsertGuest } from '#lib/stores/guestEvents.ts';
-import { enqueue, getQueue, type SyncOp } from '#lib/offline/queue.ts';
+import { enqueue, enqueueBatch, getQueue, type SyncOp } from '#lib/offline/queue.ts';
 import { applyGuestPatch, toGuest, type GuestFields } from '#lib/utils/guestTransform.ts';
 import { LIMITS } from '#lib/utils/limits.ts';
 
@@ -45,6 +45,10 @@ function optimisticPatch(op: SyncOp, guestId: string, data: GuestFields = {}) {
 		upsertGuest({ ...applyGuestPatch(g, { ...data, notes }), checkedIn: true, checkedInAt: now, rsvp: 'confirmed', updatedAt: now });
 	}
 }
+
+// How a write landed: 'applied' when the server took it, 'queued' when it went
+// to the offline queue, so a caller can stop claiming success for queued work.
+export type WriteStatus = 'applied' | 'queued';
 
 export class ConflictError extends Error {
 	constructor(message: string) {
@@ -111,11 +115,11 @@ export async function listGuests(weddingId: string, opts?: { limit?: number; cur
 	if (opts?.cursor) params.set('cursor', opts.cursor);
 	const qs = params.toString();
 	const res = await apiFetch(`/api/weddings/${weddingId}/guests${qs ? '?' + qs : ''}`);
-	if (!res.ok) throw new Error(`Failed to list guests: ${res.status}`);
+	if (!res.ok) throw new Error(await errorMessage(res, 'Failed to list guests'));
 	return res.json();
 }
 
-export async function fetchAllGuests(weddingId: string): Promise<GuestResponse[]> {
+async function fetchAllGuestsUnshared(weddingId: string): Promise<GuestResponse[]> {
 	const all: GuestResponse[] = [];
 	let cursor: string | undefined;
 	do {
@@ -124,6 +128,19 @@ export async function fetchAllGuests(weddingId: string): Promise<GuestResponse[]
 		cursor = page.nextCursor ?? undefined;
 	} while (cursor);
 	return all;
+}
+
+// The layout's seed and the SSE first-connect resync both run on mount: one
+// request chain per wedding serves both, so 1,000 guests cost 10 pages, not 20.
+const inflightFetches = new Map<string, Promise<GuestResponse[]>>();
+
+export function fetchAllGuests(weddingId: string): Promise<GuestResponse[]> {
+	const shared = inflightFetches.get(weddingId) ?? fetchAllGuestsUnshared(weddingId);
+	inflightFetches.set(weddingId, shared);
+	const clear = () => { if (inflightFetches.get(weddingId) === shared) inflightFetches.delete(weddingId); };
+	// Both outcomes clear the slot; a rejection stays a rejection for every caller.
+	void shared.then(clear, clear);
+	return shared;
 }
 
 // errorMessage keeps the server's title (seat overlap, cap) so a rejected save
@@ -135,11 +152,11 @@ async function errorMessage(res: Response, fallback: string): Promise<string> {
 
 export async function getGuest(weddingId: string, guestId: string): Promise<GuestResponse> {
 	const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`);
-	if (!res.ok) throw new Error(`Failed to get guest: ${res.status}`);
+	if (!res.ok) throw new Error(await errorMessage(res, 'Failed to get guest'));
 	return res.json();
 }
 
-export async function createGuest(weddingId: string, data: GuestCreateData): Promise<GuestResponse> {
+export async function createGuest(weddingId: string, data: GuestCreateData): Promise<{ guest: GuestResponse; status: WriteStatus }> {
 	// One id for the POST and its queued fallback: if the POST landed but the
 	// response was lost, the replay merges into that guest instead of duplicating it.
 	const id = genId();
@@ -150,7 +167,7 @@ export async function createGuest(weddingId: string, data: GuestCreateData): Pro
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to create guest'));
 		const resp: GuestResponse = await res.json();
 		applyIfCurrent(weddingId, resp);
-		return resp;
+		return { guest: resp, status: 'applied' };
 	} catch (e) {
 		if (isNetworkError(e)) {
 			enqueue(weddingId, { mutationId: genId(), op: 'create', guestId: id, clientUpdatedAt, payload: data as unknown as Record<string, unknown> });
@@ -159,7 +176,7 @@ export async function createGuest(weddingId: string, data: GuestCreateData): Pro
 			// Local clock, not a server timestamp: insert without seeding the
 			// staleness watermark, or a fast clock would discard real server rows.
 			upsertGuest(toGuest(resp));
-			return resp;
+			return { guest: resp, status: 'queued' };
 		}
 		throw e;
 	}
@@ -180,42 +197,59 @@ function offlineGuestResponse(weddingId: string, guestId: string): GuestResponse
 	};
 }
 
-export async function updateGuest(weddingId: string, guestId: string, data: Partial<GuestCreateData>): Promise<GuestResponse | null> {
+export async function updateGuest(weddingId: string, guestId: string, data: Partial<GuestCreateData>): Promise<{ guest: GuestResponse | null; status: WriteStatus }> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
 	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: data as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, data); };
-	if (mustQueue(weddingId, guestId)) { doQueue(); return offlineGuestResponse(weddingId, guestId); }
+	if (mustQueue(weddingId, guestId)) { doQueue(); return { guest: offlineGuestResponse(weddingId, guestId), status: 'queued' }; }
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'PUT', body: JSON.stringify(data) });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to update guest'));
 		const resp: GuestResponse = await res.json();
 		applyIfCurrent(weddingId, resp);
-		return resp;
+		return { guest: resp, status: 'applied' };
 	} catch (e) {
-		if (isNetworkError(e)) { doQueue(); return offlineGuestResponse(weddingId, guestId); }
+		if (isNetworkError(e)) { doQueue(); return { guest: offlineGuestResponse(weddingId, guestId), status: 'queued' }; }
 		throw e;
 	}
 }
 
-export async function deleteGuest(weddingId: string, guestId: string): Promise<void> {
+// deleteGuest reports how the delete landed: 'deleted' when the server took it,
+// 'queued' when it went to the offline queue. Anything else throws. Callers
+// that do not care can ignore the value.
+export async function deleteGuest(weddingId: string, guestId: string): Promise<'deleted' | 'queued'> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'delete', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('delete', guestId); };
-	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
+	const doQueue = (): 'queued' => { enqueue(weddingId, { mutationId: genId(), op: 'delete', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('delete', guestId); return 'queued'; };
+	if (mustQueue(weddingId, guestId)) return doQueue();
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}`, { method: 'DELETE' });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to delete guest'));
 		// Don't wait for the SSE echo: the row is gone from every store now.
 		removeGuest(guestId, true);
+		return 'deleted';
 	} catch (e) {
-		if (isNetworkError(e)) { doQueue(); return; }
+		if (isNetworkError(e)) return doQueue();
 		throw e;
 	}
 }
 
+/** Offline bulk delete: one queue write for the whole selection instead of a full
+ * queue rewrite per guest. Returns how many were queued. */
+export async function queueDeleteGuests(weddingId: string, guestIds: string[]): Promise<number> {
+	if (!guestIds.length) return 0;
+	const clientUpdatedAt = nowIso();
+	await enqueueBatch(
+		weddingId,
+		guestIds.map((guestId) => ({ mutationId: genId(), op: 'delete' as const, guestId, clientUpdatedAt, baseUpdatedAt: baseStamp(guestId) }))
+	);
+	for (const guestId of guestIds) optimisticPatch('delete', guestId);
+	return guestIds.length;
+}
+
 // checkInGuest checks a guest in. Optional notes are appended to the guest's
 // notes server-side, atomically with the check-in.
-export async function checkInGuest(weddingId: string, guestId: string, notes?: string): Promise<void> {
+export async function checkInGuest(weddingId: string, guestId: string, notes?: string): Promise<WriteStatus> {
 	const trimmed = (notes ?? '').trim();
 	// The server appends the note with a newline and rejects the guest if the
 	// result passes the notes cap; a queued check-in would then be dropped.
@@ -230,44 +264,48 @@ export async function checkInGuest(weddingId: string, guestId: string, notes?: s
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
 	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkin', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload ?? null }); optimisticPatch('checkin', guestId, payload); };
-	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
+	if (mustQueue(weddingId, guestId)) { doQueue(); return 'queued'; }
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkin`, { method: 'POST', body: JSON.stringify({ notes: trimmed }) });
-		if (res.status === 409) { const err = await res.json().catch(() => ({ title: 'Guest already checked in' })); throw new ConflictError(err.title || 'Guest already checked in'); }
-		if (!res.ok) throw new Error(`Failed to check in guest: ${res.status}`);
+		if (res.status === 409) { const err = await res.json().catch(() => null); throw new ConflictError(err?.title || 'Guest already checked in'); }
+		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to check in guest'));
 		// Apply the server row: the SSE echo often lands first, and appending the
 		// note again here would show it twice.
 		applyIfCurrent(weddingId, await res.json());
+		return 'applied';
 	} catch (e) {
 		if (e instanceof ConflictError) throw e;
-		if (isNetworkError(e)) { doQueue(); return; }
+		if (isNetworkError(e)) { doQueue(); return 'queued'; }
 		throw e;
 	}
 }
 
-export async function checkOutGuest(weddingId: string, guestId: string): Promise<void> {
+export async function checkOutGuest(weddingId: string, guestId: string): Promise<WriteStatus> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
 	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'checkout', guestId, clientUpdatedAt, baseUpdatedAt }); optimisticPatch('checkout', guestId); };
-	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
+	if (mustQueue(weddingId, guestId)) { doQueue(); return 'queued'; }
 	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/checkout`, { method: 'POST' });
-		if (!res.ok) throw new Error(`Failed to check out guest: ${res.status}`);
+		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to check out guest'));
 		// A newer server row (the echo, or another device) already landed: keep it.
 		if (serverStamp(guestId) === seen) optimisticPatch('checkout', guestId);
+		return 'applied';
 	} catch (e) {
-		if (isNetworkError(e)) { doQueue(); return; }
+		if (isNetworkError(e)) { doQueue(); return 'queued'; }
 		throw e;
 	}
 }
 
-export async function assignSeat(weddingId: string, guestId: string, tableId: string, seatNum: number): Promise<void> {
+// Reports how the seat assignment landed: 'applied' when the server took it,
+// 'queued' when it went to the offline queue, so callers stop claiming success.
+export async function assignSeat(weddingId: string, guestId: string, tableId: string, seatNum: number): Promise<'applied' | 'queued'> {
 	const payload = { tableId, seatNum };
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, payload); };
-	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
+	const doQueue = (): 'queued' => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: payload as unknown as Record<string, unknown> }); optimisticPatch('update', guestId, payload); return 'queued'; };
+	if (mustQueue(weddingId, guestId)) return doQueue();
 	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'POST', body: JSON.stringify(payload) });
@@ -276,38 +314,40 @@ export async function assignSeat(weddingId: string, guestId: string, tableId: st
 		// the SSE echo, so a save shows its new occupancy immediately. Skip it when
 		// a newer server row already landed mid-request.
 		if (serverStamp(guestId) === seen) optimisticPatch('update', guestId, payload);
+		return 'applied';
 	} catch (e) {
-		if (isNetworkError(e)) { doQueue(); return; }
+		if (isNetworkError(e)) return doQueue();
 		throw e;
 	}
 }
 
-export async function unassignSeat(weddingId: string, guestId: string): Promise<void> {
+export async function unassignSeat(weddingId: string, guestId: string): Promise<WriteStatus> {
 	const clientUpdatedAt = nowIso();
 	const baseUpdatedAt = baseStamp(guestId);
-	const doQueue = () => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: { tableId: null, seatNum: null } }); optimisticPatch('update', guestId, { tableId: null, seatNum: null }); };
-	if (mustQueue(weddingId, guestId)) { doQueue(); return; }
+	const doQueue = (): WriteStatus => { enqueue(weddingId, { mutationId: genId(), op: 'update', guestId, clientUpdatedAt, baseUpdatedAt, payload: { tableId: null, seatNum: null } }); optimisticPatch('update', guestId, { tableId: null, seatNum: null }); return 'queued'; };
+	if (mustQueue(weddingId, guestId)) return doQueue();
 	const seen = serverStamp(guestId);
 	try {
 		const res = await apiFetch(`/api/weddings/${weddingId}/guests/${guestId}/seat`, { method: 'DELETE' });
 		if (!res.ok) throw new Error(await errorMessage(res, 'Failed to unassign seat'));
 		if (serverStamp(guestId) === seen) optimisticPatch('update', guestId, { tableId: null, seatNum: null });
+		return 'applied';
 	} catch (e) {
-		if (isNetworkError(e)) { doQueue(); return; }
+		if (isNetworkError(e)) return doQueue();
 		throw e;
 	}
 }
-export async function bulkImportGuests(guests: GuestImportData[]): Promise<{ imported: number }> {
+export async function bulkImportGuests(weddingId: string, guests: GuestImportData[]): Promise<{ imported: number }> {
   if (isOffline()) throw new Error('Bulk import needs connection');
-  const res = await apiFetch(`/api/weddings/${get(currentWeddingId)}/guests/import`, {
+  const res = await apiFetch(`/api/weddings/${weddingId}/guests/import`, {
     method: 'POST',
     body: JSON.stringify({ guests }),
     // A 1,000-row import can outlast the default 10s timeout; rows carry ids, so a retry is safe.
     signal: AbortSignal.timeout(60_000),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ title: 'Import failed' }));
-    throw new Error(err.title || 'Import failed');
+    const err = await res.json().catch(() => null);
+    throw new Error(err?.title || 'Import failed');
   }
   return res.json();
 }

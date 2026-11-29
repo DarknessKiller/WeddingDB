@@ -23,7 +23,13 @@ export const LIMITS = {
 	url: 500,
 	color: 20,
 	// Mirrors services.MaxLayoutElements (not a text length: one saved layout).
-	maxLayoutElements: 200
+	maxLayoutElements: 200,
+	// Mirrors services.MaxLayoutTables: the table create cap, which equals the
+	// layout save cap so a wedding never reaches a layout it cannot save.
+	maxLayoutTables: 1000
+	// services.MaxLayoutDimension, MaxLayoutDegree and MaxLayoutZIndex (100_000)
+	// bound hall and element geometry at the API. The editor's resize handles and
+	// rotation stay far below them, so no form check mirrors the numbers.
 } as const;
 
 // Passwords are ASCII only, so bcrypt's 72-byte ceiling equals 72 characters.

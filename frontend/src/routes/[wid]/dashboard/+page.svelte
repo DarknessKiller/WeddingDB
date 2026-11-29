@@ -20,6 +20,7 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
   import relativeTime from 'dayjs/plugin/relativeTime';
   import type { TableOccupancy, ActivityItem, Guest } from '#lib/types/index.ts';
   import { getActivityTimestamp } from '#lib/utils/activity.ts';
+  import { copyText } from '#lib/utils/clipboard.ts';
   import NumberTicker from '#lib/components/ui/NumberTicker.svelte';
 
   dayjs.extend(relativeTime);
@@ -29,6 +30,19 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
   let loading = $state(true);
   let loaded = $state(false);
   let loadFailed = $state(false);
+
+  // Names and capacities come from the last load; the bars re-derive from the
+  // SSE-backed guestList so a seating change on another device moves them.
+  let occupancyRows = $derived.by(() =>
+    occupancy.map(t => {
+      // Cold load or a failed guest seed leaves the store empty: trust the
+      // fetched pax instead of reading every table as empty.
+      const occupied = $guestList.length
+        ? $guestList.filter(g => g.tableId === t.tableId).reduce((s, g) => s + g.pax, 0)
+        : t.occupied;
+      return { ...t, occupied, percentage: t.capacity > 0 ? Math.round((occupied / t.capacity) * 100) : 0 };
+    })
+  );
 
   // Derive stats from the SSE-backed guestList store — updates in real time.
   let stats = $derived.by(() => {
@@ -45,10 +59,7 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
       declined: declinedPax,
       checkedIn: checkedInPax,
       totalPax,
-      checkInRate: confirmedPax > 0 ? Math.round((checkedInPax / confirmedPax) * 100) : 0,
-      totalTables: 0,
-      occupiedTables: 0,
-      averageOccupancy: 0
+      checkInRate: confirmedPax > 0 ? Math.round((checkedInPax / confirmedPax) * 100) : 0
     };
   });
 
@@ -87,10 +98,10 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
       if (forWid !== wid) return;
       occupancy = rows;
       loaded = true;
-    } catch (e) {
+    } catch (e: any) {
       if (forWid !== wid) return;
       loadFailed = true;
-      addToast('Failed to load dashboard data', 'error');
+      addToast(e?.message ?? 'Failed to load dashboard data', 'error');
     } finally {
       if (forWid === wid) loading = false;
     }
@@ -130,17 +141,10 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
       </div>
       <div class="flex items-center gap-2">
         <button
-          onclick={() => {
+          onclick={async () => {
             const url = `${window.location.origin}/kiosk/${wid}`;
-            const ta = document.createElement('textarea');
-            ta.value = url;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            document.execCommand('copy');
-            document.body.removeChild(ta);
-            addToast('Kiosk link copied!', 'success');
+            if (await copyText(url)) addToast('Kiosk link copied!', 'success');
+            else addToast('Failed to copy', 'error');
           }}
           class="px-3 py-2 sm:px-4 sm:py-2.5 bg-white/90 border border-black/[0.06] hover:bg-gray-50 text-gray-700 rounded-xl text-xs sm:text-sm font-semibold transition-colors flex items-center gap-1.5 min-h-[44px]"
         >
@@ -163,7 +167,7 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
     <div class="grid grid-cols-2 sm:grid-cols-[repeat(auto-fit,minmax(12rem,1fr))] gap-4">
       {#each [
         { label: 'Confirmed', value: stats.confirmedGuests, icon: UserCheck, color: 'bg-red-50 text-red' },
-        { label: 'Pending', value: stats.pendingRsvp, icon: Clock, color: 'bg-gold-50 text-gold-dark' },
+        { label: 'Pending', value: stats.pendingRsvp, icon: Clock, color: 'bg-gold-50 text-gold-ink' },
         { label: 'Declined', value: stats.declined, icon: XCircle, color: 'bg-gray-100 text-gray-600' },
         { label: 'Checked In', value: stats.checkedIn, icon: CheckCircle, color: 'bg-emerald-50 text-emerald-600' },
         { label: 'Total Guests', value: stats.totalPax, icon: Users, color: 'bg-blue-50 text-blue-600' },
@@ -222,7 +226,7 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
       <div class="bg-white/90 backdrop-blur-xl border border-black/[0.06] rounded-2xl p-6 shadow-sm">
         <h2 class="text-base font-bold text-gray-800 mb-5" style="letter-spacing: -0.01em;">Table Occupancy</h2>
         <div class="space-y-3">
-          {#each occupancy as t}
+          {#each occupancyRows as t}
             <div class="flex items-center gap-3">
               <span class="w-20 text-right text-xs font-semibold text-gray-700 truncate">{t.tableName}</span>
               <div class="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden">

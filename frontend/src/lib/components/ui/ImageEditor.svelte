@@ -22,7 +22,7 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
     size: string;
     posX: string;
     posY: string;
-    blur: number;
+    blur?: number;
     label: string;
     accept?: string;
     showBlur?: boolean;
@@ -39,8 +39,8 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
     uploading = true;
     try {
       const result = await uploadFile(file);
-      value = window.location.origin + result.url;
-      addToast(`${label} uploaded`, 'success');
+      value = result.url;
+      addToast(`${label} uploaded. Press Save Settings to apply.`, 'success');
     } catch (err: any) {
       addToast(err.message || 'Upload failed', 'error');
     } finally {
@@ -134,16 +134,16 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
     </div>
   {:else}
     <!-- Upload area -->
-    <label for="{uid}-upload" class="flex flex-col items-center justify-center h-32 border-2 border-dashed border-gray-200 rounded-xl cursor-pointer hover:border-red/50 hover:bg-red-50/30 transition-colors">
+    <input id="{uid}-upload" type="file" {accept} class="sr-only peer" onchange={handleFile} />
+    <label for="{uid}-upload" class="flex flex-col items-center justify-center h-32 border-2 border-dashed border-gray-200 rounded-xl cursor-pointer hover:border-red/50 hover:bg-red-50/30 transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-red">
       {#if uploading}
         <div class="w-6 h-6 border-2 border-red/30 border-t-red rounded-full animate-spin mb-2"></div>
         <span class="text-xs text-gray-500">Uploading...</span>
       {:else}
         <Upload class="w-6 h-6 text-gray-500 mb-2" />
-        <span class="text-xs text-gray-500">Click or drag to upload {label}</span>
+        <span class="text-xs text-gray-500">Click to upload {label}</span>
         <span class="text-xs text-gray-500 mt-0.5">or paste a URL below</span>
       {/if}
-      <input id="{uid}-upload" type="file" {accept} class="hidden" onchange={handleFile} />
     </label>
 
     <!-- URL input fallback -->

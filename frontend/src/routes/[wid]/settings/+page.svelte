@@ -17,6 +17,9 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   import { uploadFile } from '#lib/api/client.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
   import { changedFields } from '#lib/utils/changedFields.ts';
+  import { copyText } from '#lib/utils/clipboard.ts';
+  import { beforeNavigate } from '$app/navigation';
+  import { onMount } from 'svelte';
 
   let wid = $derived(page.params.wid ?? '');
   let wedding = $state<Wedding | null>(null);
@@ -35,7 +38,6 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   let kioskLogoPosX = $state('50%');
   let kioskLogoPosY = $state('50%');
   let kioskIdleResetSeconds = $state(0);
-  let kioskLogoBlur = $state(0);
   let weddingNameEdit = $state('');
   let venueName = $state('');
   let venueAddress = $state('');
@@ -61,8 +63,8 @@ import MapPin from 'lucide-svelte/icons/map-pin';
         kioskBackgroundPosX = wedding.kioskBackgroundPosX || '50%';
         kioskBackgroundPosY = wedding.kioskBackgroundPosY || '50%';
         kioskLogoSize = wedding.kioskLogoSize || 'contain';
-        if (wedding.kioskLogoPosX) kioskLogoPosX = wedding.kioskLogoPosX;
-        if (wedding.kioskLogoPosY) kioskLogoPosY = wedding.kioskLogoPosY;
+        kioskLogoPosX = wedding.kioskLogoPosX || '50%';
+        kioskLogoPosY = wedding.kioskLogoPosY || '50%';
         setShowSeatNumbers(wedding.id, wedding.showSeatNumbers ?? false);
         kioskIdleResetSeconds = wedding.kioskIdleResetSeconds ?? 0;
         loadedKiosk = kioskPayload();
@@ -136,13 +138,28 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   async function copyKioskLink() {
     if (!wedding) return;
     const url = `${window.location.origin}/kiosk/${wedding.id}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      addToast('Kiosk link copied!', 'success');
-    } catch {
-      addToast('Failed to copy', 'error');
-    }
+    if (await copyText(url)) addToast('Kiosk link copied!', 'success');
+    else addToast('Failed to copy', 'error');
   }
+
+  // Unsaved name/form edits would be discarded silently on navigation.
+  function hasUnsavedChanges() {
+    if (!wedding || !loadedKiosk) return false;
+    if (weddingNameEdit.trim() !== (wedding.name ?? '')) return true;
+    return Object.keys(changedFields(kioskPayload(), loadedKiosk)).length > 0;
+  }
+
+  beforeNavigate((nav) => {
+    if (saving || !hasUnsavedChanges()) return;
+    if (!confirm('Discard unsaved kiosk settings?')) nav.cancel();
+  });
+
+  // Reload/close: beforeNavigate only sees in-app navigation.
+  onMount(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedChanges()) e.preventDefault(); };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  });
 </script>
 
 <svelte:head> <title>{$weddingTitle ? `${$weddingTitle} – Settings` : 'Settings – WeddingDB'}</title></svelte:head>
@@ -251,7 +268,6 @@ import MapPin from 'lucide-svelte/icons/map-pin';
               bind:size={kioskLogoSize}
               bind:posX={kioskLogoPosX}
               bind:posY={kioskLogoPosY}
-              bind:blur={kioskLogoBlur}
               label="Logo"
               aspect="square"
             />
@@ -267,6 +283,7 @@ import MapPin from 'lucide-svelte/icons/map-pin';
               bind:posX={kioskBackgroundPosX}
               bind:posY={kioskBackgroundPosY}
               bind:blur={kioskBackgroundBlur}
+              showBlur
               label="Background"
             />
           </div>

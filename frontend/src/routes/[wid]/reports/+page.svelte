@@ -3,6 +3,7 @@
   let wid = $derived(page.params.wid ?? '');
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import { exportAngpaoReport } from '#lib/api/reports.ts';
+  import { isNetworkError } from '#lib/api/client.ts';
   import Download from 'lucide-svelte/icons/download';
 import FileSpreadsheet from 'lucide-svelte/icons/file-spreadsheet';
 import FileText from 'lucide-svelte/icons/file-text';
@@ -17,7 +18,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
     try {
       await exportAngpaoReport(wid, format);
     } catch (e: any) {
-      error = e.message ?? 'Export failed';
+      error = isNetworkError(e) ? 'Export timed out or the connection dropped; retry.' : (e.message ?? 'Export failed');
     } finally {
       exporting = null;
     }
@@ -45,7 +46,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
       </div>
 
       {#if error}
-        <div class="mb-4 px-3 py-2 bg-red-50 border border-red-200 rounded-xl text-xs text-red-600">
+        <div class="mb-4 px-3 py-2 bg-red-50 border border-red-200 rounded-xl text-xs text-red">
           {error}
         </div>
       {/if}

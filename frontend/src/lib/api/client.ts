@@ -28,14 +28,24 @@ export function isNetworkError(e: unknown): boolean {
 	return e instanceof TypeError && /failed to fetch|networkerror|load failed/i.test((e as Error).message || '');
 }
 
+// The guest cache may seed the list only on a network failure, and only on the first load:
+// a resync that fell back to it would replace the live list with the last seed and undo later check-ins.
+export function useCachedFallback(allowCache: boolean, error: unknown): boolean {
+	return allowCache && isNetworkError(error);
+}
+
 async function doRefresh(): Promise<boolean> {
-	const { refreshToken } = getAuth();
+	const { refreshToken, accessToken } = getAuth();
 	if (!refreshToken) return false;
 	// A network failure rejects: the token was never seen by the server, so the
 	// session stays, and apiFetch callers can queue the edit.
+	// The access token rides along so the server blacklists the jti it replaces.
 	const refreshRes = await fetch(`${BASE}/api/auth/refresh`, {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
+		headers: {
+			'Content-Type': 'application/json',
+			...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+		},
 		body: JSON.stringify({ refreshToken }),
 		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
 	});
@@ -144,8 +154,8 @@ export async function uploadFile(file: File): Promise<{ url: string; filename: s
 	}
 
 	if (!res.ok) {
-		const err = await res.json().catch(() => ({ title: 'Upload failed' }));
-		throw new Error(err.title || 'Upload failed');
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Upload failed');
 	}
 	return res.json();
 }

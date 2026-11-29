@@ -118,4 +118,59 @@ describe('csvToGuests dietary and table resolution', () => {
 		expect(rows[2]).toMatchObject({ tableId: 't1', seat: undefined });
 		expect(unresolved).toBe(2);
 	});
+
+	it('drops a seat an earlier row of the same file already holds', () => {
+		const { rows, unresolved } = resolveImportTables(
+			[
+				{ table: 'T1', seat: 1 },
+				{ table: 'T1', seat: 1 }
+			],
+			[{ id: 't1', name: 't1', capacity: 10 }]
+		);
+		expect(rows[0]).toMatchObject({ tableId: 't1', seat: 1 });
+		expect(rows[1]).toMatchObject({ tableId: 't1', seat: undefined });
+		expect(unresolved).toBe(1);
+	});
+
+	it('drops a party range that crosses a seat an earlier row holds', () => {
+		const { rows, unresolved } = resolveImportTables(
+			[
+				{ table: 'T1', seat: 3, pax: 2 },
+				{ table: 'T1', seat: 4, pax: 2 }
+			],
+			[{ id: 't1', name: 't1', capacity: 10 }]
+		);
+		expect(rows[0]).toMatchObject({ tableId: 't1', seat: 3 });
+		expect(rows[1]).toMatchObject({ tableId: 't1', seat: undefined });
+		expect(unresolved).toBe(1);
+	});
+
+	it('leaves a later row unassigned once the table pax cap is reached', () => {
+		const { rows, unresolved } = resolveImportTables(
+			[
+				{ table: 'T1', seat: 1, pax: 3 },
+				{ table: 'T1', seat: 4, pax: 3 },
+				{ table: 'T1', pax: 5 }
+			],
+			[{ id: 't1', name: 't1', capacity: 6 }]
+		);
+		expect(rows[0]).toMatchObject({ tableId: 't1', seat: 1 });
+		expect(rows[1]).toMatchObject({ tableId: 't1', seat: 4 });
+		expect(rows[2]).toMatchObject({ tableId: undefined, seat: undefined });
+		expect(unresolved).toBe(1);
+	});
+
+	it('counts guests already on the table before the CSV rows', () => {
+		const { rows, unresolved } = resolveImportTables(
+			[
+				{ table: 'T1', seat: 9, pax: 3 },
+				{ table: 'T1', seat: 9, pax: 2 }
+			],
+			[{ id: 't1', name: 't1', capacity: 10 }],
+			{ t1: 8 }
+		);
+		expect(rows[0]).toMatchObject({ tableId: undefined, seat: undefined });
+		expect(rows[1]).toMatchObject({ tableId: 't1', seat: 9 });
+		expect(unresolved).toBe(1);
+	});
 });
