@@ -304,7 +304,14 @@ func (s *GuestService) Delete(ctx context.Context, id, weddingID uuid.UUID, muta
 		if err != nil {
 			return err
 		}
-		if err := repo.Delete(ctx, id, weddingID, time.Now()); err != nil {
+		// A tombstone must outlive every column write on the row, or a queued
+		// create replayed after a replica clock skew resurrects the guest.
+		// fieldTime falls back to updated_at for a row that never stored one.
+		deletedAt := time.Now()
+		for _, group := range guestGroups() {
+			deletedAt = latest(deletedAt, fieldTime(locked, group).Add(time.Millisecond))
+		}
+		if err := repo.Delete(ctx, id, weddingID, deletedAt); err != nil {
 			return err
 		}
 		guest = locked

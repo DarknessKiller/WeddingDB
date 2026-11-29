@@ -67,6 +67,8 @@ stored time. Online and offline writes use this same rule.
   write on the row. An older delete is skipped and returns the row, so the
   client restores the guest; kept queued, it could never win and would block
   the queue counter forever.
+- Online delete stamps its tombstone at server time, raised to 1ms after the
+  newest stored group time, so a queued create replay can never predate it.
 - Seat overlap and the guest cap are checked on the merged result, not per
   mutation. An offline seat whose table is gone, or that no longer fits it,
   lands the guest unseated with the rest of the write applied: another device

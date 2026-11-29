@@ -257,3 +257,31 @@ func TestCheckOut_BeatsFutureStoredGroupTime(t *testing.T) {
 		t.Fatalf("updated_at = %v, want it strictly after %v", got.UpdatedAt, g.UpdatedAt)
 	}
 }
+
+// An online delete must stamp the tombstone after every stored group time: with
+// replica clock skew a tombstone behind a queued create's op time lets the
+// deleted guest come back on replay.
+func TestDelete_TombstoneOutlivesFutureGroupTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	future := time.Now().Add(time.Hour)
+	g := &models.GuestRecord{
+		ID: uuid.New(), WeddingID: wid, Name: "Doomed", Pax: 1,
+		FieldTimes: models.FieldTimes{groupCheckedInAt: future},
+		CreatedAt:  time.Now().Add(-time.Hour), UpdatedAt: future,
+	}
+	if err := db.Create(g).Error; err != nil {
+		t.Fatalf("seed guest: %v", err)
+	}
+
+	if err := svc.Delete(context.Background(), g.ID, wid); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	var tomb models.GuestTombstone
+	if err := db.First(&tomb, "guest_id = ?", g.ID).Error; err != nil {
+		t.Fatalf("load tombstone: %v", err)
+	}
+	if want := future.Add(time.Millisecond); tomb.DeletedAt.Before(want) {
+		t.Fatalf("tombstone = %v, want at least %v", tomb.DeletedAt, want)
+	}
+}

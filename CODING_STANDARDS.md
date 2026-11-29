@@ -317,6 +317,8 @@ device wrote last.
 - Online and offline writes call one merge function. Create-existing-id and the
   online put both take the guest row lock and merge the carried groups.
 - Delete is row-level: it applies only when newer than every column write on the row.
+- Online delete stamps its tombstone at server time, raised to 1ms after the
+  newest stored group time, so a queued create replay can never predate it.
 - Seat overlap and the guest cap are checked on the merged result, not on each
   mutation alone.
 - Status `skipped` means no column won. It returns `serverRecord`, and the client
