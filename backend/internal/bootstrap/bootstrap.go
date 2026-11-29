@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,7 +42,9 @@ func DatabaseURL(env config.Env) string {
 	pass := cmp.Or(os.Getenv("DB_PASSWORD"), "")
 	name := cmp.Or(os.Getenv("DB_NAME"), "weddingdb")
 	sslmode := cmp.Or(os.Getenv("DB_SSLMODE"), "disable")
-	return "postgresql://" + user + ":" + url.QueryEscape(pass) + "@" + host + ":" + port + "/" + name + "?sslmode=" + sslmode
+	u := url.URL{Scheme: "postgresql", User: url.UserPassword(user, pass), Host: net.JoinHostPort(host, port),
+		Path: "/" + name, RawQuery: url.Values{"sslmode": {sslmode}}.Encode()}
+	return u.String()
 }
 
 type App struct {
@@ -256,6 +259,7 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		&models.BanquetTable{},
 		&models.GuestRecord{},
 		&models.GuestTombstone{},
+		&models.AppliedMutation{},
 		&models.RefreshToken{},
 		&models.UserWedding{},
 		&models.HallElement{},
