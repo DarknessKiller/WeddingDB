@@ -47,6 +47,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   $effect(() => { editing = startEditing || createMode; });
   let saving = $state(false);
   let checkingIn = $state(false);
+  let checkingOut = $state(false);
 
   let localGuest = $state<Guest>();
   $effect(() => { localGuest = guest; });
@@ -295,8 +296,9 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   }
 
   async function handleCheckOut() {
-    if (!guest) return;
+    if (!guest || checkingOut) return;
     const wid = get(weddingId);
+    checkingOut = true;
     try {
       const status = await checkOutGuest(wid, guest.id);
       patchGuest(guest.id, { checkedIn: false, checkedInAt: undefined });
@@ -306,6 +308,8 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
       await refreshGuest();
     } catch (e: any) {
       addToast(e.message ?? 'Check-out failed', 'error');
+    } finally {
+      checkingOut = false;
     }
   }
 
@@ -522,7 +526,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
         <div class="pt-1 pb-3 sm:pb-4">
           {#if localGuest.checkedIn}
-            <button onclick={handleCheckOut} class="w-full py-2.5 sm:py-3 bg-emerald-50 text-emerald-700 rounded-xl text-sm font-semibold border border-emerald-200 hover:bg-emerald-100 transition-colors flex items-center justify-center gap-2">
+            <button onclick={handleCheckOut} disabled={checkingOut} class="w-full py-2.5 sm:py-3 bg-emerald-50 text-emerald-700 rounded-xl text-sm font-semibold border border-emerald-200 hover:bg-emerald-100 transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
               <CheckCircle2 class="w-4 h-4" /> Checked In — Tap to Check Out
             </button>
           {:else}
