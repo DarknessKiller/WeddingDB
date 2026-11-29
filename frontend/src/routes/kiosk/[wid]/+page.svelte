@@ -105,7 +105,7 @@ import X from 'lucide-svelte/icons/x';
         removeKioskCache(wid);
         return;
       }
-      showingCachedGuests = guestsLoaded;
+      showingCachedGuests = guestsLoaded || showingCachedGuests;
       // Only a network failure may fall back to cache. A 403 (rights removed),
       // 404 or 410 is a server refusal, not offline: showing cached names would
       // keep rendering a wedding the server just denied.
