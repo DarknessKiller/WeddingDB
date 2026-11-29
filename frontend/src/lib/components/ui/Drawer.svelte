@@ -21,6 +21,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   import { guestPatch } from '#lib/utils/guestPatch.ts';
   import { guestFormErrors } from '#lib/utils/reservation.ts';
   import { tableName as tableLabel } from '#lib/utils/tableName.ts';
+  import { DIETARY_OPTIONS, dietaryId, dietaryLabel } from '#lib/utils/dietary.ts';
   import { addToast } from '#lib/stores/index.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
   import { patchGuest } from '#lib/stores/guestEvents.ts';
@@ -203,7 +204,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     form.rsvp = guest.rsvp;
     form.isVip = guest.isVip;
     form.notes = guest.notes;
-    form.dietary = guest.dietaryRequirements;
+    form.dietary = guest.dietaryRequirements.map(dietaryId);
     form.angbaoAmt = guest.angbaoAmount != null ? String(guest.angbaoAmount) : '';
     form.giftItem = guest.giftItem ?? '';
     formStart = { ...form };
@@ -399,11 +400,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
           <div class="form-field">
             <div class="form-label">Dietary</div>
             <div class="dietary-chips">
-              {#each ['Halal', 'Vegetarian', 'Vegan', 'Gluten-Free', 'Nut-Free', 'No Seafood'] as opt}
+              {#each DIETARY_OPTIONS as opt}
                 <button type="button"
-                  onclick={() => { form.dietary = form.dietary.includes(opt) ? form.dietary.filter(d => d !== opt) : [...form.dietary, opt]; }}
-                  class={cn("dietary-chip", form.dietary.includes(opt) ? "dietary-chip-active" : "")}
-                >{opt}</button>
+                  onclick={() => { form.dietary = form.dietary.includes(opt.id) ? form.dietary.filter(d => d !== opt.id) : [...form.dietary, opt.id]; }}
+                  class={cn("dietary-chip", form.dietary.includes(opt.id) ? "dietary-chip-active" : "")}
+                >{opt.label}</button>
               {/each}
             </div>
           </div>
@@ -481,7 +482,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
             </div>
             <div class="chip-group">
               {#each localGuest.dietaryRequirements as req}
-                <span class="dietary-tag">{req}</span>
+                <span class="dietary-tag">{dietaryLabel(req)}</span>
               {/each}
             </div>
           </div>

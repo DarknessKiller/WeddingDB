@@ -14,6 +14,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   import { getLayout } from '#lib/api/layout.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
   import { tableName } from '#lib/utils/tableName.ts';
+  import { DIETARY_OPTIONS } from '#lib/utils/dietary.ts';
   import { reservationSchema as schema, seatSelectionError, closestEmptySeats, seatOccupant, tableHeadcount, reservationDirty, type ReservationForm as FormData } from '#lib/utils/reservation.ts';
   import type { BanquetTable, Guest, HallElement } from '#lib/types/index.ts';
   import HallMap from '#lib/components/seating/HallMap.svelte';
@@ -212,15 +213,6 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
     if (!Number.isFinite(n)) return 1;
     return Math.min(LIMITS.guestPax, Math.max(1, n));
   }
-
-  const DIETARY_OPTIONS = [
-    { id: 'halal', label: 'Halal' },
-    { id: 'vegetarian', label: 'Vegetarian' },
-    { id: 'vegan', label: 'Vegan' },
-    { id: 'gluten_free', label: 'Gluten-Free' },
-    { id: 'nut_free', label: 'Nut-Free' },
-    { id: 'seafood_free', label: 'No Seafood' },
-  ];
 
   function validate() {
     form.pax = clampPax(form.pax);
