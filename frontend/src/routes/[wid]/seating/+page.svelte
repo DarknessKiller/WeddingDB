@@ -508,12 +508,14 @@ import Pencil from 'lucide-svelte/icons/pencil';
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="md:hidden fixed inset-x-0 bottom-0 z-40 bg-white/95 backdrop-blur-xl border-t border-black/[0.06] rounded-t-2xl shadow-2xl animate-slide-up pb-[env(safe-area-inset-bottom)]"
       style="max-height: 60vh; transform: translateY({panelDragY}px); transition: {panelDragging ? 'none' : 'transform 300ms cubic-bezier(0.2, 0.8, 0.2, 1)'}"
-      ontouchstart={onPanelTouchStart}
-      ontouchmove={onPanelTouchMove}
-      ontouchend={onPanelTouchEnd}
     >
-      <!-- Pill dismiss (acts as drag handle) -->
-      <div class="flex justify-center py-2" role="presentation">
+      <!-- Pill dismiss (acts as drag handle): only it takes the swipe, so
+           scrolling the seat grid below never drags the panel. -->
+      <div class="flex justify-center py-2" role="presentation" style="touch-action: none;"
+        ontouchstart={onPanelTouchStart}
+        ontouchmove={onPanelTouchMove}
+        ontouchend={onPanelTouchEnd}
+      >
         <div class="w-10 h-1 bg-gray-300 rounded-full"></div>
       </div>
 
