@@ -77,9 +77,12 @@ Files: `backend/internal/{handlers,services,repository,models,utils}`.
   `context.Background()` belongs in bootstrap and detached workers.
 - `internal/utils` stays pure: no db, no http, no shared state. Model methods
   stay pure too: JSON marshaling and derivation.
-- Lock order: a write that touches guests or tables locks the wedding row first,
-  then the table row (`lockWedding`, `lockTable` in `services`). Another order
-  can deadlock against guest writes.
+- Lock order: a write that touches guests or tables locks the wedding row first
+  (`repository.LockWedding`), then the guest-id bucket lock(s)
+  (`repository.LockGuestIDs`, for a client-supplied guest id), then the table row
+  (`lockTable` in `services`). Another order can deadlock against guest writes. A
+  transaction takes all its bucket locks in one `LockGuestIDs` call: two calls
+  could interleave out of order and deadlock.
 - The wedding row lock sets `SET LOCAL lock_timeout = '5s'` (`repository.LockWedding`),
   so a waiter fails fast instead of holding a pool connection. The global error
   handler maps Postgres `55P03` to HTTP 503 "Busy saving another change, please

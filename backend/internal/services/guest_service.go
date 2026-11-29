@@ -207,9 +207,13 @@ func (s *GuestService) Create(ctx context.Context, g *models.GuestRecord, mutati
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if g.ID != uuid.Nil {
 			// Read under the wedding lock, so a concurrent retry of the same
-			// create sees the row the first one inserted.
+			// create sees the row the first one inserted. The guest-id lock
+			// serializes this id against a delete in another wedding.
 			if err := repository.LockWedding(tx, g.WeddingID); err != nil {
 				return weddingLockError(err)
+			}
+			if err := repository.LockGuestIDs(tx, g.ID); err != nil {
+				return err
 			}
 			repo := repository.NewGuestRepo(tx)
 			found, err := repo.FindByID(ctx, g.ID, g.WeddingID)
@@ -302,6 +306,9 @@ func (s *GuestService) Delete(ctx context.Context, id, weddingID uuid.UUID, muta
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := repository.LockWedding(tx, weddingID); err != nil {
 			return weddingLockError(err)
+		}
+		if err := repository.LockGuestIDs(tx, id); err != nil {
+			return err
 		}
 		repo := repository.NewGuestRepo(tx)
 		locked, err := repo.FindByIDForUpdate(ctx, id, weddingID)
@@ -597,6 +604,9 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 	}
 	weddingID := guests[0].WeddingID
 	ids := make([]uuid.UUID, len(guests))
+	// Only a caller-supplied id needs the guest-id lock below: an id minted here
+	// is fresh, so it can be neither tombstoned nor live in another wedding.
+	supplied := make([]uuid.UUID, 0, len(guests))
 	seen := make(map[uuid.UUID]bool, len(guests))
 	for i := range guests {
 		if guests[i].Pax < 1 {
@@ -607,6 +617,9 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 		}
 		if err := ValidateGuestText(&guests[i]); err != nil {
 			return 0, err
+		}
+		if guests[i].ID != uuid.Nil {
+			supplied = append(supplied, guests[i].ID)
 		}
 		// Minted here, not by the database, so the batch's own rows count
 		// toward a table's headcount as distinct guests.
@@ -632,6 +645,13 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 		total, err := s.guestCountLocked(tx, weddingID)
 		if err != nil {
 			return err
+		}
+		// Every caller-supplied id, in one call: the ids are global, so a delete
+		// of one of them in another wedding must not interleave with this insert.
+		if len(supplied) > 0 {
+			if err := repository.LockGuestIDs(tx, supplied...); err != nil {
+				return err
+			}
 		}
 		// Read under the wedding lock, so a concurrent retry of the same
 		// import sees the rows the first one inserted.
@@ -968,6 +988,9 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			if err := repository.LockWedding(tx, weddingID); err != nil {
 				return weddingLockError(err)
 			}
+			if err := repository.LockGuestIDs(tx, gid); err != nil {
+				return err
+			}
 			repo := repository.NewGuestRepo(tx)
 			stored, err := repo.FindByID(ctx, gid, weddingID)
 			if err == nil {
@@ -1104,6 +1127,11 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 		var losing, deleted *models.GuestRecord
 		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := repository.LockWedding(tx, weddingID); err != nil {
+				return err
+			}
+			// Both branches below write the tombstone, so the id is locked for
+			// both: another wedding's create of it waits here.
+			if err := repository.LockGuestIDs(tx, gid); err != nil {
 				return err
 			}
 			repo := repository.NewGuestRepo(tx)
