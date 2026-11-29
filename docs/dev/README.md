@@ -150,6 +150,18 @@ Store backups off-host and rehearse restores before relying on them.
 
 `--force` drops and recreates an existing target database. Leave it off and restore into a fresh name to keep the old data intact.
 
+### Pruning orphaned uploads
+
+A failed index append or a crash can leave files in `./uploads` that no `.hash-index` line names, and nothing reclaims them. `cmd/prune-uploads` lists or deletes them; run it from `backend` with the app stopped:
+
+```sh
+cd backend
+go run ./cmd/prune-uploads -dir ./uploads           # dry run, prints candidates and a count
+go run ./cmd/prune-uploads -dir ./uploads -delete   # removes them
+```
+
+It reads `<dir>/.hash-index` and only considers regular files directly in the directory, skipping dotfiles, symlinks and subdirectories. A missing index is an error and deletes nothing, and a failed delete makes the command exit non-zero. `-older` defaults to `24h`: younger files are never candidates, so an upload still being written is safe. Do not run it when the index may be missing or stale relative to the volume, such as after restoring the uploads archive without its index or restoring database and uploads separately.
+
 ### Updating
 
 ```sh
@@ -180,6 +192,8 @@ cd backend
 cp .env.example .env
 # Edit .env with your database credentials
 
+# The migrate job creates the schema; it needs only DATABASE_URL.
+go run ./cmd/migrate/
 go run ./cmd/server/
 ```
 
@@ -311,6 +325,8 @@ Jaeger UI at `http://localhost:16686`. Request spans record the route pattern, t
 | PATCH | `/api/weddings/{wid}/layout` | Save hall layout (atomic replace) |
 
 Guest limit: 1,000 guests per wedding, counted per person. A guest entry for a couple counts as two.
+
+Bulk import is strict per row, matching single create: a blank name or an `rsvp` outside confirmed/pending/declined/no_response rejects the whole request with 400, and no rows are imported.
 
 ### Reports and realtime
 

@@ -244,8 +244,7 @@ Files: `frontend/src/lib/utils/limits.ts` (`LIMITS`),
   only a write that carries `email`, so a legacy row can still edit other fields.
 - Passwords are ASCII only, 8 to 72 characters. `validatePassword` rejects every
   byte outside `!` to `~`. That keeps bytes and characters equal, which keeps
-  bcrypt's 72-byte limit from truncating. `services.HashPassword` pre-hashes
-  anything over 72 bytes with SHA-256 and marks the hash `{sha256}`.
+  bcrypt's 72-byte limit from truncating.
 
 ### Verify
 
