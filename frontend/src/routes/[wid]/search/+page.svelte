@@ -29,6 +29,8 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
   let hallHeight = $state(1000);
   let dataLoading = $state(true);
   let errored = $state(false);
+  // Once the layout has loaded, a failed refresh must not replace the map.
+  let layoutLoaded = $state(false);
   let highlightTableId = $state<string | null>(null);
   let showResults = $state(false);
   let sortCol = $state<string>('name');
@@ -91,6 +93,7 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
     if (!wid) return;
     elements = [];
     errored = false;
+    layoutLoaded = false;
     dataLoading = true;
     void init(wid);
   });
@@ -112,6 +115,7 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
       // Only fetch tables and layout here.
       const layout = await getLayout(forWid);
       if (forWid !== wid) return;
+      layoutLoaded = true;
       if (layout) {
         elements = layout.elements;
         hallWidth = layout.hallWidth;
@@ -119,7 +123,7 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
       }
     } catch {
       if (forWid !== wid) return;
-      errored = true;
+      errored = !layoutLoaded;
       addToast('Failed to load data', 'error');
     } finally {
       if (forWid === wid) dataLoading = false;
