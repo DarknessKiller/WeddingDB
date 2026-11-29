@@ -342,11 +342,17 @@ import Map from 'lucide-svelte/icons/map';
         elements: editElements,
         knownElementIds,
       });
-      addToast('Layout saved', 'success');
-      editMode = false;
-      await loadData();
     } catch (e: any) {
       addToast(e.message ?? 'Save failed', 'error');
+      return;
+    }
+    addToast('Layout saved', 'success');
+    editMode = false;
+    // The layout is already saved: a refresh failure must not read as a failed save.
+    try {
+      await loadData();
+    } catch (e: any) {
+      addToast('Layout saved; refresh failed', 'error');
     }
   }
 
