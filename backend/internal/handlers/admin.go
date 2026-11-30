@@ -84,6 +84,10 @@ func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error
 	if body.Email == "" || !services.ValidGuestEmail(body.Email) {
 		return nil, fuego.BadRequestError{Title: "Invalid email format"}
 	}
+	body.Name = strings.TrimSpace(body.Name)
+	if body.Name == "" {
+		return nil, fuego.BadRequestError{Title: "Name is required"}
+	}
 	if err := services.ValidateAdminText(body.Name, body.Email); err != nil {
 		return nil, fuego.BadRequestError{Title: err.Error()}
 	}
