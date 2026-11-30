@@ -2020,3 +2020,86 @@ func tombstoneElsewhere(t *testing.T, svc *GuestService, other, id uuid.UUID) {
 		t.Fatalf("tombstone delete = %v, want one applied result", res)
 	}
 }
+
+// A mutation older than the retention has lost the clamp time of its first
+// attempt, so the server skips it instead of writing at the raw client time.
+func TestSync_ReplayOlderThanRetentionIsSkipped(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-time.Minute)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Old", Pax: 1, CreatedAt: stored, UpdatedAt: stored})
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		MutationID:      "too-old",
+		Op:              SyncOpUpdate,
+		GuestID:         gid.String(),
+		ClientUpdatedAt: time.Now().Add(-AppliedMutationRetention - time.Hour),
+		Payload:         &SyncPayload{Name: "Revived", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "skipped" || res[0].Reason != "too old to replay" {
+		t.Fatalf("result = %+v, want skipped/too old to replay", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Old" {
+		t.Fatalf("name = %q, want the row untouched", g.Name)
+	}
+}
+
+// A sync create must match online Create: any tombstone this wedding owns on
+// the id skips the create, even when the create's time is later.
+func TestSync_CreateAfterOwnTombstoneIsSkipped(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	at := time.Now().Add(-time.Hour)
+	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: gid, WeddingID: wid, DeletedAt: at}).Error)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op:              SyncOpCreate,
+		GuestID:         gid.String(),
+		ClientUpdatedAt: at.Add(time.Minute),
+		Payload:         &SyncPayload{Name: "Ghost", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "skipped" || res[0].Reason != "deleted" {
+		t.Fatalf("create = %+v, want skipped/deleted", res[0])
+	}
+	if _, err := svc.Get(ctx, gid, wid); err == nil {
+		t.Fatal("create resurrected a guest the tombstone blocks")
+	}
+}
+
+// A base far in the future is a time the client could not have seen, so the
+// raise caps at now. Repeated writes cannot push the stored times ahead.
+func TestSync_FutureBaseDoesNotMoveStoredTimesPastNow(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	base := time.Now().Add(24 * time.Hour)
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored, UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+
+	for i := range 200 {
+		res, err := svc.Sync(ctx, wid, []SyncMutation{{
+			Op:              SyncOpUpdate,
+			GuestID:         gid.String(),
+			ClientUpdatedAt: stored.Add(-time.Hour),
+			BaseUpdatedAt:   &base,
+			Payload:         &SyncPayload{AngbaoAmt: new(200 + i), Name: "Seen", Pax: 1},
+		}})
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("write %d = %+v, want applied", i, res[0])
+		}
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if newest := newestWriteTime(g); newest.After(time.Now()) {
+		t.Fatalf("newest stored write = %v, want not past now", newest)
+	}
+}

@@ -42,18 +42,21 @@ stored time. Online and offline writes use this same rule.
   `baseUpdatedAt` cut to ms (or server time without one), so a replay keeps its
   time. The client sends `baseUpdatedAt` cut to ms, so the next ms is the first
   instant that beats the write it saw. A clamped create has no base: a retry
-  reuses the stored `created_at` and writes nothing, and a tombstone this
-  wedding owns on its id wins. A clamped update, check-in or check-out without a base edits a
+  reuses the stored `created_at` and writes nothing. A sync create for an id
+  this wedding tombstoned is skipped with reason "deleted", whatever the times,
+  same as online `Create`. A clamped update, check-in or check-out without a base edits a
   guest it created offline, so it takes that guest's `created_at` too; such a
   check-in writes its note on that tie. A seen `mutationId` is answered from
   `applied_mutations` before the write, so a tie carrying an id writes its
   note; only a legacy client without one guesses from the notes suffix.
   A slow `clientUpdatedAt` that is not past that same 1ms-after-base instant
-  is raised to it, because the edit came after the write it saw. The cap is
-  the later of server time and 1ms past the newest write time stored for the
+  is raised to it, because the edit came after the write it saw. It raises past
+  server time only when the base is not past the stored row's `updated_at`, a
+  time the client could have seen. A larger base caps at server time. A base
+  within the stored time caps at 1ms past the newest write time stored for the
   guest. A replica whose clock runs ahead stores times past this server's
-  clock, and an edit made against one of those must still win. A base past
-  every stored time is capped the same way.
+  clock, and an edit made against one of those must still win. Repeated writes
+  therefore cannot push stored times past server time.
   The clamp sets only the merge time. A check-in stores its arrival as
   `clientUpdatedAt` capped at server time, never the base it was clamped to.
 - A retry can run after the device's clock lead has passed, so its time is no
@@ -61,7 +64,9 @@ stored time. Online and offline writes use this same rule.
   written `mutationId` per wedding (`applied_mutations`) in the write's
   transaction and answers a seen id `applied` with the stored row, without
   writing. The time rules above cover clients that send no id. The daily cleanup
-  deletes rows older than 90 days, so a replay older than that applies again.
+  deletes rows older than `services.AppliedMutationRetention`, 90 days. A sync
+  mutation that carries an id and a `clientUpdatedAt` older than that is skipped
+  as too old to replay, because its first clamp time is gone.
 - Column groups: `name`, `email`, `pax`, `tableId`+`seatNum`, `rsvp`,
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   - `tableId` and `seatNum` form one group with one time. A seat only means

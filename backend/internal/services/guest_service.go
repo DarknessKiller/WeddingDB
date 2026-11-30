@@ -862,15 +862,20 @@ func failedSync(ctx context.Context, guestID string, err error) SyncResult {
 	return res
 }
 
-// storedWriteCap is the latest time a slow-clock edit may be raised to: server
-// now, or just past the newest write the server stored for the row. Those times
-// are server-issued, so a replica running ahead of this one does not make the
-// edit lose; a client base beyond them still caps here. A read outside the op's
-// lock is enough: the cap only grows with writes that already carry their own
-// (later) stamps.
-func (s *GuestService) storedWriteCap(ctx context.Context, weddingID, gid uuid.UUID, now time.Time) time.Time {
+// AppliedMutationRetention must outlast the longest offline window a queued
+// edit can replay in. A sync mutation carrying an id and a clientUpdatedAt
+// older than this is skipped as too old to replay, because its clamp time can
+// no longer be trusted. Bootstrap prunes applied_mutations with the same value.
+const AppliedMutationRetention = 90 * 24 * time.Hour
+
+// storedWriteCap is the latest time a slow-clock edit may be raised to. A base
+// past the row's updated_at is a time the client could not have seen, so it caps
+// at server now. A base within it caps at the newest stored write plus 1ms: a
+// replica whose clock runs ahead has stored times later than now, and an edit
+// made against one of those must still win when it syncs here.
+func (s *GuestService) storedWriteCap(ctx context.Context, weddingID, gid uuid.UUID, base, now time.Time) time.Time {
 	stored, err := repository.NewGuestRepo(s.db).FindByID(ctx, gid, weddingID)
-	if err != nil {
+	if err != nil || base.After(stored.UpdatedAt) {
 		return now
 	}
 	return latest(now, newestWriteTime(stored).Truncate(time.Millisecond).Add(time.Millisecond))
@@ -911,6 +916,13 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 		}
 	}
 
+	// A mutation id is only useful for a replay inside the retention. After it,
+	// the first attempt's clamp time is gone, so the raw client time could revive
+	// a delete or append a note twice. Skip it before any write.
+	if m.MutationID != "" && m.ClientUpdatedAt.Before(time.Now().Add(-AppliedMutationRetention)) {
+		return SyncResult{GuestID: m.GuestID, Status: "skipped", Reason: "too old to replay"}
+	}
+
 	// Skew clamp: never trust a client clock in the future, or a skewed device
 	// would win every LWW comparison from then on.
 	opTime := m.ClientUpdatedAt
@@ -934,11 +946,9 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 		// just-after-base instant as the future clamp, stable on replay.
 		if b := m.BaseUpdatedAt.Truncate(time.Millisecond).Add(time.Millisecond); opTime.Before(b) {
 			opTime = b
-			// Cap at what the server itself issued, not at now: a replica whose
-			// clock runs ahead has stored times later than now, and an edit made
-			// against one of those must still win when it syncs here. A base far
-			// beyond anything stored still caps, so a client cannot pin a time.
-			if cap := s.storedWriteCap(ctx, weddingID, gid, time.Now()); opTime.After(cap) {
+			// A base far beyond the row's updated_at still caps at now, so repeated
+			// writes cannot push stored times ahead of the server clock.
+			if cap := s.storedWriteCap(ctx, weddingID, gid, *m.BaseUpdatedAt, time.Now()); opTime.After(cap) {
 				opTime = cap
 			}
 		}
@@ -988,12 +998,11 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			// A replayed create must not bring back a guest deleted after it.
-			// Ties go to the delete, as in guestDeleteWins. A fresh clamp is
-			// later than any delete, yet a tombstone on a client id means this
-			// create already ran.
-			deletedAt, err := repo.DeletedAt(ctx, gid, weddingID)
-			if err == nil && (freshClamp || !deletedAt.Before(opTime)) {
+			// A replay must not bring back a guest deleted after it. A tombstone
+			// this wedding owns on the id means the create was already deleted,
+			// whatever the times, same as online Create.
+			_, err = repo.DeletedAt(ctx, gid, weddingID)
+			if err == nil {
 				return errSyncCreateDeleted
 			}
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {

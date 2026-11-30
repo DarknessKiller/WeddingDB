@@ -212,10 +212,6 @@ const (
 	tokenCleanupInterval = 24 * time.Hour
 	// tokenRetention keeps a week of expired tokens for debugging.
 	tokenRetention = 7 * 24 * time.Hour
-	// appliedMutationRetention must outlast the longest offline window a queued
-	// edit can replay in. The queue has no age limit, so an edit replayed after
-	// its row is pruned applies again under the normal time rules.
-	appliedMutationRetention = 90 * 24 * time.Hour
 )
 
 // startCleanup deletes expired refresh tokens and stale applied mutation ids
@@ -229,7 +225,7 @@ func startCleanup(tokenRepo *repository.TokenRepo, mutationRepo *repository.Appl
 			if _, err := tokenRepo.DeleteExpired(context.Background(), time.Now().Add(-tokenRetention)); err != nil {
 				log.Printf("Warning: delete expired refresh tokens failed: %v", err)
 			}
-			if _, err := mutationRepo.DeleteAppliedBefore(context.Background(), time.Now().Add(-appliedMutationRetention)); err != nil {
+			if _, err := mutationRepo.DeleteAppliedBefore(context.Background(), time.Now().Add(-services.AppliedMutationRetention)); err != nil {
 				log.Printf("Warning: prune applied mutations failed: %v", err)
 			}
 		}
@@ -379,6 +375,8 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		"CREATE INDEX IF NOT EXISTS idx_banquet_tables_wedding_name ON banquet_tables (wedding_id, name)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_wedding_id ON refresh_tokens (wedding_id)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens (expires_at)",
+		// The daily prune deletes by applied_at; without this it scans the table.
+		"CREATE INDEX IF NOT EXISTS idx_applied_mutations_applied_at ON applied_mutations (applied_at)",
 	}
 	for _, stmt := range indexes {
 		if err := db.Exec(stmt).Error; err != nil {
@@ -392,9 +390,9 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		return fmt.Errorf("delete expired refresh tokens: %w", err)
 	}
 
-	// Only a replay needs an applied mutation id, and a device offline longer
-	// than the retention just applies its edit again. See appliedMutationRetention.
-	if err := db.Where("applied_at < ?", time.Now().Add(-appliedMutationRetention)).Delete(&models.AppliedMutation{}).Error; err != nil {
+	// Only a replay needs an applied mutation id. A sync mutation older than the
+	// retention is skipped as too old to replay. See services.AppliedMutationRetention.
+	if _, err := repository.NewAppliedMutationRepo(db).DeleteAppliedBefore(ctx, time.Now().Add(-services.AppliedMutationRetention)); err != nil {
 		return fmt.Errorf("prune applied mutations: %w", err)
 	}
 

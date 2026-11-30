@@ -276,9 +276,13 @@ Design record: [ADR 001](docs/adr/001-offline-sync.md) and
   stored as app-shaped `Guest` objects. Read it back with `reviveGuest`, never
   `toGuest`. The kiosk uses its own key, `kiosk_cache_{wid}`.
 - The daily cleanup in `backend/internal/bootstrap/bootstrap.go` deletes
-  `applied_mutations` rows older than 90 days (`appliedMutationRetention`).
-  Keep the retention above the longest time a device stays offline. The queue
-  has no age limit, so an edit queued longer than the retention applies again.
+  `applied_mutations` rows older than 90 days
+  (`services.AppliedMutationRetention`). Keep the retention above the longest
+  time a device stays offline. A sync mutation that carries a mutation id and a
+  `clientUpdatedAt` older than the retention is answered `skipped` with reason
+  "too old to replay", before any write. Its first clamp time is gone, so
+  replaying it at the raw client time could revive a delete or append a note
+  twice.
 - Sync posts at most 100 mutations and at most 900 KB of UTF-8 JSON per request
   (`nextChunk` in `queue.ts`), so a batch stays under the 1 MiB body limit. The
   handler enforces the count (`maxSyncMutations`) and answers HTTP 400 above it.
@@ -369,11 +373,17 @@ list does not cover is a question for the owner, not a bug to fix.
    mutation id is answered from `applied_mutations` before the write, so a tie
    carrying an id writes its note; only a legacy client without one guesses
    from the notes suffix. A slow clock with a base is raised to the same
-   1ms-after-base instant. The cap is the later of server time and 1ms past
-   the newest write time stored for that guest. A replica whose clock runs
+   1ms-after-base instant. It raises past server time only when the base is not
+   past the stored row's `updated_at`, a time the client could have seen. A
+   larger base caps at server time. A base within the stored time caps at 1ms
+   past the newest write time stored for that guest. A replica whose clock runs
    ahead stores times past this server's clock, and an edit made against one of
-   those must still win here. A `baseUpdatedAt` past every stored time is capped
-   the same way, so a client cannot pin a far-future time. The clamp sets only the
+   those must still win here. So a client sending a base past every stored time cannot push stored
+   times past server time. A sync create for an id this wedding tombstoned is
+   `skipped` with reason "deleted", whatever the times, same as online `Create`.
+   A mutation carrying an id whose `clientUpdatedAt` is older than
+   `services.AppliedMutationRetention` is `skipped` as too old to replay. The
+   clamp sets only the
    merge time: a check-in stores its arrival as `clientUpdatedAt` capped at
    server time. A missing time fails. Tests: `TestSync_FutureClockClamped`,
    `TestSync_FutureClockCheckInStoresArrivalNotBase`,
@@ -385,6 +395,9 @@ list does not cover is a question for the owner, not a bug to fix.
    `TestSync_FutureClockTiedCheckInKeepsNote`, `TestSync_SlowClockEditBeatsSeenBase`,
    `TestSync_SlowClockEditBeatsFutureStoredTime`,
    `TestSync_SlowClockRaiseCappedAtStoredTime`,
+   `TestSync_FutureBaseDoesNotMoveStoredTimesPastNow`,
+   `TestSync_CreateAfterOwnTombstoneIsSkipped`,
+   `TestSync_ReplayOlderThanRetentionIsSkipped`,
    `TestSync_ZeroClientTimeFails`.
 7. **Offline validates like online.** A field the online API refuses fails the
    mutation without retry. Test: `TestSync_UpdateValidatesLikeOnline`,
