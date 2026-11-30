@@ -28,7 +28,7 @@ func NewFuegoServer(env Env, version string) *fuego.Server {
 		// Global middlewares wrap the whole handler, so preflights and raw Mux
 		// routes (SSE, report, /uploads) get CORS headers too; fuego.Use only
 		// wraps registered routes, and no OPTIONS route is registered.
-		fuego.WithCorsMiddleware(middleware.CORSMiddleware),
+		fuego.WithGlobalMiddlewares(middleware.CORSMiddleware),
 		fuego.WithEngineOptions(
 			fuego.WithErrorHandler(func(ctx context.Context, err error) error {
 				if _, ok := errors.AsType[*http.MaxBytesError](err); ok {

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -209,21 +210,30 @@ func TestCORSPreflightAnsweredForFuegoAndRawMuxRoutes(t *testing.T) {
 		t.Fatalf("reserve port: %v", err)
 	}
 	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
-	l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatalf("release port: %v", err)
+	}
 
 	s := NewFuegoServer(Env{Port: port}, "test")
 	fuego.Get(s, "/ping", func(fuego.ContextNoBody) (string, error) { return "pong", nil })
 	s.Mux.HandleFunc("GET /uploads/{file}", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	go func() { _ = s.Run() }()
-	t.Cleanup(func() { _ = s.Shutdown(t.Context()) })
+	go s.Run() //nolint:errcheck // returns http.ErrServerClosed once Shutdown runs
+	// t.Context is already cancelled when cleanups run, so shut down on a fresh one.
+	t.Cleanup(func() {
+		if err := s.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	})
 
 	addr := "127.0.0.1:" + port
 	for i := 0; ; i++ {
 		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 		if err == nil {
-			c.Close()
+			if err := c.Close(); err != nil {
+				t.Fatalf("close probe: %v", err)
+			}
 			break
 		}
 		if i > 300 {
@@ -243,7 +253,9 @@ func TestCORSPreflightAnsweredForFuegoAndRawMuxRoutes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", path, err)
 		}
-		res.Body.Close()
+		if err := res.Body.Close(); err != nil {
+			t.Fatalf("%s: close body: %v", path, err)
+		}
 		if res.StatusCode != http.StatusNoContent {
 			t.Errorf("%s preflight status = %d, want 204", path, res.StatusCode)
 		}
