@@ -1,5 +1,6 @@
 import { apiFetch, withTimeout } from './client';
 import type { HallLayoutData, HallElement } from '#lib/types/index.ts';
+import { elementFields } from '#lib/utils/layout.ts';
 
 export async function getLayout(wid: string): Promise<HallLayoutData> {
 	const res = await apiFetch(`/api/weddings/${wid}/layout`);
@@ -30,11 +31,9 @@ export async function saveLayout(wid: string, data: SaveLayoutPayload): Promise<
 		...data,
 		// Temp ids never reach the server; a nil baseline stays absent.
 		knownElementIds: data.knownElementIds?.filter((id) => !id.startsWith('new-')),
-		elements: data.elements.map(({ id, type, x, y, degree, width, height, name, color, textColor, strokeColor, opacity, zIndex }) => ({
-			id: id.startsWith('new-') ? '' : id,
-			type, x, y, degree, width, height, name,
-			color: color || '', textColor: textColor || '', strokeColor: strokeColor || '',
-			opacity: Number.isFinite(opacity) && opacity >= 0 && opacity <= 1 ? opacity : 1, zIndex
+		elements: data.elements.map((e) => ({
+			id: e.id.startsWith('new-') ? '' : e.id,
+			...elementFields(e)
 		}))
 	};
 	const res = await apiFetch(`/api/weddings/${wid}/layout`, {

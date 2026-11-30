@@ -89,10 +89,60 @@ export function rebaseTables(changed: BanquetTable[], base: BanquetTable[], remo
 	});
 }
 
+// The element fields a save sends, normalized the way the server stores them: saveLayout
+// sends them as they are here, so a body comparison matches the row read back. An undefined
+// colour is stored as '', and an opacity outside 0–1 (or absent) as 1.
+export function elementFields(e: HallElement) {
+	return {
+		type: e.type,
+		x: e.x,
+		y: e.y,
+		degree: e.degree,
+		width: e.width,
+		height: e.height,
+		name: e.name,
+		color: e.color || '',
+		textColor: e.textColor || '',
+		strokeColor: e.strokeColor || '',
+		opacity: Number.isFinite(e.opacity) && e.opacity >= 0 && e.opacity <= 1 ? e.opacity : 1,
+		zIndex: e.zIndex,
+	};
+}
+
+// The fields a stored element row and an editor element share: the server fills the rest
+// (id, weddingId, timestamps), so this is what identifies one body.
+export function elementBody(e: HallElement): string {
+	return JSON.stringify(elementFields(e));
+}
+
+// Every body sent this edit session for a new-* element, keyed by its client id. An element
+// can be sent several times with different bodies across failed attempts. Null means nothing
+// was sent yet, so the session's first save creates every new element.
+export type SentElements = Record<string, string[]>;
+
+// Record before the save request, so a thrown or unanswered save still counts. Call it with
+// the editor's elements, not the payload: an element adopted on this save already carries a
+// server id in the payload, but its new-* id is what a later retry matches.
+export function recordSentElements(sent: SentElements | null, elements: HallElement[]): SentElements {
+	const next: SentElements = { ...sent };
+	for (const e of elements) {
+		if (!e.id.startsWith('new-')) continue;
+		const bodies = next[e.id] ?? [];
+		const body = elementBody(e);
+		if (!bodies.includes(body)) next[e.id] = [...bodies, body];
+	}
+	return next;
+}
+
 // The layout save replaces every stored element missing from its payload. Rebase the
 // editor's snapshot onto the current server rows first: keep elements other devices
 // added since the editor opened, drop ones they deleted (their update would 404).
-export function rebaseElements(edited: HallElement[], base: HallElement[], remote: HallElement[], adoptOwnNew = false): HallElement[] {
+export function rebaseElements(
+	edited: HallElement[],
+	base: HallElement[],
+	remote: HallElement[],
+	sent: SentElements | null,
+): HallElement[] {
 	const remoteById = new Map(remote.map((e) => [e.id, e]));
 	const baseById = new Map(base.map((e) => [e.id, e]));
 	const known = new Set([...base, ...edited].map((e) => e.id));
@@ -109,28 +159,68 @@ export function rebaseElements(edited: HallElement[], base: HallElement[], remot
 		return { ...r, ...overrides } as HallElement;
 	};
 	// A save whose response was lost may have created our new elements already. Such a remote
-	// row has the same fields as a new-* element (the server adds weddingId and timestamps).
-	// Only a retry within one edit session (adoptOwnNew: an earlier save was sent, so its rows
-	// may exist) adopts: the new-* element takes that row's id so the retry updates it instead
-	// of creating a duplicate. Each remote row is claimed once, so identical new elements map
-	// one-to-one. On the first save of a session every own new-* element stays a create and
-	// every unknown remote row is kept, even one with the same body: that row may be another
-	// device's identical new element.
-	// shortcut: a new element edited after the failed save differs, so it still duplicates; a
-	// failed save that created nothing still adopts another device's identical new element.
-	const body = (e: HallElement) =>
-		JSON.stringify([e.type, e.x, e.y, e.degree, e.width, e.height, e.name, e.color, e.textColor, e.strokeColor, e.opacity, e.zIndex]);
+	// row has a body this session sent for a new-* element (the server adds id and timestamps).
+	// A retry within one edit session matches those bodies: the element takes the row's id and
+	// sends its current fields, so the server updates the row instead of creating a duplicate.
+	// Every body sent is recorded, so an element edited between two lost saves still matches on
+	// the body of an earlier attempt. The match is a maximum bipartite matching (Kuhn's
+	// augmenting paths seeded by a greedy pass), not a greedy pick per element: a greedy pick can
+	// take the only row a sibling element can use and leave that sibling created again, which
+	// stores one element too many. Edges are tried newest recorded body first, so a tie still
+	// prefers an element's latest version. One row per element, one element per row. Every
+	// unknown row no live element adopts is kept: it may be another device's element.
+	// Accepted limits: an element the user deleted or undid after a lost save comes back on the
+	// retry, and a retry after a save that created nothing can adopt another device's identical
+	// new element.
 	const unclaimed = remote.filter((e) => !known.has(e.id));
-	const claimed = new Set<string>();
-	const adopt = (e: HallElement): HallElement => {
-		if (!adoptOwnNew || !e.id.startsWith('new-')) return e;
-		const r = unclaimed.find((row) => !claimed.has(row.id) && body(row) === body(e));
-		if (!r) return e;
-		claimed.add(r.id);
-		return { ...e, id: r.id };
+	// Newest first.
+	const bodiesOf = (e: HallElement) => [...(sent?.[e.id] ?? [])].reverse();
+	const items = edited.filter((e) => e.id.startsWith('new-') || remoteById.has(e.id)).map(rebase);
+	const pending = items.filter((e) => bodiesOf(e).length > 0);
+	// row id -> index in pending, plus the reverse: an augmenting path moves a row from one
+	// element to another. The greedy pass first keeps the obvious pairing (row order, newest body
+	// first), then each still-unmatched element looks for an augmenting path, which never lowers
+	// the count and ends at a maximum matching.
+	const rowOwner = new Map<string, number>();
+	const ownedRow = new Map<number, string>();
+	// Serialized once: a stored row is compared against every recorded body, so re-serializing it
+	// per comparison dominated the save on a big layout.
+	const rowBodies = new Map(unclaimed.map((row) => [row.id, elementBody(row)]));
+	const take = (i: number, rowId: string) => {
+		rowOwner.set(rowId, i);
+		ownedRow.set(i, rowId);
 	};
+	for (const [i, e] of pending.entries()) {
+		for (const b of bodiesOf(e)) {
+			const row = unclaimed.find((r) => !rowOwner.has(r.id) && rowBodies.get(r.id) === b);
+			if (row) {
+				take(i, row.id);
+				break;
+			}
+		}
+	}
+	const augment = (i: number, seen: Set<string>): boolean => {
+		for (const b of bodiesOf(pending[i])) {
+			for (const row of unclaimed) {
+				if (rowBodies.get(row.id) !== b || seen.has(row.id)) continue;
+				seen.add(row.id);
+				const owner = rowOwner.get(row.id);
+				if (owner === undefined || augment(owner, seen)) {
+					take(i, row.id);
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	pending.forEach((_, i) => {
+		if (!ownedRow.has(i)) augment(i, new Set());
+	});
+	const adopted = new Map<string, string>();
+	for (const [i, rowId] of ownedRow) adopted.set(pending[i].id, rowId);
+	const taken = new Set(rowOwner.keys());
 	return [
-		...edited.filter((e) => e.id.startsWith('new-') || remoteById.has(e.id)).map(rebase).map(adopt),
-		...unclaimed.filter((e) => !claimed.has(e.id)),
+		...items.map((e) => (adopted.has(e.id) ? { ...e, id: adopted.get(e.id)! } : e)),
+		...unclaimed.filter((row) => !taken.has(row.id)),
 	];
 }

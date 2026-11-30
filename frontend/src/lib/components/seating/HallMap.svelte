@@ -6,7 +6,8 @@
   import EditToolbar from './EditToolbar.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
   import type { BanquetTable as BanquetTableType, HallElement, Guest } from '#lib/types/index.ts';
-  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements, shouldBlockHallNavigation } from '#lib/utils/layout.ts';
+  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements, recordSentElements, shouldBlockHallNavigation } from '#lib/utils/layout.ts';
+  import type { SentElements } from '#lib/utils/layout.ts';
   import { getLayout } from '#lib/api/layout.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
   import { get } from 'svelte/store';
@@ -65,9 +66,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   let history = $state<LayoutSnapshot[]>([]);
   let historyIndex = $state(-1);
   let baseline = $state<LayoutSnapshot | null>(null);
-  // True once a save was sent in this edit session: a later save may be a retry whose
-  // earlier attempt committed, so its new-* elements can adopt matching remote rows.
-  let saveSent = $state(false);
+  // Every new-* element body a save sent in this edit session: a later save may be a retry
+  // whose earlier attempt committed, so its new-* elements can adopt the matching remote rows.
+  let sentElements = $state<SentElements | null>(null);
   let dragStart = $state<{ id: string; x: number; y: number } | null>(null);
   let dragCancelled = $state(false);
   let groupStart = $state<Record<string, { x: number; y: number }> | null>(null);
@@ -135,7 +136,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     history = [snapshot];
     historyIndex = 0;
     baseline = snapshot;
-    saveSent = false;
+    sentElements = null;
   }
 
   function commit() {
@@ -238,7 +239,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
       history = [];
       historyIndex = -1;
       baseline = null;
-      saveSent = false;
+      sentElements = null;
     }
   });
 
@@ -859,7 +860,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     if (baseline) {
       try {
         const remote = await getLayout(get(weddingId));
-        elements = rebaseElements(editElements, baseline.elements, remote.elements, saveSent);
+        elements = rebaseElements(editElements, baseline.elements, remote.elements, sentElements);
         tables = rebaseTables(tables, baseline.tables, remote.tables);
         // Hall size the editor left alone keeps another device's resize.
         if (width === baseline.hallWidth) width = remote.hallWidth;
@@ -877,8 +878,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     const knownElementIds = baseline
       ? baseline.elements.map((e) => e.id).filter((id) => !id.startsWith('new-'))
       : undefined;
-    // Set before the call: a thrown or unanswered save may still have committed.
-    saveSent = true;
+    // Recorded from the editor, before the call: a thrown or unanswered save may still have
+    // committed, and an element adopted on this save is recorded under its new-* id.
+    sentElements = recordSentElements(sentElements, editElements);
     await onSaveLayout?.(tables, elements, width, height, knownElementIds);
   }
 
