@@ -293,6 +293,20 @@ describe('offline queue storage', () => {
 		for (let i = 0; i < localStorage.length; i++) expect(localStorage.getItem(localStorage.key(i)!)).not.toContain('bob@x.io');
 	});
 
+	it('keeps an edit queued while the discard confirm is open', async () => {
+		const { enqueue, getQueue, claimQueues } = await import('./queue');
+		await claimQueues('id-a', 'alice@x.io', () => true);
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue(ok([{ status: 'failed', reason: 'forbidden' }]));
+
+		// Another tab queues m2 while the dialog is up, then the user confirms.
+		const ask = vi.fn(() => { enqueue('w1', mutation(2)); return true; });
+		await claimQueues('id-b', 'bob@x.io', ask);
+
+		expect(ask).toHaveBeenCalledWith(1, 'a***@x.io');
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m2']);
+	});
+
 	it('clears the previous account cached guest lists when the owner changes', async () => {
 		const { claimQueues } = await import('./queue');
 		await claimQueues('id-a', 'alice@x.io', () => true);

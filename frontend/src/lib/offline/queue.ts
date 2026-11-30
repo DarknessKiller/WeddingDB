@@ -393,7 +393,10 @@ export async function claimQueues(
 			try { await syncQueue(wid); } catch {}
 		}
 		const left = queuedWeddings();
-		const count = left.reduce((n, wid) => n + getQueue(wid).length, 0);
+		// The exact mutations offered for discard: an edit another tab queues while the
+		// dialog is open must survive it, so only these ids may go.
+		const counted = new Map(left.map((wid) => [wid, new Set(getQueue(wid).map((m) => m.mutationId))]));
+		const count = [...counted.values()].reduce((n, s) => n + s.size, 0);
 		const prevLabel = localStorage.getItem(OWNER_LABEL_KEY) || 'the previous account';
 		// The previous account's cached guest lists hold emails and angbao amounts.
 		// Caches are not edits: they go even when the discard is declined.
@@ -401,12 +404,28 @@ export async function claimQueues(
 		// Declined: keep the edits. The owner still moves to this user, so the old
 		// owner returning later clears this user's caches and is asked again.
 		if (!count || confirmDiscard(count, prevLabel)) {
-			for (const wid of left) localStorage.removeItem(qkey(wid));
+			for (const wid of left) await discardQueued(wid, counted.get(wid)!);
 			notifyChanged();
 		}
 	}
 	localStorage.setItem(OWNER_KEY, ownerId);
 	localStorage.setItem(OWNER_LABEL_KEY, maskEmail(email));
+}
+
+/** Drop the mutations counted before the confirm, keeping any queued since. */
+function discardQueued(wid: string, ids: Set<string>): void | Promise<void> {
+	const write = () => {
+		try {
+			const q = getQueue(wid).filter((m) => !ids.has(m.mutationId));
+			if (q.length) setQueue(wid, q); else localStorage.removeItem(qkey(wid));
+		} catch {}
+	};
+	// Same lock as enqueue: an unlocked remove could delete an edit another tab is
+	// writing right now.
+	if (typeof navigator !== 'undefined' && navigator.locks) {
+		return navigator.locks.request(qkey(wid), write).catch(() => {});
+	}
+	write();
 }
 
 function queuedWeddings(): string[] {
