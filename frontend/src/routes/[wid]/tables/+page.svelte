@@ -116,6 +116,15 @@ import Map from 'lucide-svelte/icons/map';
     if (forWid !== wid) return;
     tables = layout.tables ?? [];
     publishTables(forWid);
+    // A refresh that lands before the user types a capacity adopts the server's:
+    // otherwise the stale open-time value trips the seated floor and blocks Save.
+    if (editingTable && formCapacity === formBaseline.capacity) {
+      const fresh = tables.find(t => t.id === editingTable?.id);
+      if (fresh) {
+        formCapacity = fresh.capacity;
+        formBaseline = { ...formBaseline, capacity: fresh.capacity };
+      }
+    }
     elements = layout.elements ?? [];
     hallWidth = layout.hallWidth ?? 860;
     hallHeight = layout.hallHeight ?? 1000;

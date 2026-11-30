@@ -25,7 +25,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   import { DIETARY_OPTIONS, dietaryId, dietaryLabel } from '#lib/utils/dietary.ts';
   import { addToast } from '#lib/stores/index.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
-  import { patchGuest } from '#lib/stores/guestEvents.ts';
+  import { guestMap } from '#lib/stores/guestEvents.ts';
   import { updateGuest, createGuest, checkInGuest, checkOutGuest, unassignSeat, getGuest, ConflictError } from '#lib/api/guests.ts';
   import { toGuest } from '#lib/utils/guestTransform.ts';
   import { get } from 'svelte/store';
@@ -297,11 +297,9 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     const wid = get(weddingId);
     try {
       const status = await checkInGuest(wid, target.id, notes);
-      // Notes are appended by the server and echoed back over SSE (or by the
-      // offline optimisticPatch when queued) — appending here too duplicated them.
-      const checkedInAt = new Date();
-      patchGuest(target.id, { checkedIn: true, checkedInAt, rsvp: 'confirmed' });
-      localGuest = { ...target, checkedIn: true, checkedInAt, rsvp: 'confirmed' };
+      // Notes and the check-in state come from the server row or the offline
+      // patch, already written to the store with its own guards.
+      localGuest = get(guestMap).get(target.id);
       showCheckInModal = false;
       if (status === 'queued') addToast(`${target.name} check-in queued offline; not checked in yet`, 'info');
       else addToast(`${target.name} checked in`, 'success');
@@ -322,14 +320,16 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   async function handleCheckOut() {
     if (!guest || checkingOut) return;
+    // Close is allowed mid-request and nulls the prop; keep this guest.
+    const target = guest;
     const wid = get(weddingId);
     checkingOut = true;
     try {
-      const status = await checkOutGuest(wid, guest.id);
-      patchGuest(guest.id, { checkedIn: false, checkedInAt: undefined });
-      localGuest = { ...guest, checkedIn: false, checkedInAt: undefined };
-      if (status === 'queued') addToast(`${guest.name} check-out queued offline; not checked out yet`, 'info');
-      else addToast(`${guest.name} checked out`, 'success');
+      const status = await checkOutGuest(wid, target.id);
+      // checkOutGuest patched the store unless a newer row already landed.
+      localGuest = get(guestMap).get(target.id);
+      if (status === 'queued') addToast(`${target.name} check-out queued offline; not checked out yet`, 'info');
+      else addToast(`${target.name} checked out`, 'success');
       await refreshGuest();
     } catch (e: any) {
       addToast(e.message ?? 'Check-out failed', 'error');
@@ -349,13 +349,15 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   async function confirmUnassign() {
     if (!guest) return;
     showUnassignConfirm = false;
+    // The drawer can close while the request runs; keep this guest.
+    const target = guest;
     const wid = get(weddingId);
     try {
-      const status = await unassignSeat(wid, guest.id);
-      patchGuest(guest.id, { tableId: null, seatNumber: null });
-      localGuest = { ...guest, tableId: null, seatNumber: null };
-      if (status === 'queued') addToast(`${guest.name} unassign queued offline; not unassigned yet`, 'info');
-      else addToast(`${guest.name} unassigned from table`, 'success');
+      const status = await unassignSeat(wid, target.id);
+      // unassignSeat patched the store unless a newer row already landed.
+      localGuest = get(guestMap).get(target.id);
+      if (status === 'queued') addToast(`${target.name} unassign queued offline; not unassigned yet`, 'info');
+      else addToast(`${target.name} unassigned from table`, 'success');
     } catch (e: any) {
       addToast(e.message ?? 'Unassign failed', 'error');
     }
