@@ -82,7 +82,7 @@ import Map from 'lucide-svelte/icons/map';
   let formVip = $state(false);
   // The name/isVip the drawer opened with: a save keeps the server's value for
   // any field the user did not touch, so it cannot undo another device's edit.
-  let formBaseline = $state<{ name: string; isVip: boolean }>({ name: '', isVip: false });
+  let formBaseline = $state<{ name: string; isVip: boolean; capacity: number }>({ name: '', isVip: false, capacity: 0 });
   let saving = $state(false);
 
   const drawerOccupied = $derived(editingTable ? getOcc(editingTable.id).occupied : 0);
@@ -177,7 +177,7 @@ import Map from 'lucide-svelte/icons/map';
     formName = '';
     formCapacity = 10;
     formVip = false;
-    formBaseline = { name: formName, isVip: formVip };
+    formBaseline = { name: formName, isVip: formVip, capacity: formCapacity };
     showDrawer = true;
   }
 
@@ -187,7 +187,7 @@ import Map from 'lucide-svelte/icons/map';
     formName = table.name;
     formCapacity = table.capacity;
     formVip = table.isVip;
-    formBaseline = { name: formName, isVip: formVip };
+    formBaseline = { name: formName, isVip: formVip, capacity: formCapacity };
     showDrawer = true;
     // Best-effort floor refresh; the save reads fresh coordinates itself.
     loadData().catch(() => {});
@@ -228,9 +228,10 @@ import Map from 'lucide-svelte/icons/map';
       // drawer was opened with.
       const name = formName !== formBaseline.name ? formName : (target?.name ?? formName);
       const isVip = formVip !== formBaseline.isVip ? formVip : (target ? target.isVip : formVip);
+      const capacity = formCapacity !== formBaseline.capacity ? formCapacity : (target?.capacity ?? formCapacity);
       const data: TableCreateData = {
         name: name || nextTableName(tables),
-        capacity: formCapacity,
+        capacity,
         x: target ? target.x : pos.x,
         y: target ? target.y : pos.y,
         degree: target ? target.degree : 0,
@@ -385,7 +386,7 @@ import Map from 'lucide-svelte/icons/map';
     contextMenu = null;
     showDeleteConfirm = false;
     deleteTarget = null;
-    formBaseline = { name: '', isVip: false };
+    formBaseline = { name: '', isVip: false, capacity: 0 };
     retry();
   });
 </script>
