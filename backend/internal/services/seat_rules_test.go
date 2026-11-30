@@ -331,6 +331,31 @@ func TestBulkCreate_LargeBatchResyncs(t *testing.T) {
 	}
 }
 
+// Deleting a table that seats many guests sends one resync, not one event per
+// unseated guest, which would overflow each client's 64-event buffer.
+func TestTableDelete_ManyGuestsResyncs(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	hub := testSSEHub(t)
+	tables := NewTableService(repository.NewTableRepo(db), hub, db)
+	tid := seedTable(t, svc, wid, "T1", bulkResyncThreshold+1)
+	for i := range bulkResyncThreshold + 1 {
+		seat := i + 1
+		testutil.NoErr(t, db.Create(&models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "G", Pax: 1, TableID: &tid, SeatNum: &seat}).Error)
+	}
+	client := testSubscribe(t, hub, wid)
+	t.Cleanup(func() { hub.Unsubscribe(client) })
+
+	testutil.NoErr(t, tables.Delete(t.Context(), tid, wid))
+	select {
+	case <-client.Done:
+	case <-time.After(time.Second):
+		t.Fatal("client was not asked to resync after deleting a full table")
+	}
+	if n := len(client.Chan); n != 0 {
+		t.Fatalf("client received %d per-guest events, want 0", n)
+	}
+}
+
 // A huge seatNum must not overflow seatNum+pax-1 past the capacity check.
 func TestAssignSeat_RejectsOverflowingSeatNum(t *testing.T) {
 	svc, _, wid := newGuestSyncService(t)

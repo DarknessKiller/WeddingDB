@@ -184,9 +184,10 @@ func (h *SSEHub) subscribeRedis() {
 	// the subscriber was down are lost, so a re-subscribe must close local
 	// streams and let each client reconnect and refetch a snapshot.
 	ch := h.pubsub.ChannelWithSubscriptions()
-	// When both startup calls failed, the first Subscription comes from a later
-	// reconnect, after clients may have joined, so it must close streams too.
-	confirmed := subErr != nil && pingErr != nil
+	// After a failed Ping the first Subscription can come from a later reconnect,
+	// after clients joined, so it must close streams too. An extra close at boot
+	// costs one reconnect.
+	confirmed := pingErr != nil
 	for {
 		select {
 		case <-h.ctx.Done():

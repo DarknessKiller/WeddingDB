@@ -133,8 +133,15 @@ func (s *TableService) Delete(ctx context.Context, id, weddingID uuid.UUID) erro
 		}
 		return err
 	}
-	for i := range affected {
-		s.sseHub.publishGuest("update", &affected[i], weddingID)
+	if len(affected) > bulkResyncThreshold && s.sseHub != nil {
+		// One resync instead of a burst that would overflow every client's
+		// event buffer and force the same reconnect anyway.
+		s.sseHub.reconnectWedding(weddingID)
+		s.sseHub.broadcastResync(context.Background(), weddingID)
+	} else {
+		for i := range affected {
+			s.sseHub.publishGuest("update", &affected[i], weddingID)
+		}
 	}
 	s.sseHub.publishTablesChanged(weddingID)
 	return nil
