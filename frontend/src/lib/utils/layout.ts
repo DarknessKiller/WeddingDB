@@ -92,7 +92,7 @@ export function rebaseTables(changed: BanquetTable[], base: BanquetTable[], remo
 // The layout save replaces every stored element missing from its payload. Rebase the
 // editor's snapshot onto the current server rows first: keep elements other devices
 // added since the editor opened, drop ones they deleted (their update would 404).
-export function rebaseElements(edited: HallElement[], base: HallElement[], remote: HallElement[]): HallElement[] {
+export function rebaseElements(edited: HallElement[], base: HallElement[], remote: HallElement[], adoptOwnNew = false): HallElement[] {
 	const remoteById = new Map(remote.map((e) => [e.id, e]));
 	const baseById = new Map(base.map((e) => [e.id, e]));
 	const known = new Set([...base, ...edited].map((e) => e.id));
@@ -109,13 +109,28 @@ export function rebaseElements(edited: HallElement[], base: HallElement[], remot
 		return { ...r, ...overrides } as HallElement;
 	};
 	// A save whose response was lost may have created our new elements already. Such a remote
-	// row has the same fields as a new-* element (the server adds weddingId and timestamps); it is ours, and the retry recreates it.
-	// shortcut: a new element edited after the failed save differs, so it still duplicates.
+	// row has the same fields as a new-* element (the server adds weddingId and timestamps).
+	// Only a retry within one edit session (adoptOwnNew: an earlier save was sent, so its rows
+	// may exist) adopts: the new-* element takes that row's id so the retry updates it instead
+	// of creating a duplicate. Each remote row is claimed once, so identical new elements map
+	// one-to-one. On the first save of a session every own new-* element stays a create and
+	// every unknown remote row is kept, even one with the same body: that row may be another
+	// device's identical new element.
+	// shortcut: a new element edited after the failed save differs, so it still duplicates; a
+	// failed save that created nothing still adopts another device's identical new element.
 	const body = (e: HallElement) =>
 		JSON.stringify([e.type, e.x, e.y, e.degree, e.width, e.height, e.name, e.color, e.textColor, e.strokeColor, e.opacity, e.zIndex]);
-	const ownNew = new Set(edited.filter((e) => e.id.startsWith('new-')).map(body));
+	const unclaimed = remote.filter((e) => !known.has(e.id));
+	const claimed = new Set<string>();
+	const adopt = (e: HallElement): HallElement => {
+		if (!adoptOwnNew || !e.id.startsWith('new-')) return e;
+		const r = unclaimed.find((row) => !claimed.has(row.id) && body(row) === body(e));
+		if (!r) return e;
+		claimed.add(r.id);
+		return { ...e, id: r.id };
+	};
 	return [
-		...edited.filter((e) => e.id.startsWith('new-') || remoteById.has(e.id)).map(rebase),
-		...remote.filter((e) => !known.has(e.id) && !ownNew.has(body(e))),
+		...edited.filter((e) => e.id.startsWith('new-') || remoteById.has(e.id)).map(rebase).map(adopt),
+		...unclaimed.filter((e) => !claimed.has(e.id)),
 	];
 }

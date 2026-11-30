@@ -179,7 +179,22 @@ describe('rebaseElements', () => {
 	it('does not duplicate a new element whose earlier save committed but lost its response', () => {
 		const a = el('a', 0), fresh = el('new-1', 10);
 		const committed = { ...fresh, id: 'server-uuid', weddingId: 'w', createdAt: 't' };
-		expect(rebaseElements([a, fresh], [a], [a, committed]).map((e) => e.id)).toEqual(['a', 'new-1']);
+		expect(rebaseElements([a, fresh], [a], [a, committed], true).map((e) => e.id)).toEqual(['a', 'server-uuid']);
+	});
+	it('creates a new element and keeps another device identical row on the first save of a session', () => {
+		const fresh = el('new-1', 10);
+		const theirs = { ...fresh, id: 'server-uuid', weddingId: 'w' };
+		expect(rebaseElements([fresh], [], [theirs], false).map((e) => e.id)).toEqual(['new-1', 'server-uuid']);
+	});
+	it('maps two identical new elements to two distinct committed rows', () => {
+		const one = el('new-1', 10), two = el('new-2', 10);
+		const r1 = { ...one, id: 'server-1', weddingId: 'w' }, r2 = { ...one, id: 'server-2', weddingId: 'w' };
+		expect(rebaseElements([one, two], [], [r1, r2], true).map((e) => e.id)).toEqual(['server-1', 'server-2']);
+	});
+	it('leaves the extra new element a create when only one committed row matches', () => {
+		const one = el('new-1', 10), two = el('new-2', 10);
+		const r1 = { ...one, id: 'server-1', weddingId: 'w' };
+		expect(rebaseElements([one, two], [], [r1], true).map((e) => e.id)).toEqual(['server-1', 'new-2']);
 	});
 	it('takes both editor x and y when it only nudged x, never mixing axes with the remote move', () => {
 		const a = el('a', 0);

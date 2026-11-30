@@ -65,6 +65,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   let history = $state<LayoutSnapshot[]>([]);
   let historyIndex = $state(-1);
   let baseline = $state<LayoutSnapshot | null>(null);
+  // True once a save was sent in this edit session: a later save may be a retry whose
+  // earlier attempt committed, so its new-* elements can adopt matching remote rows.
+  let saveSent = $state(false);
   let dragStart = $state<{ id: string; x: number; y: number } | null>(null);
   let dragCancelled = $state(false);
   let groupStart = $state<Record<string, { x: number; y: number }> | null>(null);
@@ -132,6 +135,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     history = [snapshot];
     historyIndex = 0;
     baseline = snapshot;
+    saveSent = false;
   }
 
   function commit() {
@@ -234,6 +238,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
       history = [];
       historyIndex = -1;
       baseline = null;
+      saveSent = false;
     }
   });
 
@@ -854,7 +859,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     if (baseline) {
       try {
         const remote = await getLayout(get(weddingId));
-        elements = rebaseElements(editElements, baseline.elements, remote.elements);
+        elements = rebaseElements(editElements, baseline.elements, remote.elements, saveSent);
         tables = rebaseTables(tables, baseline.tables, remote.tables);
         // Hall size the editor left alone keeps another device's resize.
         if (width === baseline.hallWidth) width = remote.hallWidth;
@@ -872,6 +877,8 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     const knownElementIds = baseline
       ? baseline.elements.map((e) => e.id).filter((id) => !id.startsWith('new-'))
       : undefined;
+    // Set before the call: a thrown or unanswered save may still have committed.
+    saveSent = true;
     await onSaveLayout?.(tables, elements, width, height, knownElementIds);
   }
 
