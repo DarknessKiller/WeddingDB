@@ -431,6 +431,9 @@ func TestReport_PlaceholderAndZeroAngbao(t *testing.T) {
 
 	data, _, err := svc.GenerateCSV(context.Background(), wid)
 	testutil.NoErr(t, err)
+	if !bytes.HasPrefix(data, []byte("\uFEFF")) {
+		t.Fatalf("CSV export must start with a UTF-8 BOM so Excel reads CJK names: %q", data)
+	}
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.FieldsPerRecord = -1
 	records, err := reader.ReadAll()

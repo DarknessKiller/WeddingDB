@@ -93,6 +93,9 @@ func (s *ReportService) GenerateCSV(ctx context.Context, weddingID uuid.UUID) ([
 	rows, summary := s.buildRows(guests, tableMap)
 
 	var buf bytes.Buffer
+	// Excel on Windows reads a BOM-less CSV as ANSI, turning CJK names into
+	// mojibake; the BOM makes it decode the file as UTF-8.
+	buf.WriteString("\uFEFF")
 	w := csv.NewWriter(&buf)
 
 	// Header
