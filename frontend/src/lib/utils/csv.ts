@@ -91,6 +91,64 @@ export interface CsvGuestRow {
 	seat?: number;
 }
 
+// Ids are minted per file read, so pressing Import again after a lost response skips the rows
+// the server already wrote. Picking the same file again after a failed import must reuse
+// those ids: new ids would import the rows an earlier chunk wrote twice. Reuse is per row, on
+// the parsed fields (the id ignored), so fixing one bad row keeps every other row's id and a
+// row that moved keeps it too. Identical rows pair up one-to-one in order.
+// shortcut: the attempts this reuses ids from live in page memory only, so a reload loses them,
+// and the half-match threshold in pickImportAttempt is a heuristic: a heavily edited retry of
+// the same file mints new ids for its changed rows.
+const rowFields = (row: object) => JSON.stringify(Object.entries(row).filter(([key]) => key !== 'id'));
+
+export function reuseImportIds<R extends object, T extends { id?: string }>(rows: R[], previous: T[], mint: () => string): (R & { id: string })[] {
+	const spare = new Map<string, string[]>();
+	for (const row of previous) {
+		if (!row.id) continue;
+		const key = rowFields(row);
+		spare.set(key, [...(spare.get(key) ?? []), row.id]);
+	}
+	// Accepted limit: a row edited after an earlier chunk already wrote it gets a new id, so the
+	// old version stays and the edited one is added.
+	return rows.map((row) => ({ ...row, id: spare.get(rowFields(row))?.shift() ?? mint() }));
+}
+
+// Which unfinished import a freshly picked file is a retry of: the attempt with the most rows
+// whose fields match it, ties going to the newest. Null unless at least half of the new rows
+// match, so an unrelated file does not take another attempt's ids (a guest with identical CSV
+// fields would be dropped as already imported).
+export function pickImportAttempt<T extends { id?: string }>(rows: object[], attempts: T[][]): T[] | null {
+	let best: T[] | null = null;
+	let bestMatches = 0;
+	for (const attempt of [...attempts].reverse()) {
+		const spare = new Map<string, number>();
+		for (const row of attempt) spare.set(rowFields(row), (spare.get(rowFields(row)) ?? 0) + 1);
+		let matches = 0;
+		for (const row of rows) {
+			const key = rowFields(row);
+			const left = spare.get(key) ?? 0;
+			if (left > 0) {
+				spare.set(key, left - 1);
+				matches++;
+			}
+		}
+		// Newest wins a tie: attempts are visited newest first, so only a strict win replaces.
+		if (matches > bestMatches) {
+			best = attempt;
+			bestMatches = matches;
+		}
+	}
+	return bestMatches * 2 >= rows.length ? best : null;
+}
+
+// A retried import re-sends the whole preview, but the server already holds the rows an
+// earlier chunk wrote: they carry their client ids. Drop them before resolving, or their pax
+// and seats count twice and the remaining rows on a shared table lose their seat.
+export function dropImportedRows<T extends { id?: string }>(rows: T[], existing: Iterable<string>): T[] {
+	const ids = new Set(existing);
+	return rows.filter((r) => !r.id || !ids.has(r.id));
+}
+
 // resolveImportTables matches a CSV table name to a known table and drops the
 // seat when the table did not resolve: the API rejects a seat without a table.
 // A seat range past the table's capacity is dropped too: the API rejects the

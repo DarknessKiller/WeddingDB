@@ -11,7 +11,7 @@
   import { syncQueue, getQueue, QUEUE_CAP, nextByteChunk } from '#lib/offline/queue.ts';
   import type { GuestImportData } from '#lib/api/guests.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
-  import { parseCsv, csvToGuests, resolveImportTables, type CsvGuestRow } from '#lib/utils/csv.ts';
+  import { parseCsv, csvToGuests, dropImportedRows, pickImportAttempt, reuseImportIds, resolveImportTables, type CsvGuestRow } from '#lib/utils/csv.ts';
   import { downloadBlob } from '#lib/utils/download.ts';
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
   import { listTables } from '#lib/api/tables.ts';
@@ -94,6 +94,16 @@ import Users from 'lucide-svelte/icons/users';
   // the one that replaced it (a success resets `importing` so the modal can be
   // reopened, and the reopened import reuses the same flag).
   let importRun = 0;
+  // Previews an import was sent with but did not finish, newest last. Their client ids must
+  // survive closing the modal, a bad pick and an unrelated import in between, or the rows an
+  // earlier chunk wrote import twice. Cleared only per finished attempt and on a wedding switch.
+  let unfinishedImports: { wid: string; rows: GuestImportData[] }[] = [];
+  const UNFINISHED_IMPORT_CAP = 5;
+
+  // The unfinished import attempts of one wedding, oldest first.
+  function unfinished(w: string): GuestImportData[][] {
+    return unfinishedImports.filter((a) => a.wid === w).map((a) => a.rows);
+  }
 
   let wid = $state('');
 
@@ -106,6 +116,8 @@ import Users from 'lucide-svelte/icons/users';
       // The old import must not touch the flag of one started here.
       importRun++;
       importing = false;
+      // Another wedding's unfinished imports must not hand this one their ids.
+      unfinishedImports = [];
       importPreview = [];
       importFile = null;
       importError = '';
@@ -408,6 +420,8 @@ import Users from 'lucide-svelte/icons/users';
     if (!file) return;
     importFile = file;
     importError = '';
+    // Ids to reuse come from the unfinished import this file retries (pickImportAttempt
+    // below), so closing the modal or importing another file in between keeps them.
     // A failed read must not leave the previous file's rows importable.
     importPreview = [];
     const readId = ++importReadId;
@@ -423,8 +437,11 @@ import Users from 'lucide-svelte/icons/users';
         }
         importError = dropped > 0 ? `${dropped} row(s) skipped: missing name or a value over the field limit.` : '';
         // IDs are minted once per file, so pressing Import again after a lost
-        // response skips the rows the server already wrote.
-        importPreview = guests.map(g => ({ ...g, id: genId() }));
+        // response skips the rows the server already wrote. A row picked again keeps
+        // its id; only a row with no unused match gets a new one.
+        // importPreview is empty here (cleared on pick), so only an unfinished attempt can match.
+        const previous = pickImportAttempt(guests, unfinished(wid)) ?? [];
+        importPreview = reuseImportIds(guests, previous, genId);
       } catch (err) {
         importError = `Failed to parse CSV file${err instanceof Error ? `: ${err.message}` : ''}.`;
       }
@@ -465,8 +482,11 @@ import Users from 'lucide-svelte/icons/users';
       // The store can be empty because its own load failed; the server would then
       // reject the whole import. Fetch an unshared fresh list for the headcount.
       let headcountGuests = allGuests;
+      // Client ids the server already holds, so a retry does not resolve them again.
+      let storedIds: string[] = [];
       try {
         const freshRows = (await fetchAllGuests(forWid, { shared: false })).map(toGuest);
+        storedIds = freshRows.map((g) => g.id);
         // A queued edit can be ahead of the server (unassign, delete, move). Keep
         // both the server row and the optimistic row for a queued guest: seats and
         // headcount may overcount, which leaves a CSV row unseated instead of
@@ -487,7 +507,11 @@ import Users from 'lucide-svelte/icons/users';
         for (let i = 0; i < g.pax; i++) seats.add(g.seatNumber + i);
         existingSeats[g.tableId] = seats;
       }
-      const { rows: resolved, unresolved } = resolveImportTables(preview, currentTables, existingPax, existingSeats);
+      // A retry re-sends rows an earlier chunk already wrote: the server skips their ids, but
+      // resolving them again counts their pax and seats twice.
+      const pending = dropImportedRows(preview, storedIds);
+      const alreadyImported = preview.length - pending.length;
+      const { rows: resolved, unresolved } = resolveImportTables(pending, currentTables, existingPax, existingSeats);
       if (unresolved > 0) {
         addToast(`${unresolved} row(s) kept unseated: table name missing or not found, seat already taken, or table capacity exceeded`, 'error');
       }
@@ -505,6 +529,11 @@ import Users from 'lucide-svelte/icons/users';
       }));
       // The server caps a request body at 1 MiB, so a large CSV goes up in
       // byte-bounded chunks. Rows keep their client ids, so a retry is idempotent.
+      // Kept until this import completes: a partly written file must be reused with
+      // the same ids even after the modal is closed.
+      // Re-pressing Import on the same preview must not push the same array again and evict
+      // another file's attempt.
+      unfinishedImports = [...unfinishedImports.filter((a) => a.rows !== preview), { wid: forWid, rows: preview }].slice(-UNFINISHED_IMPORT_CAP);
       let imported = 0;
       for (let start = 0; start < rows.length; ) {
         const chunk = nextByteChunk(rows, start);
@@ -520,7 +549,14 @@ import Users from 'lucide-svelte/icons/users';
         start += chunk.length;
       }
       if (forWid !== wid || run !== importRun) return;
-      addToast(`Imported ${imported} guest(s)${imported === 0 ? ' (already-present rows skipped)' : ''}`, 'success');
+      const notes: string[] = [];
+      if (alreadyImported > 0) notes.push(`${alreadyImported} already imported`);
+      else if (imported === 0) notes.push('already-present rows skipped');
+      addToast(`Imported ${imported} guest(s)${notes.map((n) => `, ${n}`).join('')}`, 'success');
+      // Fully imported: every attempt that wrote any of these ids is done too. A leftover one
+      // would hand these ids to a later import, and the server skips them as already written.
+      const done = new Set(preview.map((r) => r.id));
+      unfinishedImports = unfinishedImports.filter((a) => !a.rows.some((r) => done.has(r.id)));
       // The modal may have been reopened (importReadId bumped) while this ran.
       if (importReadId === readId) {
         showImportModal = false;
