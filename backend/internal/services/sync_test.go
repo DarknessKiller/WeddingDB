@@ -1652,6 +1652,61 @@ func TestSync_SlowClockEditBeatsSeenBase(t *testing.T) {
 	}
 }
 
+// A slow-clock edit made after the device saw a server write must beat that
+// write even when the write came from a replica whose clock runs ahead of this
+// one: the raise caps at the stored time the server issued, not at now.
+func TestSync_SlowClockEditBeatsFutureStoredTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(2 * time.Minute).Truncate(time.Millisecond)
+	base := stored
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored.Add(-time.Hour), UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: stored.Add(-time.Hour), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "Seen", Pax: 1, AngbaoAmt: new(200)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("update = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.AngbaoAmt == nil || *g.AngbaoAmt != 200 {
+		t.Fatalf("angbao = %v, want 200", g.AngbaoAmt)
+	}
+}
+
+// A base far beyond anything stored is still client-supplied, so the raise caps
+// at the newest stored write, not at the base.
+func TestSync_SlowClockRaiseCappedAtStoredTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	base := time.Now().Add(time.Hour)
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored, UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: stored.Add(-time.Hour), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "Seen", Pax: 1, AngbaoAmt: new(200)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("update = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if got := g.FieldTimes[groupAngbaoAmt]; !got.Before(base) {
+		t.Fatalf("angbao time = %v, want capped below the client base %v", got, base)
+	}
+}
+
 // Two import rows with one client id are a bad request, not "ID in use".
 func TestBulkCreate_DuplicateIDRejected(t *testing.T) {
 	svc, _, wid := newGuestSyncService(t)

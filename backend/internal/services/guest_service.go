@@ -862,6 +862,20 @@ func failedSync(ctx context.Context, guestID string, err error) SyncResult {
 	return res
 }
 
+// storedWriteCap is the latest time a slow-clock edit may be raised to: server
+// now, or just past the newest write the server stored for the row. Those times
+// are server-issued, so a replica running ahead of this one does not make the
+// edit lose; a client base beyond them still caps here. A read outside the op's
+// lock is enough: the cap only grows with writes that already carry their own
+// (later) stamps.
+func (s *GuestService) storedWriteCap(ctx context.Context, weddingID, gid uuid.UUID, now time.Time) time.Time {
+	stored, err := repository.NewGuestRepo(s.db).FindByID(ctx, gid, weddingID)
+	if err != nil {
+		return now
+	}
+	return latest(now, newestWriteTime(stored).Truncate(time.Millisecond).Add(time.Millisecond))
+}
+
 // errSyncCreateNameRequired fails a malformed create inside the transaction,
 // after the existence check, so a retried create for a stored guest still merges.
 var errSyncCreateNameRequired = errors.New("name is required")
@@ -920,8 +934,12 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 		// just-after-base instant as the future clamp, stable on replay.
 		if b := m.BaseUpdatedAt.Truncate(time.Millisecond).Add(time.Millisecond); opTime.Before(b) {
 			opTime = b
-			if opTime.After(now) {
-				opTime = now
+			// Cap at what the server itself issued, not at now: a replica whose
+			// clock runs ahead has stored times later than now, and an edit made
+			// against one of those must still win when it syncs here. A base far
+			// beyond anything stored still caps, so a client cannot pin a time.
+			if cap := s.storedWriteCap(ctx, weddingID, gid, time.Now()); opTime.After(cap) {
+				opTime = cap
 			}
 		}
 	}

@@ -158,16 +158,20 @@ func copyGuestGroup(dst, src *models.GuestRecord, group string) {
 	}
 }
 
+func newestWriteTime(g *models.GuestRecord) time.Time {
+	if len(g.FieldTimes) == 0 {
+		return g.UpdatedAt
+	}
+	newest := time.Time{}
+	for _, t := range g.FieldTimes {
+		newest = latest(newest, t)
+	}
+	return newest
+}
+
 // guestDeleteWins reports whether a row-level delete at at is newer than every
 // column write on the row. Ties count as newer. Once field_times exist they are
 // the write times; updated_at is then server time and would beat any offline delete.
 func guestDeleteWins(g *models.GuestRecord, at time.Time) bool {
-	newest := g.UpdatedAt
-	if len(g.FieldTimes) > 0 {
-		newest = time.Time{}
-		for _, t := range g.FieldTimes {
-			newest = latest(newest, t)
-		}
-	}
-	return !at.Before(newest)
+	return !at.Before(newestWriteTime(g))
 }
