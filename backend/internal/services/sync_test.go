@@ -1680,6 +1680,33 @@ func TestSync_SlowClockEditBeatsFutureStoredTime(t *testing.T) {
 	}
 }
 
+// The fast-clock twin: a device ahead of this server saw a time a faster replica
+// stored. Its clamp must still beat that stored time, not stop at server now.
+func TestSync_FastClockEditBeatsFutureStoredTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(2 * time.Minute).Truncate(time.Millisecond)
+	base := stored
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored.Add(-time.Hour), UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: stored.Add(time.Minute), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "Seen", Pax: 1, AngbaoAmt: new(200)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("update = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.AngbaoAmt == nil || *g.AngbaoAmt != 200 {
+		t.Fatalf("angbao = %v, want 200", g.AngbaoAmt)
+	}
+}
+
 // A base far beyond anything stored is still client-supplied, so the raise caps
 // at the newest stored write, not at the base.
 func TestSync_SlowClockRaiseCappedAtStoredTime(t *testing.T) {

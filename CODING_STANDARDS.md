@@ -365,10 +365,11 @@ list does not cover is a question for the owner, not a bug to fix.
    mutation id is answered from `applied_mutations` before the write, so a tie
    carrying an id writes its note; only a legacy client without one guesses
    from the notes suffix. A slow clock with a base is raised to the same
-   1ms-after-base instant. It raises past server time only when the base is not
-   past the stored row's `updated_at`, a time the client could have seen. A
-   larger base caps at server time. A base within the stored time caps at 1ms
-   past the newest write time stored for that guest. A replica whose clock runs
+   1ms-after-base instant. A clamped or raised time passes server time only when
+   the base is not past the stored row's `updated_at`, a time the client could
+   have seen. A larger base caps at server time. A base within the stored time
+   caps at 1ms past the newest write time stored for that guest, or at server
+   time, whichever is later. A replica whose clock runs
    ahead stores times past this server's clock, and an edit made against one of
    those must still win here. A client sending a base past every stored time
    cannot push stored times past server time. A sync create for an id this wedding tombstoned is
@@ -383,6 +384,7 @@ list does not cover is a question for the owner, not a bug to fix.
    `TestSync_FutureClockBaselessCheckInKeepsNote`,
    `TestSync_FutureClockTiedCheckInKeepsNote`, `TestSync_SlowClockEditBeatsSeenBase`,
    `TestSync_SlowClockEditBeatsFutureStoredTime`,
+   `TestSync_FastClockEditBeatsFutureStoredTime`,
    `TestSync_SlowClockRaiseCappedAtStoredTime`,
    `TestSync_FutureBaseDoesNotMoveStoredTimesPastNow`,
    `TestSync_CreateAfterOwnTombstoneIsSkipped`,

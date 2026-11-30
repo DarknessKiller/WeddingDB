@@ -50,11 +50,11 @@ stored time. Online and offline writes use this same rule.
   `applied_mutations` before the write, so a tie carrying an id writes its
   note; only a legacy client without one guesses from the notes suffix.
   A slow `clientUpdatedAt` that is not past that same 1ms-after-base instant
-  is raised to it, because the edit came after the write it saw. It raises past
-  server time only when the base is not past the stored row's `updated_at`, a
-  time the client could have seen. A larger base caps at server time. A base
-  within the stored time caps at 1ms past the newest write time stored for the
-  guest. A replica whose clock runs ahead stores times past this server's
+  is raised to it, because the edit came after the write it saw. A clamped or
+  raised time passes server time only when the base is not past the stored
+  row's `updated_at`, a time the client could have seen. A larger base caps at
+  server time. A base within the stored time caps at 1ms past the newest write
+  time stored for the guest, or at server time, whichever is later. A replica whose clock runs ahead stores times past this server's
   clock, and an edit made against one of those must still win. A client sending a
   base past every stored time cannot push stored times past server time.
   The clamp sets only the merge time. A check-in stores its arrival as

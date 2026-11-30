@@ -862,24 +862,30 @@ func failedSync(ctx context.Context, guestID string, err error) SyncResult {
 	return res
 }
 
-// storedWriteCap is the latest time a slow-clock edit may be raised to. A base
-// past the row's updated_at is a time the client could not have seen, so it caps
-// at server now. A base within it caps at the newest stored write plus 1ms: a
-// replica whose clock runs ahead has stored times later than now, and an edit
-// made against one of those must still win when it syncs here.
-func (s *GuestService) storedWriteCap(ctx context.Context, weddingID, gid uuid.UUID, base, now time.Time) time.Time {
+// storedWriteCap is the latest time an edit may be raised to past its base. A
+// base past the row's updated_at is a time the client could not have seen, so it
+// caps at server now. A base within it caps at the newest stored write plus 1ms,
+// or server now, whichever is later: a replica whose clock runs ahead has stored
+// times later than now, and an edit made against one of those must still win.
+func (s *GuestService) storedWriteCap(ctx context.Context, weddingID, gid uuid.UUID, base, now time.Time) (time.Time, error) {
 	stored, err := repository.NewGuestRepo(s.db).FindByID(ctx, gid, weddingID)
-	if err != nil || base.After(stored.UpdatedAt) {
-		return now
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return now, nil
 	}
-	return latest(now, newestWriteTime(stored).Truncate(time.Millisecond).Add(time.Millisecond))
+	if err != nil {
+		return time.Time{}, err
+	}
+	if base.After(stored.UpdatedAt) {
+		return now, nil
+	}
+	return latest(now, newestWriteTime(stored).Truncate(time.Millisecond).Add(time.Millisecond)), nil
 }
 
 // errSyncCreateNameRequired fails a malformed create inside the transaction,
 // after the existence check, so a retried create for a stored guest still merges.
 var errSyncCreateNameRequired = errors.New("name is required")
 
-// errSyncCreateDeleted marks a create older than the guest's delete.
+// errSyncCreateDeleted marks a create of an id this wedding tombstoned.
 var errSyncCreateDeleted = errors.New("guest was deleted")
 
 func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUID, m SyncMutation) SyncResult {
@@ -915,29 +921,30 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 	opTime := m.ClientUpdatedAt
 	// clamped without a base means opTime is fresh server time on every attempt.
 	clamped := false
-	if now := time.Now(); opTime.After(now) {
+	now := time.Now()
+	if opTime.After(now) {
 		// µs so a sync create's created_at (µs in Postgres) equals its field times.
 		opTime, clamped = now.Truncate(time.Microsecond), true
-		// Server now differs on every attempt, so a replay would win again
-		// (invariant 5). Just after the server time the device last saw is the
-		// same on every attempt. The client cuts that time to ms, so the next ms
-		// is the first instant that beats the write it saw.
-		if m.BaseUpdatedAt != nil {
-			if b := m.BaseUpdatedAt.Truncate(time.Millisecond).Add(time.Millisecond); b.Before(now) {
-				opTime = b
+	}
+	// Server now differs on every attempt, so a clamped replay would win again
+	// (invariant 5). Just after the server time the device last saw is the same
+	// on every attempt. A slow clock can stamp an edit before that write, but the
+	// edit came after its base, so it takes the same instant. The client cuts the
+	// base to ms, so the next ms is the first instant that beats the write it saw.
+	if m.BaseUpdatedAt != nil {
+		if b := m.BaseUpdatedAt.Truncate(time.Millisecond).Add(time.Millisecond); clamped || opTime.Before(b) {
+			// Past now only up to what the server stored: a base a replica running
+			// ahead stored still wins, and a far-future base caps at now.
+			if b.After(now) {
+				limit, err := s.storedWriteCap(ctx, weddingID, gid, *m.BaseUpdatedAt, now.Truncate(time.Microsecond))
+				if err != nil {
+					return failedSync(ctx, m.GuestID, err)
+				}
+				if limit.Before(b) {
+					b = limit
+				}
 			}
-		}
-	} else if m.BaseUpdatedAt != nil {
-		// A slow clock can stamp an edit before the server write the device
-		// already saw. The edit came after its base, so it takes the same
-		// just-after-base instant as the future clamp, stable on replay.
-		if b := m.BaseUpdatedAt.Truncate(time.Millisecond).Add(time.Millisecond); opTime.Before(b) {
 			opTime = b
-			// A base far beyond the row's updated_at still caps at now, so repeated
-			// writes cannot push stored times ahead of the server clock.
-			if limit := s.storedWriteCap(ctx, weddingID, gid, *m.BaseUpdatedAt, time.Now()); opTime.After(limit) {
-				opTime = limit
-			}
 		}
 	}
 	freshClamp := clamped && m.BaseUpdatedAt == nil
@@ -992,7 +999,7 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			if err == nil {
 				return errSyncCreateDeleted
 			}
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
 			if m.Payload == nil || strings.TrimSpace(m.Payload.Name) == "" {
