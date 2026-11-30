@@ -72,6 +72,11 @@ Files: `backend/internal/{handlers,services,repository,models,utils}`.
 - SSE events are published through `SSEHub.publishGuest`, which queues them so one
   wedding's events leave in publish order. Never publish from a goroutine per
   event: out-of-order delivery makes a deleted guest reappear.
+- One replica's Redis subscriber re-subscribes on its own after a dropped
+  connection, and events published during that gap are lost. `SSEHub.subscribeRedis`
+  reads `ChannelWithSubscriptions` and closes every local stream on a
+  re-subscribe, so each client reconnects and refetches a snapshot. Test:
+  `TestSSEHub_ResubscribeClosesLocalStreams`.
 - Package-level vars hold sentinel errors and constant tables only. No mutable state.
 - Thread `c.Context()` from the handler through services and repositories.
   `context.Background()` belongs in bootstrap and detached workers.
@@ -369,7 +374,10 @@ list does not cover is a question for the owner, not a bug to fix.
    the base is not past the stored row's `updated_at`, a time the client could
    have seen. A larger base caps at server time. A base within the stored time
    caps at 1ms past the newest write time stored for that guest, or at server
-   time, whichever is later. A replica whose clock runs
+   time, whichever is later. That cap reads server time, so when it lands below
+   the base instant the replay time is not the same on every attempt. Stability
+   there relies on the mutation id, and a legacy client without one can overwrite
+   a newer edit on retry. A replica whose clock runs
    ahead stores times past this server's clock, and an edit made against one of
    those must still win here. A client sending a base past every stored time
    cannot push stored times past server time. A sync create for an id this wedding tombstoned is

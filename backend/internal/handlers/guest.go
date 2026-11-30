@@ -357,6 +357,12 @@ func (h *GuestHandler) BulkImport(c fuego.ContextWithBody[BulkImportRequest]) (a
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid wedding ID"}
 	}
+	// Reject before any per-row work: BulkCreate's cap check runs after an IN
+	// query over every id, and a body past the bind-parameter limit fails there
+	// as a 500. The frontend chunks its imports, so a larger batch is malformed.
+	if len(body.Guests) > services.MaxGuestsPerWedding {
+		return nil, fuego.BadRequestError{Title: services.ErrGuestCapExceeded.Error()}
+	}
 	var guests []models.GuestRecord
 	for i, g := range body.Guests {
 		// Same rules as Create: a blank name and an unknown rsvp are client

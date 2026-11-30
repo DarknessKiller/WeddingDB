@@ -176,33 +176,48 @@ func (h *SSEHub) subscribeRedis() {
 		log.Printf("SSE: PSubscribe ping failed: %v", err)
 	}
 	close(h.ready)
-	ch := h.pubsub.Channel()
+	// Subscriptions as well as messages: go-redis re-subscribes on its own after
+	// a dropped connection, and Channel() would hide that. Events published while
+	// the subscriber was down are lost, so a re-subscribe must close local
+	// streams and let each client reconnect and refetch a snapshot.
+	ch := h.pubsub.ChannelWithSubscriptions()
+	confirmed := false
 	for {
 		select {
 		case <-h.ctx.Done():
 			return
-		case msg, ok := <-ch:
+		case v, ok := <-ch:
 			if !ok {
 				return
 			}
-			wid := extractWeddingID(msg.Channel)
-			if wid == uuid.Nil {
-				continue
-			}
-			var meta struct{ Type, Origin string }
-			if err := json.Unmarshal([]byte(msg.Payload), &meta); err == nil {
-				// This replica delivered that event to its clients directly already.
-				// An empty origin means the publisher sent no replica id (a bare or
-				// hand-built hub), so it is not provably our echo.
-				if h.id != "" && meta.Origin == h.id {
+			switch v := v.(type) {
+			case *redis.Subscription:
+				// The first one is this hub's own PSubscribe. A later one means
+				// go-redis re-subscribed after a drop, so the gap lost events.
+				if confirmed {
+					h.CloseStreams()
+				}
+				confirmed = true
+			case *redis.Message:
+				wid := extractWeddingID(v.Channel)
+				if wid == uuid.Nil {
 					continue
 				}
-				if meta.Type == sseResyncType {
-					h.reconnectWedding(wid)
-					continue
+				var meta struct{ Type, Origin string }
+				if err := json.Unmarshal([]byte(v.Payload), &meta); err == nil {
+					// This replica delivered that event to its clients directly already.
+					// An empty origin means the publisher sent no replica id (a bare or
+					// hand-built hub), so it is not provably our echo.
+					if h.id != "" && meta.Origin == h.id {
+						continue
+					}
+					if meta.Type == sseResyncType {
+						h.reconnectWedding(wid)
+						continue
+					}
 				}
+				h.fanoutLocal(wid, []byte(v.Payload))
 			}
-			h.fanoutLocal(wid, []byte(msg.Payload))
 		}
 	}
 }
