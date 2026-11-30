@@ -219,7 +219,12 @@ func TestCORSPreflightAnsweredForFuegoAndRawMuxRoutes(t *testing.T) {
 	s.Mux.HandleFunc("GET /uploads/{file}", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	go s.Run() //nolint:errcheck // returns http.ErrServerClosed once Shutdown runs
+	go func() {
+		// Run returns http.ErrServerClosed once the cleanup's Shutdown runs.
+		if err := s.Run(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("server run: %v", err)
+		}
+	}()
 	// t.Context is already cancelled when cleanups run, so shut down on a fresh one.
 	t.Cleanup(func() {
 		if err := s.Shutdown(context.Background()); err != nil {
