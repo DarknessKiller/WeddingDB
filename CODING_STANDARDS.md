@@ -378,8 +378,8 @@ list does not cover is a question for the owner, not a bug to fix.
    larger base caps at server time. A base within the stored time caps at 1ms
    past the newest write time stored for that guest. A replica whose clock runs
    ahead stores times past this server's clock, and an edit made against one of
-   those must still win here. So a client sending a base past every stored time cannot push stored
-   times past server time. A sync create for an id this wedding tombstoned is
+   those must still win here. A client sending a base past every stored time
+   cannot push stored times past server time. A sync create for an id this wedding tombstoned is
    `skipped` with reason "deleted", whatever the times, same as online `Create`.
    A mutation carrying an id whose `clientUpdatedAt` is older than
    `services.AppliedMutationRetention` is `skipped` as too old to replay. The

@@ -55,8 +55,8 @@ stored time. Online and offline writes use this same rule.
   time the client could have seen. A larger base caps at server time. A base
   within the stored time caps at 1ms past the newest write time stored for the
   guest. A replica whose clock runs ahead stores times past this server's
-  clock, and an edit made against one of those must still win. Repeated writes
-  therefore cannot push stored times past server time.
+  clock, and an edit made against one of those must still win. A client sending a
+  base past every stored time cannot push stored times past server time.
   The clamp sets only the merge time. A check-in stores its arrival as
   `clientUpdatedAt` capped at server time, never the base it was clamped to.
 - A retry can run after the device's clock lead has passed, so its time is no
