@@ -94,8 +94,8 @@ func (h *LayoutHandler) Get(c fuego.ContextNoBody) (any, error) {
 	}, nil
 }
 
-// layoutTooManyElementsTitle is the one message for the per-request body cap and
-// the stored-total cap, so the frontend shows one wording.
+// layoutTooManyElementsTitle is the one message for the stored-total cap, so the
+// frontend shows one wording.
 func layoutTooManyElementsTitle() string {
 	return "Too many elements (max " + strconv.Itoa(services.MaxLayoutElements) + ")"
 }
@@ -115,9 +115,6 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 	}
 	if body.HallWidth > services.MaxLayoutDimension || body.HallHeight > services.MaxLayoutDimension {
 		return nil, fuego.BadRequestError{Title: "HallWidth and HallHeight must be at most " + strconv.Itoa(services.MaxLayoutDimension)}
-	}
-	if len(body.Elements) > services.MaxLayoutElements {
-		return nil, fuego.BadRequestError{Title: layoutTooManyElementsTitle()}
 	}
 	for _, e := range body.Elements {
 		if e.X < 0 || e.X > 100 || e.Y < 0 || e.Y > 100 {

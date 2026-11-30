@@ -164,26 +164,43 @@ func TestKioskSettings_VenueNameBounds(t *testing.T) {
 	}
 }
 
+// The stored total caps a create-only save even with no known ids: every stored
+// element is deleted, so 201 creates on an empty hall would leave 201.
 func TestLayoutSave_ElementCountCap(t *testing.T) {
-	s := fuego.NewServer(fuego.WithoutStartupMessages())
-	fuego.Patch(s, "/api/weddings/{wid}/layout", NewLayoutHandler(nil, nil, nil).Save)
-
-	put := func(elements int) *httptest.ResponseRecorder {
-		items := make([]string, 0, elements)
-		for range elements {
-			items = append(items, `{"type":"box","x":10,"y":10,"width":10,"height":10}`)
-		}
-		body := `{"hallWidth":1000,"hallHeight":1000,"tables":[],"elements":[` + strings.Join(items, ",") + `]}`
-		req := httptest.NewRequest(http.MethodPatch, "/api/weddings/"+utils.EncodeUUID(uuid.New())+"/layout", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		s.Mux.ServeHTTP(rec, req)
-		return rec
+	const hallElementsDDL = `CREATE TABLE hall_elements (
+		id TEXT PRIMARY KEY, wedding_id TEXT, type TEXT, x REAL, y REAL, degree REAL,
+		width REAL, height REAL, name TEXT, color TEXT, text_color TEXT, stroke_color TEXT,
+		opacity REAL, z_index INTEGER, created_at DATETIME, updated_at DATETIME)`
+	tests := []struct {
+		name  string
+		count int
+		code  int
+	}{
+		{name: "at the cap", count: services.MaxLayoutElements, code: http.StatusNoContent},
+		{name: "past the cap", count: services.MaxLayoutElements + 1, code: http.StatusBadRequest},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := newSQLite(t, weddingEventsDDL, hallElementsDDL)
+			wid := uuid.New()
+			testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: wid, Name: "Wedding"}).Error)
+			s := fuego.NewServer(fuego.WithoutStartupMessages())
+			fuego.Patch(s, "/api/weddings/{wid}/layout",
+				NewLayoutHandler(services.NewLayoutService(repository.NewLayoutRepo(db), nil), nil, nil).Save)
 
-	if rec := put(services.MaxLayoutElements + 1); rec.Code != http.StatusBadRequest ||
-		!strings.Contains(rec.Body.String(), "Too many elements") {
-		t.Fatalf("%d elements status = %d, body %s", services.MaxLayoutElements+1, rec.Code, rec.Body.String())
+			items := make([]string, 0, tt.count)
+			for range tt.count {
+				items = append(items, `{"type":"box","x":10,"y":10,"width":10,"height":10}`)
+			}
+			body := `{"hallWidth":1000,"hallHeight":1000,"tables":[],"elements":[` + strings.Join(items, ",") + `]}`
+			rec := doJSON(t, s, http.MethodPatch, "/api/weddings/"+utils.EncodeUUID(wid)+"/layout", body, false)
+			if rec.Code != tt.code {
+				t.Fatalf("%d creates status = %d, body %s", tt.count, rec.Code, rec.Body.String())
+			}
+			if tt.code == http.StatusBadRequest && !strings.Contains(rec.Body.String(), "Too many elements (max 200)") {
+				t.Fatalf("body %s, want the stored-total title", rec.Body.String())
+			}
+		})
 	}
 }
 
@@ -623,5 +640,58 @@ func TestLayoutSave_StoredTotalCap(t *testing.T) {
 	testutil.NoErr(t, db.Model(&models.HallElement{}).Where("wedding_id = ?", wid).Count(&stored).Error)
 	if stored != services.MaxLayoutElements {
 		t.Fatalf("stored elements = %d, want the rejected save to leave %d", stored, services.MaxLayoutElements)
+	}
+}
+
+// A hall that already holds more than the cap stays editable: the save only
+// refuses growth, so a move of one table in a 210-element hall succeeds.
+func TestLayoutSave_OverCapHallStillSaves(t *testing.T) {
+	db := newSQLite(t, weddingEventsDDL, `CREATE TABLE hall_elements (
+		id TEXT PRIMARY KEY, wedding_id TEXT, type TEXT, x REAL, y REAL, degree REAL,
+		width REAL, height REAL, name TEXT, color TEXT, text_color TEXT, stroke_color TEXT,
+		opacity REAL, z_index INTEGER, created_at DATETIME, updated_at DATETIME)`)
+	wid := uuid.New()
+	testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: wid, Name: "Wedding"}).Error)
+
+	const overCap = services.MaxLayoutElements + 10
+	seed := make([]models.HallElement, 0, overCap)
+	for range overCap {
+		seed = append(seed, models.HallElement{ID: uuid.New(), WeddingID: wid, Type: "box", X: 10, Y: 10, Width: 10, Height: 10})
+	}
+	testutil.NoErr(t, db.Create(&seed).Error)
+	moved := seed[0]
+
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Patch(s, "/api/weddings/{wid}/layout",
+		NewLayoutHandler(services.NewLayoutService(repository.NewLayoutRepo(db), nil), nil, nil).Save)
+
+	elements := make([]string, 0, overCap)
+	known := make([]string, 0, overCap)
+	for i, e := range seed {
+		x := 10.0
+		if i == 0 {
+			x = 42
+		}
+		uri := utils.EncodeUUID(e.ID)
+		elements = append(elements, `{"id":"`+uri+`","type":"box","x":`+strconv.FormatFloat(x, 'f', -1, 64)+
+			`,"y":10,"width":10,"height":10}`)
+		known = append(known, `"`+uri+`"`)
+	}
+	body := `{"hallWidth":1000,"hallHeight":1000,"tables":[],"elements":[` + strings.Join(elements, ",") +
+		`],"knownElementIds":[` + strings.Join(known, ",") + `]}`
+	rec := doJSON(t, s, http.MethodPatch, "/api/weddings/"+utils.EncodeUUID(wid)+"/layout", body, false)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	var got models.HallElement
+	testutil.NoErr(t, db.Where("id = ?", moved.ID).First(&got).Error)
+	if got.X != 42 {
+		t.Fatalf("moved element x = %v, want 42", got.X)
+	}
+	var stored int64
+	testutil.NoErr(t, db.Model(&models.HallElement{}).Where("wedding_id = ?", wid).Count(&stored).Error)
+	if stored != overCap {
+		t.Fatalf("stored elements = %d, want %d", stored, overCap)
 	}
 }
