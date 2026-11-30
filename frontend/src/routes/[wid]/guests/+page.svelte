@@ -11,7 +11,7 @@
   import { syncQueue, getQueue, QUEUE_CAP, nextByteChunk } from '#lib/offline/queue.ts';
   import type { GuestImportData } from '#lib/api/guests.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
-  import { parseCsv, csvToGuests, dropImportedRows, pickImportAttempt, reuseImportIds, resolveImportTables, type CsvGuestRow } from '#lib/utils/csv.ts';
+  import { parseCsv, csvToGuests, dropImportedRows, pickImportAttempt, pushImportAttempt, reuseImportIds, resolveImportTables, type CsvGuestRow, type ImportAttempt } from '#lib/utils/csv.ts';
   import { downloadBlob } from '#lib/utils/download.ts';
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
   import { listTables } from '#lib/api/tables.ts';
@@ -97,7 +97,7 @@ import Users from 'lucide-svelte/icons/users';
   // Previews an import was sent with but did not finish, newest last. Their client ids must
   // survive closing the modal, a bad pick and an unrelated import in between, or the rows an
   // earlier chunk wrote import twice. Cleared only per finished attempt and on a wedding switch.
-  let unfinishedImports: { wid: string; rows: GuestImportData[] }[] = [];
+  let unfinishedImports: ImportAttempt<GuestImportData>[] = [];
   const UNFINISHED_IMPORT_CAP = 5;
 
   // The unfinished import attempts of one wedding, oldest first.
@@ -530,10 +530,9 @@ import Users from 'lucide-svelte/icons/users';
       // The server caps a request body at 1 MiB, so a large CSV goes up in
       // byte-bounded chunks. Rows keep their client ids, so a retry is idempotent.
       // Kept until this import completes: a partly written file must be reused with
-      // the same ids even after the modal is closed.
-      // Re-pressing Import on the same preview must not push the same array again and evict
-      // another file's attempt.
-      unfinishedImports = [...unfinishedImports.filter((a) => a.rows !== preview), { wid: forWid, rows: preview }].slice(-UNFINISHED_IMPORT_CAP);
+      // the same ids even after the modal is closed. A re-pick rebuilds the preview array, so
+      // pushImportAttempt replaces an entry by its ids rather than letting retries fill the list.
+      unfinishedImports = pushImportAttempt(unfinishedImports, forWid, preview, UNFINISHED_IMPORT_CAP);
       let imported = 0;
       for (let start = 0; start < rows.length; ) {
         const chunk = nextByteChunk(rows, start);

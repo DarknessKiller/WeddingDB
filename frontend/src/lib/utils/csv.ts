@@ -141,6 +141,25 @@ export function pickImportAttempt<T extends { id?: string }>(rows: object[], att
 	return bestMatches * 2 >= rows.length ? best : null;
 }
 
+// An import that was sent but did not finish: the rows with their client ids, per wedding.
+export interface ImportAttempt<T extends { id?: string }> {
+	wid: string;
+	rows: T[];
+}
+
+// Add one attempt to the list. A re-picked retry of the same file builds a new array with the
+// same ids, and each retry must not add a copy that evicts another file's attempt: an entry is
+// replaced when it is the same array or, for the same wedding, when every id it wrote is in the
+// new rows. An older attempt with rows these lack stays, so its ids are not lost, and another
+// wedding's entry never matches.
+export function pushImportAttempt<T extends { id?: string }>(list: ImportAttempt<T>[], wid: string, rows: T[], cap: number): ImportAttempt<T>[] {
+	const ids = new Set(rows.map((r) => r.id));
+	return [
+		...list.filter((a) => a.rows !== rows && (a.wid !== wid || !a.rows.every((r) => ids.has(r.id)))),
+		{ wid, rows },
+	].slice(-cap);
+}
+
 // A retried import re-sends the whole preview, but the server already holds the rows an
 // earlier chunk wrote: they carry their client ids. Drop them before resolving, or their pax
 // and seats count twice and the remaining rows on a shared table lose their seat.

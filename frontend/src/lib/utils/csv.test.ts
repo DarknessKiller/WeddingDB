@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { csvToGuests, dropImportedRows, parseCsv, pickImportAttempt, resolveImportTables, reuseImportIds, unquoteField } from './csv';
+import { csvToGuests, dropImportedRows, parseCsv, pickImportAttempt, pushImportAttempt, resolveImportTables, reuseImportIds, unquoteField, type ImportAttempt } from './csv';
 
 describe('parseCsv', () => {
 	it('throws on an unterminated quote instead of swallowing the rest of the file', () => {
@@ -323,5 +323,43 @@ describe('pickImportAttempt', () => {
 		const older = [{ name: 'Ada', id: 'o1' }];
 		const newer = [{ name: 'Ada', id: 'o2' }];
 		expect(pickImportAttempt([{ name: 'Ada' }], [older, newer])).toBe(newer);
+	});
+});
+
+// The attempts list must survive retries of another file: a re-pick rebuilds the preview array
+// with the same ids, so an array-identity rule would add a copy each time and evict it.
+describe('pushImportAttempt', () => {
+	type Row = { id: string; name: string };
+
+	it('keeps another file after a failed import is re-picked five times', () => {
+		const x: Row[] = [{ id: 'x1', name: 'Ada' }];
+		let list = pushImportAttempt([], 'w', x, 5);
+		for (let i = 0; i < 5; i++) {
+			list = pushImportAttempt(list, 'w', [{ id: 'y1', name: 'Bo' }], 5);
+			expect(list.some((a) => a.rows === x)).toBe(true);
+		}
+		expect(list).toHaveLength(2);
+	});
+
+	it('replaces the entry of a re-picked file instead of adding a copy', () => {
+		const list = pushImportAttempt(pushImportAttempt([], 'w', [{ id: 'a1', name: 'Ada' }], 5), 'w', [{ id: 'a1', name: 'Ada' }], 5);
+		expect(list).toHaveLength(1);
+	});
+
+	it('keeps an older attempt whose rows the new preview lacks', () => {
+		const older: Row[] = [{ id: 'a1', name: 'Ada' }, { id: 'a2', name: 'Bo' }];
+		const retry: Row[] = [{ id: 'a1', name: 'Ada' }];
+		expect(pushImportAttempt(pushImportAttempt([], 'w', older, 5), 'w', retry, 5).map((a) => a.rows)).toEqual([older, retry]);
+	});
+
+	it('never drops another wedding entry that shares ids', () => {
+		const list = pushImportAttempt(pushImportAttempt([], 'other', [{ id: 'a1', name: 'Ada' }], 5), 'w', [{ id: 'a1', name: 'Ada' }], 5);
+		expect(list).toHaveLength(2);
+	});
+
+	it('still drops the oldest entry past the cap', () => {
+		let list: ImportAttempt<Row>[] = [];
+		for (let i = 0; i < 6; i++) list = pushImportAttempt(list, 'w', [{ id: `g${i}`, name: 'Ada' }], 5);
+		expect(list.map((a) => a.rows[0].id)).toEqual(['g1', 'g2', 'g3', 'g4', 'g5']);
 	});
 });
