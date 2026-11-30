@@ -45,9 +45,10 @@ func newGuestSyncService(t *testing.T) (*GuestService, *gorm.DB, uuid.UUID) {
 		updated_at DATETIME
 	)`)
 	db.Exec(`CREATE TABLE guest_tombstones (
-		guest_id TEXT PRIMARY KEY,
+		guest_id TEXT NOT NULL,
 		wedding_id TEXT NOT NULL,
-		deleted_at DATETIME NOT NULL
+		deleted_at DATETIME NOT NULL,
+		PRIMARY KEY (guest_id, wedding_id)
 	)`)
 	db.Exec(`CREATE TABLE applied_mutations (
 		wedding_id TEXT NOT NULL,
@@ -1664,8 +1665,9 @@ func TestBulkCreate_DuplicateIDRejected(t *testing.T) {
 	}
 }
 
-// A delete for an id tombstoned in another wedding must not move that
-// tombstone, or the other wedding's stale creates could bring the guest back.
+// A delete for an id tombstoned in another wedding must leave that wedding's
+// tombstone as it was, or its stale creates could bring the guest back. The
+// delete records its own tombstone beside it.
 func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
 	svc, db, wid := newGuestSyncService(t)
 	ctx := context.Background()
@@ -1678,11 +1680,13 @@ func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
 	if res[0].Status != "applied" {
 		t.Fatalf("delete = %+v, want applied", res[0])
 	}
-	var ts models.GuestTombstone
-	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", gid).Error)
-	if ts.WeddingID != other {
-		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	var theirs models.GuestTombstone
+	testutil.NoErr(t, db.Take(&theirs, "guest_id = ? AND wedding_id = ?", gid, other).Error)
+	if !theirs.DeletedAt.Equal(at) {
+		t.Fatalf("other wedding's tombstone deleted_at = %v, want %v", theirs.DeletedAt, at)
 	}
+	var ours models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ours, "guest_id = ? AND wedding_id = ?", gid, wid).Error)
 }
 
 // A guest update carrying text Postgres cannot store fails without retry, or the

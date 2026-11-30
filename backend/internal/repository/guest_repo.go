@@ -139,21 +139,17 @@ func (r *GuestRepo) Update(ctx context.Context, g *models.GuestRecord) error {
 }
 
 // Delete removes the guest and records a tombstone at at. Call it inside the
-// delete transaction so the row and its tombstone commit together. An existing
-// tombstone on the id keeps its wedding and its delete time: guest ids are
-// global, so a delete here must not move another wedding's tombstone and lose
-// that wedding's pending offline create.
+// delete transaction so the row and its tombstone commit together. Each wedding
+// keeps its own tombstone row for an id, so a delete here moves only this
+// wedding's delete time and leaves another wedding's tombstone alone.
 func (r *GuestRepo) Delete(ctx context.Context, id, weddingID uuid.UUID, at time.Time) error {
 	db := r.db.WithContext(ctx)
 	if err := db.Where("id = ? AND wedding_id = ?", id, weddingID).Delete(&models.GuestRecord{}).Error; err != nil {
 		return err
 	}
 	return db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "guest_id"}},
+		Columns:   []clause.Column{{Name: "wedding_id"}, {Name: "guest_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"deleted_at"}),
-		Where: clause.Where{Exprs: []clause.Expression{
-			clause.Expr{SQL: "guest_tombstones.wedding_id = excluded.wedding_id"},
-		}},
 	}).Create(&models.GuestTombstone{GuestID: id, WeddingID: weddingID, DeletedAt: at}).Error
 }
 
@@ -166,8 +162,8 @@ func (r *GuestRepo) DeletedAt(ctx context.Context, id, weddingID uuid.UUID) (tim
 }
 
 // TombstonedElsewhere reports whether id is tombstoned under another wedding.
-// Such an id can never be created here, and upserting its tombstone would move
-// it to this wedding.
+// Such an id can never be created here: the id is taken, exactly as for a live
+// row of another wedding.
 func (r *GuestRepo) TombstonedElsewhere(ctx context.Context, id, weddingID uuid.UUID) (bool, error) {
 	var n int64
 	err := r.db.WithContext(ctx).Model(&models.GuestTombstone{}).

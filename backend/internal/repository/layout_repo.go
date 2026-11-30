@@ -2,8 +2,6 @@ package repository
 
 import (
 	"context"
-	"hash/fnv"
-	"slices"
 
 	"weddingdb/internal/models"
 
@@ -144,50 +142,4 @@ func LockWedding(tx *gorm.DB, weddingID uuid.UUID) error {
 // connection until the holder commits.
 func setLockTimeout(tx *gorm.DB) error {
 	return tx.Exec("SET LOCAL lock_timeout = '5s'").Error
-}
-
-const (
-	// GuestIDLockNamespace is the class key of the two-int4 advisory lock space,
-	// which is separate from the single-bigint space migrateAdvisoryLockID
-	// (8421337) uses, so the two cannot collide. It only has to be unique among
-	// this code's two-key locks, and it is the only one. Exported so the Postgres
-	// lock tests can scope pg_locks to these locks.
-	GuestIDLockNamespace = 8421338
-	// guestIDLockBuckets bounds the shared lock table: ids share one bucket, so
-	// a big import takes at most this many locks instead of one per row.
-	guestIDLockBuckets = 256
-)
-
-// guestIDLockBucketsFor maps ids to the buckets they lock, deduplicated and in
-// ascending order: bucket sharing means a big import cannot exhaust the lock
-// table, and one order means two imports cannot deadlock each other.
-func guestIDLockBucketsFor(ids []uuid.UUID) []int {
-	seen := make(map[int]bool, len(ids))
-	buckets := make([]int, 0, len(ids))
-	for _, id := range ids {
-		h := fnv.New32a()
-		h.Write(id[:])
-		bucket := int(h.Sum32() % guestIDLockBuckets)
-		if !seen[bucket] {
-			seen[bucket] = true
-			buckets = append(buckets, bucket)
-		}
-	}
-	slices.Sort(buckets)
-	return buckets
-}
-
-// LockGuestIDs serializes writes to one guest id across weddings, since guest
-// ids are global. Postgres-only, like LockWedding, and called right after it in
-// the same transaction: that call sets the lock_timeout this wait relies on.
-func LockGuestIDs(tx *gorm.DB, ids ...uuid.UUID) error {
-	if tx.Name() != "postgres" {
-		return nil
-	}
-	for _, bucket := range guestIDLockBucketsFor(ids) {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(?, ?)", GuestIDLockNamespace, bucket).Error; err != nil {
-			return err
-		}
-	}
-	return nil
 }

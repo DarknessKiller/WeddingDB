@@ -99,3 +99,37 @@ func TestMigrate_PostgresGuestWeddingIndexes(t *testing.T) {
 		}
 	}
 }
+
+// A database created before the per-wedding tombstone key has the old
+// single-column primary key, which AutoMigrate cannot change. Migrate re-keys it
+// in place and keeps the rows.
+func TestMigrate_PostgresGuestTombstoneKey(t *testing.T) {
+	db := openMigrateTestDB(t)
+	ctx := context.Background()
+	testutil.NoErr(t, db.Exec(`CREATE TABLE guest_tombstones (
+		guest_id uuid PRIMARY KEY,
+		wedding_id uuid NOT NULL,
+		deleted_at timestamptz NOT NULL
+	)`).Error)
+	wid, gid := uuid.New(), uuid.New()
+	testutil.NoErr(t, db.Exec("INSERT INTO guest_tombstones (guest_id, wedding_id, deleted_at) VALUES (?, ?, now())", gid, wid).Error)
+
+	testutil.NoErr(t, Migrate(ctx, db))
+
+	// A second run must find the new key and leave it alone.
+	testutil.NoErr(t, Migrate(ctx, db))
+
+	var def string
+	testutil.NoErr(t, db.Raw(`SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+		JOIN pg_class t ON t.oid = c.conrelid
+		WHERE t.relname = 'guest_tombstones' AND c.contype = 'p'`).Scan(&def).Error)
+	if def != "PRIMARY KEY (guest_id, wedding_id)" {
+		t.Fatalf("primary key = %q, want PRIMARY KEY (guest_id, wedding_id)", def)
+	}
+	var kept int64
+	testutil.NoErr(t, db.Model(&models.GuestTombstone{}).
+		Where("wedding_id = ? AND guest_id = ?", wid, gid).Count(&kept).Error)
+	if kept != 1 {
+		t.Fatalf("tombstone rows = %d, want 1: the migration lost the row", kept)
+	}
+}

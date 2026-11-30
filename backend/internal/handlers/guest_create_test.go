@@ -26,7 +26,8 @@ const guestRecordsDDL = `CREATE TABLE guest_records (
 	created_at DATETIME, updated_at DATETIME)`
 
 const guestTombstonesDDL = `CREATE TABLE guest_tombstones (
-	guest_id TEXT PRIMARY KEY, wedding_id TEXT NOT NULL, deleted_at DATETIME)`
+	guest_id TEXT NOT NULL, wedding_id TEXT NOT NULL, deleted_at DATETIME,
+	PRIMARY KEY (guest_id, wedding_id))`
 
 const banquetTablesDDL = `CREATE TABLE banquet_tables (
 	id TEXT PRIMARY KEY, wedding_id TEXT NOT NULL, name TEXT NOT NULL,
