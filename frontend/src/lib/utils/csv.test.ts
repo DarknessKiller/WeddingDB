@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { csvToGuests, dropImportedRows, parseCsv, pickImportAttempt, pushImportAttempt, resolveImportTables, reuseImportIds, unquoteField, type ImportAttempt } from './csv';
+import { csvToGuests, dropImportedRows, parseCsv, pickImportAttempt, pushImportAttempt, recordImportWritten, resolveImportTables, reuseImportIds, unquoteField, writtenImportIds, type ImportAttempt } from './csv';
 
 describe('parseCsv', () => {
 	it('throws on an unterminated quote instead of swallowing the rest of the file', () => {
@@ -226,6 +226,24 @@ describe('dropImportedRows', () => {
 		expect(unresolved).toBe(0);
 		expect(rows).toEqual([{ id: 'g3', table: 'T1', seat: 7, pax: 2, tableId: 't1' }]);
 	});
+
+	it('drops a row an earlier chunk wrote that the user then deleted', () => {
+		// Chunk 1 wrote g1 and g2; the user deleted both, so the guest list is empty.
+		const attempts = recordImportWritten([{ wid: 'w', rows: retry }], 'w', retry, retry.slice(0, 2));
+		const pending = dropImportedRows(retry, writtenImportIds(attempts, 'w'));
+		expect(pending.map((r) => r.id)).toEqual(['g3']);
+		// The deleted rows no longer hold its seats: g3 keeps seat 7.
+		const { rows, unresolved } = resolveImportTables(pending, tables, { t1: 6 }, { t1: [1, 2, 3, 4, 5, 6] });
+		expect(unresolved).toBe(0);
+		expect(rows).toEqual([{ id: 'g3', table: 'T1', seat: 7, pax: 2, tableId: 't1' }]);
+	});
+
+	it('records written ids on this wedding\'s attempt only', () => {
+		// Both weddings hold the same rows array, so only the wid check tells them apart.
+		const attempts = recordImportWritten([{ wid: 'other', rows: retry, written: ['x1'] }, { wid: 'w', rows: retry }], 'w', retry, retry.slice(0, 1));
+		expect(writtenImportIds(attempts, 'w')).toEqual(['g1']);
+		expect(writtenImportIds(attempts, 'other')).toEqual(['x1']);
+	});
 });
 
 // Picking the same file again after a failed import: the client ids must survive, or the rows
@@ -361,5 +379,14 @@ describe('pushImportAttempt', () => {
 		let list: ImportAttempt<Row>[] = [];
 		for (let i = 0; i < 6; i++) list = pushImportAttempt(list, 'w', [{ id: `g${i}`, name: 'Ada' }], 5);
 		expect(list.map((a) => a.rows[0].id)).toEqual(['g1', 'g2', 'g3', 'g4', 'g5']);
+	});
+
+	it('carries the written ids of the entry it replaces', () => {
+		const first: Row[] = [{ id: 'g1', name: 'Ada' }, { id: 'g2', name: 'Bo' }];
+		const reimported = first.map((r) => ({ ...r }));
+		const seeded = recordImportWritten(pushImportAttempt<Row>([], 'w', first, 5), 'w', first, first);
+		const list = pushImportAttempt(seeded, 'w', reimported, 5);
+		expect(list).toHaveLength(1);
+		expect(writtenImportIds(list, 'w')).toEqual(['g1', 'g2']);
 	});
 });

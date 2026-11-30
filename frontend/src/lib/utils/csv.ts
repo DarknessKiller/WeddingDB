@@ -142,9 +142,12 @@ export function pickImportAttempt<T extends { id?: string }>(rows: object[], att
 }
 
 // An import that was sent but did not finish: the rows with their client ids, per wedding.
+// written holds the ids a chunk of it confirmed, so a retry drops them even after the user
+// deleted those guests: the server will not create them again.
 export interface ImportAttempt<T extends { id?: string }> {
 	wid: string;
 	rows: T[];
+	written?: string[];
 }
 
 // Add one attempt to the list. A re-picked retry of the same file builds a new array with the
@@ -154,10 +157,10 @@ export interface ImportAttempt<T extends { id?: string }> {
 // wedding's entry never matches.
 export function pushImportAttempt<T extends { id?: string }>(list: ImportAttempt<T>[], wid: string, rows: T[], cap: number): ImportAttempt<T>[] {
 	const ids = new Set(rows.map((r) => r.id));
-	return [
-		...list.filter((a) => a.rows !== rows && (a.wid !== wid || !a.rows.every((r) => ids.has(r.id)))),
-		{ wid, rows },
-	].slice(-cap);
+	const replaced = list.filter((a) => a.rows === rows || (a.wid === wid && a.rows.every((r) => ids.has(r.id))));
+	// Ids the replaced entry already wrote stay written: a later retry must not count them.
+	const written = replaced.flatMap((a) => a.written ?? []);
+	return [...list.filter((a) => !replaced.includes(a)), { wid, rows, written }].slice(-cap);
 }
 
 // A retried import re-sends the whole preview, but the server already holds the rows an
@@ -166,6 +169,19 @@ export function pushImportAttempt<T extends { id?: string }>(list: ImportAttempt
 export function dropImportedRows<T extends { id?: string }>(rows: T[], existing: Iterable<string>): T[] {
 	const ids = new Set(existing);
 	return rows.filter((r) => !r.id || !ids.has(r.id));
+}
+
+// The ids this wedding's unfinished imports confirmed written. The server skips an id it
+// already wrote, deleted or not, so a retry must not count those rows again.
+export function writtenImportIds(attempts: ImportAttempt<{ id?: string }>[], wid: string): string[] {
+	return attempts.filter((a) => a.wid === wid).flatMap((a) => a.written ?? []);
+}
+
+// Record the ids of a chunk the server confirmed written on this wedding's attempt. The
+// attempt is matched by the preview array it was pushed with.
+export function recordImportWritten<T extends { id?: string }>(attempts: ImportAttempt<T>[], wid: string, rows: T[], chunk: T[]): ImportAttempt<T>[] {
+	const ids = chunk.map((r) => r.id).filter((id) => id !== undefined);
+	return attempts.map((a) => (a.wid === wid && a.rows === rows ? { ...a, written: [...(a.written ?? []), ...ids] } : a));
 }
 
 // resolveImportTables matches a CSV table name to a known table and drops the

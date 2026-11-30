@@ -11,7 +11,7 @@
   import { syncQueue, getQueue, QUEUE_CAP, nextByteChunk } from '#lib/offline/queue.ts';
   import type { GuestImportData } from '#lib/api/guests.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
-  import { parseCsv, csvToGuests, dropImportedRows, pickImportAttempt, pushImportAttempt, reuseImportIds, resolveImportTables, type CsvGuestRow, type ImportAttempt } from '#lib/utils/csv.ts';
+  import { parseCsv, csvToGuests, dropImportedRows, pickImportAttempt, pushImportAttempt, recordImportWritten, reuseImportIds, resolveImportTables, writtenImportIds, type CsvGuestRow, type ImportAttempt } from '#lib/utils/csv.ts';
   import { downloadBlob } from '#lib/utils/download.ts';
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
   import { listTables } from '#lib/api/tables.ts';
@@ -508,8 +508,9 @@ import Users from 'lucide-svelte/icons/users';
         existingSeats[g.tableId] = seats;
       }
       // A retry re-sends rows an earlier chunk already wrote: the server skips their ids, but
-      // resolving them again counts their pax and seats twice.
-      const pending = dropImportedRows(preview, storedIds);
+      // resolving them again counts their pax and seats twice. That holds for a row the user
+      // deleted since, which the guest list no longer carries.
+      const pending = dropImportedRows(preview, [...storedIds, ...writtenImportIds(unfinishedImports, forWid)]);
       const alreadyImported = preview.length - pending.length;
       const { rows: resolved, unresolved } = resolveImportTables(pending, currentTables, existingPax, existingSeats);
       if (unresolved > 0) {
@@ -538,6 +539,10 @@ import Users from 'lucide-svelte/icons/users';
         const chunk = nextByteChunk(rows, start);
         try {
           imported += (await bulkImportGuests(forWid, chunk)).imported;
+          // The server holds these ids now, so a later retry must not count them.
+          // shortcut: a chunk that commits but loses its response is not recorded; if the user then
+          // deletes those guests, a retry recounts their seats (data stays safe). Fix if seen in use.
+          unfinishedImports = recordImportWritten(unfinishedImports, forWid, preview, chunk);
         } catch (e) {
           if (imported > 0) {
             throw new Error(`Imported ${imported} of ${rows.length} guest(s) before the import failed; retry is safe, the rows carry ids`);
