@@ -226,13 +226,8 @@ func (s *GuestService) Create(ctx context.Context, g *models.GuestRecord, mutati
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			// An id tombstoned under another wedding can never be created here:
-			// the id is taken, exactly as for a live row of another wedding.
-			if foreign, err := repo.TombstonedElsewhere(ctx, g.ID, g.WeddingID); err != nil {
-				return err
-			} else if foreign {
-				return ErrGuestIDTaken
-			}
+			// Another wedding's tombstone on the id does not block this create:
+			// ids are client-random, so only a live row of theirs conflicts.
 		}
 		if err := s.createGuestTx(ctx, tx, g); err != nil {
 			return err
@@ -651,25 +646,6 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 		for _, id := range found {
 			existing[id] = true
 		}
-		// An id tombstoned under another wedding is taken, not ours to revive.
-		// A guest already of this wedding is not affected by that tombstone, so
-		// it stays importable here.
-		foreign := make([]uuid.UUID, 0, len(ids))
-		for _, id := range ids {
-			if !existing[id] {
-				foreign = append(foreign, id)
-			}
-		}
-		var owned []uuid.UUID
-		if len(foreign) > 0 {
-			if err := tx.Model(&models.GuestTombstone{}).Where("wedding_id <> ? AND guest_id IN ?", weddingID, foreign).
-				Limit(1).Pluck("guest_id", &owned).Error; err != nil {
-				return err
-			}
-		}
-		if len(owned) > 0 {
-			return ErrGuestIDTaken
-		}
 		incoming := 0
 		for i := range guests {
 			if !existing[guests[i].ID] {
@@ -1004,12 +980,6 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			}
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
-			}
-			// An id tombstoned under another wedding is taken, as for a live row.
-			if foreign, err := repo.TombstonedElsewhere(ctx, gid, weddingID); err != nil {
-				return err
-			} else if foreign {
-				return ErrGuestIDTaken
 			}
 			if m.Payload == nil || strings.TrimSpace(m.Payload.Name) == "" {
 				return errSyncCreateNameRequired

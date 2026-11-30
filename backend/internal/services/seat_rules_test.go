@@ -380,20 +380,18 @@ func TestAssignSeat_BeatsFutureStoredGroupTime(t *testing.T) {
 	}
 }
 
-// X deleted in wedding A; wedding B creates and deletes the same id, which
-// rewrites the tombstone to (X,B). A's offline device replaying the create must
-// not resurrect X in A. The id belongs to the live/tombstoned guest of B.
-func TestCreate_ForeignTombstoneIsGuestIDTaken(t *testing.T) {
+// A create of an id wedding A tombstoned still lands in wedding B: ids are
+// client-random UUIDs, so A's tombstone is A's alone to honour.
+func TestCreate_AfterForeignTombstoneSucceeds(t *testing.T) {
 	svc, db, wid := newGuestSyncService(t)
 	id, other := uuid.New(), uuid.New()
-	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: id, WeddingID: other, DeletedAt: time.Now().UTC()}).Error)
+	tombstoneElsewhere(t, svc, other, id)
 
-	_, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "A", Pax: 1})
-	if !errors.Is(err, ErrGuestIDTaken) {
-		t.Fatalf("err = %v, want ErrGuestIDTaken", err)
+	if _, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "A", Pax: 1}); err != nil {
+		t.Fatalf("create after another wedding's tombstone: %v", err)
 	}
-	if _, err := svc.Get(t.Context(), id, wid); err == nil {
-		t.Fatal("guest created in a wedding that does not own the tombstone")
+	if _, err := svc.Get(t.Context(), id, wid); err != nil {
+		t.Fatalf("guest missing after create: %v", err)
 	}
 	var ts models.GuestTombstone
 	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", id).Error)
@@ -402,18 +400,37 @@ func TestCreate_ForeignTombstoneIsGuestIDTaken(t *testing.T) {
 	}
 }
 
-// Same resurrection guard on the import path: an id tombstoned under another
-// wedding is taken, not ours to re-create in bulk.
-func TestBulkCreate_ForeignTombstoneIsGuestIDTaken(t *testing.T) {
+// Same on the import path: another wedding's tombstone does not make the id
+// taken, so the bulk import creates the row.
+func TestBulkCreate_AfterForeignTombstoneSucceeds(t *testing.T) {
 	svc, db, wid := newGuestSyncService(t)
 	id, other := uuid.New(), uuid.New()
-	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: id, WeddingID: other, DeletedAt: time.Now().UTC()}).Error)
+	tombstoneElsewhere(t, svc, other, id)
 
-	_, err := svc.BulkCreate(t.Context(), []models.GuestRecord{{ID: id, WeddingID: wid, Name: "A", Pax: 1}})
+	created, err := svc.BulkCreate(t.Context(), []models.GuestRecord{{ID: id, WeddingID: wid, Name: "A", Pax: 1}})
+	testutil.NoErr(t, err)
+	if created != 1 {
+		t.Fatalf("created = %d, want 1", created)
+	}
+	if _, err := svc.Get(t.Context(), id, wid); err != nil {
+		t.Fatalf("guest missing after import: %v", err)
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", id).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}
+
+// An id live in another wedding is still taken: the online create answers 409,
+// and here the service returns ErrGuestIDTaken.
+func TestCreate_IDLiveInAnotherWeddingIsGuestIDTaken(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	id, other := uuid.New(), uuid.New()
+	testutil.NoErr(t, db.Create(&models.GuestRecord{ID: id, WeddingID: other, Name: "Theirs", Pax: 1}).Error)
+
+	_, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "Mine", Pax: 1})
 	if !errors.Is(err, ErrGuestIDTaken) {
 		t.Fatalf("err = %v, want ErrGuestIDTaken", err)
-	}
-	if _, err := svc.Get(t.Context(), id, wid); err == nil {
-		t.Fatal("bulk import created a guest in a wedding that does not own the tombstone")
 	}
 }

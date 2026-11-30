@@ -1666,8 +1666,8 @@ func TestBulkCreate_DuplicateIDRejected(t *testing.T) {
 }
 
 // A delete for an id tombstoned in another wedding must leave that wedding's
-// tombstone as it was, or its stale creates could bring the guest back. The
-// delete records its own tombstone beside it.
+// tombstone as it was: each wedding keeps its own delete time. The delete
+// records its own tombstone beside it.
 func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
 	svc, db, wid := newGuestSyncService(t)
 	ctx := context.Background()
@@ -1926,31 +1926,42 @@ func TestOnlineCheckInOut_NoWinPathRecordsMutationID(t *testing.T) {
 	applied(t, "o1")
 }
 
-// A replayed offline create whose id is tombstoned under another wedding is a
-// permanent conflict, exactly like the online create's ErrGuestIDTaken.
-func TestSync_CreateOfForeignTombstonedIDFails(t *testing.T) {
+// A replayed offline create of an id tombstoned under another wedding is
+// applied here: the tombstone is that wedding's, and the id is a random UUID,
+// so it never collides with an honest client's.
+func TestSync_CreateAfterForeignTombstoneSucceeds(t *testing.T) {
 	svc, db, wid := newGuestSyncService(t)
 	ctx := context.Background()
 	gid, other := uuid.New(), uuid.New()
-	base := time.Now().Add(-time.Hour).UTC()
-	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: gid, WeddingID: other, DeletedAt: base}).Error)
+	tombstoneElsewhere(t, svc, other, gid)
 
 	res, err := svc.Sync(ctx, wid, []SyncMutation{{
 		Op:              SyncOpCreate,
 		GuestID:         gid.String(),
-		ClientUpdatedAt: base.Add(time.Minute),
+		ClientUpdatedAt: time.Now().UTC(),
 		Payload:         &SyncPayload{Name: "A", Pax: 1},
 	}})
 	testutil.NoErr(t, err)
-	if res[0].Status != "failed" || res[0].Retryable == nil || *res[0].Retryable {
-		t.Fatalf("create = %+v, want failed with retryable false", res[0])
+	if res[0].Status != "applied" {
+		t.Fatalf("create = %+v, want applied", res[0])
 	}
-	if _, err := svc.Get(ctx, gid, wid); err == nil {
-		t.Fatal("sync created a guest in a wedding that does not own the tombstone")
+	if _, err := svc.Get(ctx, gid, wid); err != nil {
+		t.Fatalf("guest missing after create: %v", err)
 	}
 	var ts models.GuestTombstone
 	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", gid).Error)
 	if ts.WeddingID != other {
 		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}
+
+// tombstoneElsewhere records wedding other's sync delete of an id it has no
+// guest for: the tombstone that used to block another wedding's create.
+func tombstoneElsewhere(t *testing.T, svc *GuestService, other, id uuid.UUID) {
+	t.Helper()
+	res, err := svc.Sync(t.Context(), other, []SyncMutation{{Op: SyncOpDelete, GuestID: id.String(), ClientUpdatedAt: time.Now()}})
+	testutil.NoErr(t, err)
+	if len(res) != 1 || res[0].Status != "applied" {
+		t.Fatalf("tombstone delete = %v, want one applied result", res)
 	}
 }

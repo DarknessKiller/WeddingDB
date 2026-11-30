@@ -42,8 +42,8 @@ stored time. Online and offline writes use this same rule.
   `baseUpdatedAt` cut to ms (or server time without one), so a replay keeps its
   time. The client sends `baseUpdatedAt` cut to ms, so the next ms is the first
   instant that beats the write it saw. A clamped create has no base: a retry
-  reuses the stored `created_at` and writes nothing, and any tombstone on its
-  id wins. A clamped update, check-in or check-out without a base edits a
+  reuses the stored `created_at` and writes nothing, and a tombstone this
+  wedding owns on its id wins. A clamped update, check-in or check-out without a base edits a
   guest it created offline, so it takes that guest's `created_at` too; such a
   check-in writes its note on that tie. A seen `mutationId` is answered from
   `applied_mutations` before the write, so a tie carrying an id writes its

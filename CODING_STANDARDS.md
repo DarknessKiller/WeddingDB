@@ -359,8 +359,8 @@ list does not cover is a question for the owner, not a bug to fix.
    or to 1ms after `baseUpdatedAt` cut to ms when sent, so a replay gets the same
    time. The client cuts `baseUpdatedAt` to ms, so the next ms is the first
    instant that beats the write it saw. A clamped create has no base: its retry
-   reuses the stored `created_at` and writes nothing, and any tombstone on its
-   id wins. A clamped update, check-in or check-out without a base takes the
+   reuses the stored `created_at` and writes nothing, and a tombstone this
+   wedding owns on its id wins. A clamped update, check-in or check-out without a base takes the
    guest's `created_at` too; such a check-in writes its note on that tie. A seen
    mutation id is answered from `applied_mutations` before the write, so a tie
    carrying an id writes its note; only a legacy client without one guesses
