@@ -90,7 +90,8 @@ func Init(env config.Env, version string) *App {
 	tableRepo := repository.NewTableRepo(db)
 	guestRepo := repository.NewGuestRepo(db)
 	tokenRepo := repository.NewTokenRepo(db)
-	startTokenCleanup(tokenRepo)
+	mutationRepo := repository.NewAppliedMutationRepo(db)
+	startCleanup(tokenRepo, mutationRepo)
 	layoutRepo := repository.NewLayoutRepo(db)
 
 	sseHub := services.NewSSEHub(rdb)
@@ -211,17 +212,25 @@ const (
 	tokenCleanupInterval = 24 * time.Hour
 	// tokenRetention keeps a week of expired tokens for debugging.
 	tokenRetention = 7 * 24 * time.Hour
+	// appliedMutationRetention must outlast the longest offline window a queued
+	// edit can replay in. The queue has no age limit, so an edit replayed after
+	// its row is pruned applies again under the normal time rules.
+	appliedMutationRetention = 90 * 24 * time.Hour
 )
 
-// startTokenCleanup deletes expired refresh tokens once a day. The first run is
-// the first tick: the migrate job already did the initial cleanup.
-func startTokenCleanup(tokenRepo *repository.TokenRepo) {
+// startCleanup deletes expired refresh tokens and stale applied mutation ids
+// once a day. The first run is the first tick: the migrate job did the initial
+// cleanup.
+func startCleanup(tokenRepo *repository.TokenRepo, mutationRepo *repository.AppliedMutationRepo) {
 	go func() {
 		ticker := time.NewTicker(tokenCleanupInterval)
 		defer ticker.Stop()
 		for range ticker.C {
 			if _, err := tokenRepo.DeleteExpired(context.Background(), time.Now().Add(-tokenRetention)); err != nil {
 				log.Printf("Warning: delete expired refresh tokens failed: %v", err)
+			}
+			if _, err := mutationRepo.DeleteAppliedBefore(context.Background(), time.Now().Add(-appliedMutationRetention)); err != nil {
+				log.Printf("Warning: prune applied mutations failed: %v", err)
 			}
 		}
 	}()
@@ -381,6 +390,12 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 	// forever. Keep a week for debugging.
 	if err := db.Where("expires_at < ?", time.Now().AddDate(0, 0, -7)).Delete(&models.RefreshToken{}).Error; err != nil {
 		return fmt.Errorf("delete expired refresh tokens: %w", err)
+	}
+
+	// Only a replay needs an applied mutation id, and a device offline longer
+	// than the retention just applies its edit again. See appliedMutationRetention.
+	if err := db.Where("applied_at < ?", time.Now().Add(-appliedMutationRetention)).Delete(&models.AppliedMutation{}).Error; err != nil {
+		return fmt.Errorf("prune applied mutations: %w", err)
 	}
 
 	if db.Migrator().HasColumn(&models.HallElement{}, "label") {

@@ -49,14 +49,19 @@ stored time. Online and offline writes use this same rule.
   `applied_mutations` before the write, so a tie carrying an id writes its
   note; only a legacy client without one guesses from the notes suffix.
   A slow `clientUpdatedAt` that is not past that same 1ms-after-base instant
-  is raised to it (capped at server time): the edit came after the write it saw.
+  is raised to it, because the edit came after the write it saw. The cap is
+  the later of server time and 1ms past the newest write time stored for the
+  guest. A replica whose clock runs ahead stores times past this server's
+  clock, and an edit made against one of those must still win. A base past
+  every stored time is capped the same way.
   The clamp sets only the merge time. A check-in stores its arrival as
   `clientUpdatedAt` capped at server time, never the base it was clamped to.
 - A retry can run after the device's clock lead has passed, so its time is no
   longer clamped and is later than its first attempt. The server stores each
   written `mutationId` per wedding (`applied_mutations`) in the write's
   transaction and answers a seen id `applied` with the stored row, without
-  writing. The time rules above cover clients that send no id.
+  writing. The time rules above cover clients that send no id. The daily cleanup
+  deletes rows older than 90 days, so a replay older than that applies again.
 - Column groups: `name`, `email`, `pax`, `tableId`+`seatNum`, `rsvp`,
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   - `tableId` and `seatNum` form one group with one time. A seat only means
