@@ -94,6 +94,12 @@ func (h *LayoutHandler) Get(c fuego.ContextNoBody) (any, error) {
 	}, nil
 }
 
+// layoutTooManyElementsTitle is the one message for the per-request body cap and
+// the stored-total cap, so the frontend shows one wording.
+func layoutTooManyElementsTitle() string {
+	return "Too many elements (max " + strconv.Itoa(services.MaxLayoutElements) + ")"
+}
+
 func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error) {
 	ctx := c.Context()
 	body, err := c.Body()
@@ -111,7 +117,7 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 		return nil, fuego.BadRequestError{Title: "HallWidth and HallHeight must be at most " + strconv.Itoa(services.MaxLayoutDimension)}
 	}
 	if len(body.Elements) > services.MaxLayoutElements {
-		return nil, fuego.BadRequestError{Title: "Too many elements (max 200)"}
+		return nil, fuego.BadRequestError{Title: layoutTooManyElementsTitle()}
 	}
 	for _, e := range body.Elements {
 		if e.X < 0 || e.X > 100 || e.Y < 0 || e.Y > 100 {
@@ -211,6 +217,9 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 		}
 		if errors.Is(err, repository.ErrLayoutElementNotFound) {
 			return nil, fuego.NotFoundError{Title: "Element not found"}
+		}
+		if errors.Is(err, repository.ErrLayoutTooManyElements) {
+			return nil, fuego.BadRequestError{Title: layoutTooManyElementsTitle()}
 		}
 		if errors.Is(err, services.ErrTableNotFound) || errors.Is(err, repository.ErrLayoutTableNotFound) {
 			return nil, fuego.NotFoundError{Title: "Table not found"}

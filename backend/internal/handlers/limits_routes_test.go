@@ -584,3 +584,44 @@ func TestLayoutSave_DuplicateIDs(t *testing.T) {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body.String())
 	}
 }
+
+// The stored total, not only the body, is capped: an editor save that would push
+// the hall past services.MaxLayoutElements answers 400 with the body check's own
+// message, and writes nothing.
+func TestLayoutSave_StoredTotalCap(t *testing.T) {
+	db := newSQLite(t, weddingEventsDDL, `CREATE TABLE hall_elements (
+		id TEXT PRIMARY KEY, wedding_id TEXT, type TEXT, x REAL, y REAL, degree REAL,
+		width REAL, height REAL, name TEXT, color TEXT, text_color TEXT, stroke_color TEXT,
+		opacity REAL, z_index INTEGER, created_at DATETIME, updated_at DATETIME)`)
+	wid := uuid.New()
+	testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: wid, Name: "Wedding"}).Error)
+
+	seed := make([]models.HallElement, 0, services.MaxLayoutElements)
+	for range services.MaxLayoutElements {
+		seed = append(seed, models.HallElement{ID: uuid.New(), WeddingID: wid, Type: "box", Width: 10, Height: 10})
+	}
+	testutil.NoErr(t, db.Create(&seed).Error)
+	var first models.HallElement
+	testutil.NoErr(t, db.Where("wedding_id = ?", wid).First(&first).Error)
+
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Patch(s, "/api/weddings/{wid}/layout",
+		NewLayoutHandler(services.NewLayoutService(repository.NewLayoutRepo(db), nil), nil, nil).Save)
+
+	id := utils.EncodeUUID(first.ID)
+	// Body holds two elements (under the per-request cap); the store would hold 201.
+	body := `{"hallWidth":1000,"hallHeight":1000,"tables":[],"elements":[` +
+		`{"id":"` + id + `","type":"box","x":10,"y":10,"width":10,"height":10},` +
+		`{"type":"box","x":10,"y":10,"width":10,"height":10}],` +
+		`"knownElementIds":["` + id + `"]}`
+	rec := doJSON(t, s, http.MethodPatch, "/api/weddings/"+utils.EncodeUUID(wid)+"/layout", body, false)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Too many elements (max 200)") {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	var stored int64
+	testutil.NoErr(t, db.Model(&models.HallElement{}).Where("wedding_id = ?", wid).Count(&stored).Error)
+	if stored != services.MaxLayoutElements {
+		t.Fatalf("stored elements = %d, want the rejected save to leave %d", stored, services.MaxLayoutElements)
+	}
+}

@@ -21,4 +21,7 @@ var (
 	// Layout save failures keep their entity so the handler can name it.
 	ErrLayoutTableNotFound   = errors.New("layout table not found")
 	ErrLayoutElementNotFound = errors.New("layout element not found")
+	// The stored total after a save exceeds the cap the caller passed in
+	// (services.MaxLayoutElements).
+	ErrLayoutTooManyElements = errors.New("too many layout elements")
 )
