@@ -140,11 +140,13 @@ class SSEClient {
 
 	private scheduleReconnect() {
 		if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+		// Jitter: a server that closes every stream at once must not get every
+		// client back in the same instant.
 		this.reconnectTimeout = setTimeout(() => {
 			this.reconnectTimeout = null;
 			this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
 			this.connect(this.wid);
-		}, this.reconnectDelay);
+		}, this.reconnectDelay * (0.5 + Math.random()));
 	}
 }
 

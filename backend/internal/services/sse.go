@@ -168,12 +168,15 @@ func NewSSEHub(rdb *redis.Client) *SSEHub {
 
 // subscribeRedis listens on the wildcard Redis channel and fans out to local clients.
 func (h *SSEHub) subscribeRedis() {
-	if err := h.pubsub.PSubscribe(h.ctx, "wedding:*:guests"); err != nil {
-		log.Printf("SSE: PSubscribe failed: %v", err)
+	subErr := h.pubsub.PSubscribe(h.ctx, "wedding:*:guests")
+	if subErr != nil {
+		log.Printf("SSE: PSubscribe failed: %v", subErr)
 	}
-	// Wait for Redis to confirm the subscription is active
-	if err := h.pubsub.Ping(h.ctx); err != nil {
-		log.Printf("SSE: PSubscribe ping failed: %v", err)
+	// Ping only writes to the subscriber connection, so a failure here means
+	// Redis was unreachable; it does not wait for the subscription to confirm.
+	pingErr := h.pubsub.Ping(h.ctx)
+	if pingErr != nil {
+		log.Printf("SSE: PSubscribe ping failed: %v", pingErr)
 	}
 	close(h.ready)
 	// Subscriptions as well as messages: go-redis re-subscribes on its own after
@@ -181,7 +184,9 @@ func (h *SSEHub) subscribeRedis() {
 	// the subscriber was down are lost, so a re-subscribe must close local
 	// streams and let each client reconnect and refetch a snapshot.
 	ch := h.pubsub.ChannelWithSubscriptions()
-	confirmed := false
+	// When both startup calls failed, the first Subscription comes from a later
+	// reconnect, after clients may have joined, so it must close streams too.
+	confirmed := subErr != nil && pingErr != nil
 	for {
 		select {
 		case <-h.ctx.Done():

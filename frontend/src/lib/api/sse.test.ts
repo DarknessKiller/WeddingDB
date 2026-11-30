@@ -129,7 +129,7 @@ describe('SSEClient', () => {
 			await vi.advanceTimersByTimeAsync(45_000);
 			expect(status).toHaveBeenCalledWith('reconnecting', false);
 
-			await vi.advanceTimersByTimeAsync(1_000);
+			await vi.advanceTimersByTimeAsync(1_500); // 1s backoff with up to +50% jitter
 			expect(fetchMock).toHaveBeenCalledTimes(2);
 			client.disconnect();
 		} finally {
@@ -159,7 +159,7 @@ describe('SSEClient', () => {
 			await vi.advanceTimersByTimeAsync(45_000);
 			expect(status).toHaveBeenCalledWith('reconnecting', false);
 
-			await vi.advanceTimersByTimeAsync(1_000);
+			await vi.advanceTimersByTimeAsync(1_500); // 1s backoff with up to +50% jitter
 			expect(fetchMock).toHaveBeenCalledTimes(2);
 			expect(status).toHaveBeenLastCalledWith('connected', true);
 			client.disconnect();
