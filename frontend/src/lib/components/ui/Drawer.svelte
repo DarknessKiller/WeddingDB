@@ -269,7 +269,8 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         await exitEditing();
         if (status === 'queued') addToast('Guest update queued offline; not saved yet', 'info');
         else addToast('Guest updated', 'success');
-        await refreshGuest();
+        // A queued write's GET would show the old server row over the queued state.
+        if (status !== 'queued') await refreshGuest();
       }
     } catch (e: any) {
       addToast(e.message ?? 'Save failed', 'error');
@@ -330,7 +331,8 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
       localGuest = get(guestMap).get(target.id);
       if (status === 'queued') addToast(`${target.name} check-out queued offline; not checked out yet`, 'info');
       else addToast(`${target.name} checked out`, 'success');
-      await refreshGuest();
+      // A queued write's GET would show the old server row over the queued state.
+      if (status !== 'queued') await refreshGuest();
     } catch (e: any) {
       addToast(e.message ?? 'Check-out failed', 'error');
     } finally {

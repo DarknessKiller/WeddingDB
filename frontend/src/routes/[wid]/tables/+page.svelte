@@ -584,6 +584,7 @@ import Map from 'lucide-svelte/icons/map';
     seatedFloor={drawerSeatedFloor}
     {saving}
     startEditing={!editingTable}
+    dirty={formName !== formBaseline.name || formCapacity !== formBaseline.capacity || formVip !== formBaseline.isVip}
     onSave={handleSave}
     onClose={closeDrawer}
   />
