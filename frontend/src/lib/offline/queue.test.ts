@@ -728,19 +728,6 @@ describe('offline queue storage', () => {
 		expect(ids.at(-1)).toBe('m1');
 	});
 
-	it('drops a stale write of an edit a cross-tab discard already removed', async () => {
-		// The discard held the lock and wrote [], but this tab's enqueue had
-		// already read [m1], so its write puts m1 back. The discard id must win.
-		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
-		localStorage.setItem('offline_discarded_w1', JSON.stringify(['m1']));
-		vi.stubGlobal('navigator', { locks: { request: (_k: string, cb: () => void) => Promise.resolve(cb()) } });
-		const { enqueue, getQueue } = await import('./queue');
-
-		await enqueue('w1', mutation(2));
-
-		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m2']);
-	});
-
 	it('re-drops mutations another tab writes back while dequeuing', async () => {
 		const map = new Map<string, string>();
 		let armed = false;

@@ -862,12 +862,6 @@ func failedSync(ctx context.Context, guestID string, err error) SyncResult {
 	return res
 }
 
-// AppliedMutationRetention must outlast the longest offline window a queued
-// edit can replay in. A sync mutation carrying an id and a clientUpdatedAt
-// older than this is skipped as too old to replay, because its clamp time can
-// no longer be trusted. Bootstrap prunes applied_mutations with the same value.
-const AppliedMutationRetention = 90 * 24 * time.Hour
-
 // storedWriteCap is the latest time a slow-clock edit may be raised to. A base
 // past the row's updated_at is a time the client could not have seen, so it caps
 // at server now. A base within it caps at the newest stored write plus 1ms: a
@@ -916,13 +910,6 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 		}
 	}
 
-	// A mutation id is only useful for a replay inside the retention. After it,
-	// the first attempt's clamp time is gone, so the raw client time could revive
-	// a delete or append a note twice. Skip it before any write.
-	if m.MutationID != "" && m.ClientUpdatedAt.Before(time.Now().Add(-AppliedMutationRetention)) {
-		return SyncResult{GuestID: m.GuestID, Status: "skipped", Reason: "too old to replay"}
-	}
-
 	// Skew clamp: never trust a client clock in the future, or a skewed device
 	// would win every LWW comparison from then on.
 	opTime := m.ClientUpdatedAt
@@ -948,8 +935,8 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 			opTime = b
 			// A base far beyond the row's updated_at still caps at now, so repeated
 			// writes cannot push stored times ahead of the server clock.
-			if cap := s.storedWriteCap(ctx, weddingID, gid, *m.BaseUpdatedAt, time.Now()); opTime.After(cap) {
-				opTime = cap
+			if limit := s.storedWriteCap(ctx, weddingID, gid, *m.BaseUpdatedAt, time.Now()); opTime.After(limit) {
+				opTime = limit
 			}
 		}
 	}

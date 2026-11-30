@@ -275,14 +275,6 @@ Design record: [ADR 001](docs/adr/001-offline-sync.md) and
 - `localStorage` key `offline_cache_{wid}`: the last complete staff guest list,
   stored as app-shaped `Guest` objects. Read it back with `reviveGuest`, never
   `toGuest`. The kiosk uses its own key, `kiosk_cache_{wid}`.
-- The daily cleanup in `backend/internal/bootstrap/bootstrap.go` deletes
-  `applied_mutations` rows older than 90 days
-  (`services.AppliedMutationRetention`). Keep the retention above the longest
-  time a device stays offline. A sync mutation that carries a mutation id and a
-  `clientUpdatedAt` older than the retention is answered `skipped` with reason
-  "too old to replay", before any write. Its first clamp time is gone, so
-  replaying it at the raw client time could revive a delete or append a note
-  twice.
 - Sync posts at most 100 mutations and at most 900 KB of UTF-8 JSON per request
   (`nextChunk` in `queue.ts`), so a batch stays under the 1 MiB body limit. The
   handler enforces the count (`maxSyncMutations`) and answers HTTP 400 above it.
@@ -381,11 +373,8 @@ list does not cover is a question for the owner, not a bug to fix.
    those must still win here. A client sending a base past every stored time
    cannot push stored times past server time. A sync create for an id this wedding tombstoned is
    `skipped` with reason "deleted", whatever the times, same as online `Create`.
-   A mutation carrying an id whose `clientUpdatedAt` is older than
-   `services.AppliedMutationRetention` is `skipped` as too old to replay. The
-   clamp sets only the
-   merge time: a check-in stores its arrival as `clientUpdatedAt` capped at
-   server time. A missing time fails. Tests: `TestSync_FutureClockClamped`,
+   The clamp sets only the merge time: a check-in stores its arrival as
+   `clientUpdatedAt` capped at server time. A missing time fails. Tests: `TestSync_FutureClockClamped`,
    `TestSync_FutureClockCheckInStoresArrivalNotBase`,
    `TestSync_FutureClockReplayIsNoOp`, `TestSync_FutureClockClampBeatsMsCutBase`,
    `TestSync_FutureClockCreateRetryKeepsLaterEdit`,
@@ -397,7 +386,6 @@ list does not cover is a question for the owner, not a bug to fix.
    `TestSync_SlowClockRaiseCappedAtStoredTime`,
    `TestSync_FutureBaseDoesNotMoveStoredTimesPastNow`,
    `TestSync_CreateAfterOwnTombstoneIsSkipped`,
-   `TestSync_ReplayOlderThanRetentionIsSkipped`,
    `TestSync_ZeroClientTimeFails`.
 7. **Offline validates like online.** A field the online API refuses fails the
    mutation without retry. Test: `TestSync_UpdateValidatesLikeOnline`,

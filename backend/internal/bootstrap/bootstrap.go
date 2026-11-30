@@ -90,8 +90,7 @@ func Init(env config.Env, version string) *App {
 	tableRepo := repository.NewTableRepo(db)
 	guestRepo := repository.NewGuestRepo(db)
 	tokenRepo := repository.NewTokenRepo(db)
-	mutationRepo := repository.NewAppliedMutationRepo(db)
-	startCleanup(tokenRepo, mutationRepo)
+	startTokenCleanup(tokenRepo)
 	layoutRepo := repository.NewLayoutRepo(db)
 
 	sseHub := services.NewSSEHub(rdb)
@@ -214,19 +213,15 @@ const (
 	tokenRetention = 7 * 24 * time.Hour
 )
 
-// startCleanup deletes expired refresh tokens and stale applied mutation ids
-// once a day. The first run is the first tick: the migrate job did the initial
-// cleanup.
-func startCleanup(tokenRepo *repository.TokenRepo, mutationRepo *repository.AppliedMutationRepo) {
+// startTokenCleanup deletes expired refresh tokens once a day. The first run is
+// the first tick: the migrate job already did the initial cleanup.
+func startTokenCleanup(tokenRepo *repository.TokenRepo) {
 	go func() {
 		ticker := time.NewTicker(tokenCleanupInterval)
 		defer ticker.Stop()
 		for range ticker.C {
 			if _, err := tokenRepo.DeleteExpired(context.Background(), time.Now().Add(-tokenRetention)); err != nil {
 				log.Printf("Warning: delete expired refresh tokens failed: %v", err)
-			}
-			if _, err := mutationRepo.DeleteAppliedBefore(context.Background(), time.Now().Add(-services.AppliedMutationRetention)); err != nil {
-				log.Printf("Warning: prune applied mutations failed: %v", err)
 			}
 		}
 	}()
@@ -375,8 +370,6 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		"CREATE INDEX IF NOT EXISTS idx_banquet_tables_wedding_name ON banquet_tables (wedding_id, name)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_wedding_id ON refresh_tokens (wedding_id)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens (expires_at)",
-		// The daily prune deletes by applied_at; without this it scans the table.
-		"CREATE INDEX IF NOT EXISTS idx_applied_mutations_applied_at ON applied_mutations (applied_at)",
 	}
 	for _, stmt := range indexes {
 		if err := db.Exec(stmt).Error; err != nil {
@@ -388,12 +381,6 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 	// forever. Keep a week for debugging.
 	if err := db.Where("expires_at < ?", time.Now().AddDate(0, 0, -7)).Delete(&models.RefreshToken{}).Error; err != nil {
 		return fmt.Errorf("delete expired refresh tokens: %w", err)
-	}
-
-	// Only a replay needs an applied mutation id. A sync mutation older than the
-	// retention is skipped as too old to replay. See services.AppliedMutationRetention.
-	if _, err := repository.NewAppliedMutationRepo(db).DeleteAppliedBefore(ctx, time.Now().Add(-services.AppliedMutationRetention)); err != nil {
-		return fmt.Errorf("prune applied mutations: %w", err)
 	}
 
 	if db.Migrator().HasColumn(&models.HallElement{}, "label") {

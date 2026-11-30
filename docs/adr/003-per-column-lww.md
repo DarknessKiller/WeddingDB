@@ -63,10 +63,7 @@ stored time. Online and offline writes use this same rule.
   longer clamped and is later than its first attempt. The server stores each
   written `mutationId` per wedding (`applied_mutations`) in the write's
   transaction and answers a seen id `applied` with the stored row, without
-  writing. The time rules above cover clients that send no id. The daily cleanup
-  deletes rows older than `services.AppliedMutationRetention`, 90 days. A sync
-  mutation that carries an id and a `clientUpdatedAt` older than that is skipped
-  as too old to replay, because its first clamp time is gone.
+  writing. The time rules above cover clients that send no id.
 - Column groups: `name`, `email`, `pax`, `tableId`+`seatNum`, `rsvp`,
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   - `tableId` and `seatNum` form one group with one time. A seat only means

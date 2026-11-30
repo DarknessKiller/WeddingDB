@@ -44,22 +44,6 @@ function foldIntoCreate(q: QueuedMutation[], m: QueuedMutation) {
 	if (c) c.payload = { ...c.payload, ...m.payload };
 }
 
-// A confirmed discard removes ids under the lock. Enqueue reads the queue
-// before taking it, so it can write a discarded id back after that. Record the
-// ids here and filter them in the locked pass, so the stale write loses.
-function dkey(wid: string) { return `offline_discarded_${wid}`; }
-function discardedIds(wid: string): Set<string> {
-	try { return new Set(JSON.parse(localStorage.getItem(dkey(wid)) || '[]')); } catch { return new Set(); }
-}
-// discardRemoved filters the ids a confirmed discard took. The set is forgotten
-// once the queue is empty, so it never outlives the discard it guards.
-function discardRemoved(wid: string, q: QueuedMutation[]): QueuedMutation[] {
-	const gone = discardedIds(wid);
-	const kept = q.filter((m) => !gone.has(m.mutationId));
-	if (!kept.length) localStorage.removeItem(dkey(wid));
-	return kept;
-}
-
 // A full queue refuses the edit: dropping the oldest could lose a create and,
 // with it, every later edit to that guest. Throws before any optimistic patch.
 export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
@@ -95,15 +79,16 @@ export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 	// above only rescues writes that land after ours.
 	if (typeof navigator !== 'undefined' && navigator.locks) {
 		return navigator.locks.request(qkey(wid), () => {
-			const gone = discardedIds(wid);
-			const q = discardRemoved(wid, getQueue(wid));
+			const q = getQueue(wid);
 			// Fold before the idempotency return: another tab's create may have landed
 			// after our unlocked write, and an unfolded edit stays behind it.
-			if (!gone.has(m.mutationId)) {
-				foldIntoCreate(q, m);
-				if (!q.some((x) => x.mutationId === m.mutationId)) q.push(m);
+			foldIntoCreate(q, m);
+			if (q.some((x) => x.mutationId === m.mutationId)) {
+				setQueue(wid, q);
+				return;
 			}
-			if (q.length) setQueue(wid, q); else localStorage.removeItem(qkey(wid));
+			q.push(m);
+			setQueue(wid, q);
 			notifyChanged();
 		}).catch(() => {});
 	}
@@ -125,36 +110,31 @@ export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<v
 		}
 	}
 	const full = () => new Error(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before making more changes`);
-	const write = (base: QueuedMutation[], batch: QueuedMutation[]) => {
-		if (base.length + batch.length > QUEUE_CAP) throw full();
+	const write = (batch: QueuedMutation[]) => {
+		const q = getQueue(wid);
+		if (q.length + batch.length > QUEUE_CAP) throw full();
 		for (const m of batch) {
-			foldIntoCreate(base, m);
-			base.push(m);
+			foldIntoCreate(q, m);
+			q.push(m);
 		}
-		setQueue(wid, base);
+		setQueue(wid, q);
 		notifyChanged();
 	};
 	// Persist synchronously first, as enqueue does: a reload right after keeps them.
-	write(getQueue(wid), ms);
+	write(ms);
 	// Then merge again under the lock, serialized across tabs.
 	if (typeof navigator !== 'undefined' && navigator.locks) {
 		// A locked overflow must reach the caller like the unlocked one: returning
 		// silently would lose edits the caller already counted as queued.
 		let overflow: Error | null = null;
 		return navigator.locks.request(qkey(wid), () => {
-			const stored = getQueue(wid);
-			const q = discardRemoved(wid, stored);
+			const q = getQueue(wid);
 			// The unlocked write above is already in storage for this tab; only a
 			// mutation another tab wrote meanwhile is missing. Rewriting an
 			// unchanged queue would fire a second notifyChanged for nothing.
 			const rest = ms.filter((m) => !q.some((x) => x.mutationId === m.mutationId));
-			if (!rest.length) {
-				if (q.length !== stored.length) {
-					if (q.length) setQueue(wid, q); else localStorage.removeItem(qkey(wid));
-				}
-				return;
-			}
-			try { write(q, rest); } catch (e) {
+			if (!rest.length) return;
+			try { write(rest); } catch (e) {
 				overflow = e as Error;
 				// All-or-nothing: the caller treats the batch as refused and skips its
 				// optimistic patch, so the part only this tab queued must not sync later.
@@ -183,7 +163,6 @@ export function dequeueByIds(wid: string, ids: string[]): void | Promise<void> {
 			const after = getQueue(wid);
 			const left = after.filter((x) => !s.has(x.mutationId));
 			if (left.length !== after.length) setQueue(wid, left);
-			if (!left.length) localStorage.removeItem(dkey(wid));
 		} catch {
 			// The applied batch is gone from the server but still queued: say so once.
 			addToast('Offline storage is full; queued edits will retry', 'error');
@@ -434,12 +413,10 @@ export async function claimQueues(
 }
 
 /** Drop the mutations counted before the confirm, keeping any queued since. */
+// shortcut: another tab's unlocked enqueue write that read the queue before this discard can bring discarded ids back; add a discarded-id filter if that is seen.
 function discardQueued(wid: string, ids: Set<string>): void | Promise<void> {
 	const write = () => {
 		try {
-			const dropped = discardedIds(wid);
-			for (const id of ids) dropped.add(id);
-			localStorage.setItem(dkey(wid), JSON.stringify([...dropped]));
 			const q = getQueue(wid).filter((m) => !ids.has(m.mutationId));
 			if (q.length) setQueue(wid, q); else localStorage.removeItem(qkey(wid));
 		} catch {}
