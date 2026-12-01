@@ -157,8 +157,7 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
       <input
         type="url"
         maxlength={LIMITS.url}
-        {value}
-        oninput={(e) => value = (e.target as HTMLInputElement).value}
+        onchange={(e) => value = (e.target as HTMLInputElement).value.trim()}
         placeholder="Or paste image URL..."
         class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs bg-white focus:border-red focus:ring-1 focus:ring-red/15 outline-none transition-all"
       />
