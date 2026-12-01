@@ -218,7 +218,7 @@ func (h *WeddingHandler) UpdateKioskSettings(c fuego.ContextWithBody[KioskSettin
 	if body.KioskLogoUrl != nil {
 		u := sanitizeURL(*body.KioskLogoUrl)
 		if u == "" && strings.TrimSpace(*body.KioskLogoUrl) != "" {
-			return nil, fuego.BadRequestError{Title: "kioskLogoUrl must be an http(s) or relative URL without quotes, parentheses, braces or semicolons"}
+			return nil, fuego.BadRequestError{Title: "kioskLogoUrl must be an http(s) or relative URL without spaces, quotes, parentheses, braces or semicolons"}
 		}
 		w.KioskLogoUrl = u
 		fields["kiosk_logo_url"] = u
@@ -226,7 +226,7 @@ func (h *WeddingHandler) UpdateKioskSettings(c fuego.ContextWithBody[KioskSettin
 	if body.KioskBackgroundUrl != nil {
 		u := sanitizeURL(*body.KioskBackgroundUrl)
 		if u == "" && strings.TrimSpace(*body.KioskBackgroundUrl) != "" {
-			return nil, fuego.BadRequestError{Title: "kioskBackgroundUrl must be an http(s) or relative URL without quotes, parentheses, braces or semicolons"}
+			return nil, fuego.BadRequestError{Title: "kioskBackgroundUrl must be an http(s) or relative URL without spaces, quotes, parentheses, braces or semicolons"}
 		}
 		w.KioskBackgroundUrl = u
 		fields["kiosk_background_url"] = u
@@ -340,7 +340,8 @@ func sanitizeURL(s string) string {
 	}
 	// Block values containing CSS-breaking characters. A backslash is included
 	// because URL parsing reads it as "/", so /\evil.example/x resolves off-site.
-	if strings.ContainsAny(s, ")\"';}{\\") {
+	// Whitespace and "(" end an unquoted CSS url() early, so the image vanishes.
+	if strings.ContainsAny(s, "()\"';}{\\ \t\r\n") {
 		return ""
 	}
 	return s
