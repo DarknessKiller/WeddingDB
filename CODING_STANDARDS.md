@@ -345,7 +345,11 @@ list does not cover is a question for the owner, not a bug to fix.
    time rule as any edit. A check-in on a guest already checked in keeps
    `checkedInAt`, `rsvp` and `notes` as stored; only `angbaoAmt` and `giftItem`
    merge. With no column won it is `skipped` with reason "already checked in".
-   Tests: `TestSync_ArrivalAndUndoFollowTime`,
+   A check-in note is appended to the stored notes as a `notes` write under
+   invariant 1. When another device wrote `notes` after the check-in time, or
+   the joined notes would pass the notes cap, the note is dropped. The check-in
+   still reports `applied` because `checkedInAt` won. This is accepted: the
+   response does not list the columns a mutation lost. Tests: `TestSync_ArrivalAndUndoFollowTime`,
    `TestSync_UndoBeatsUnrelatedNewerEdit`,
    `TestSyncCheckOut_PostgresLosesToCheckInCommittedWhileWaiting`,
    `TestSync_CheckInReplayWhileCheckedInIsSkipped`.
@@ -365,8 +369,9 @@ list does not cover is a question for the owner, not a bug to fix.
    time. The client cuts `baseUpdatedAt` to ms, so the next ms is the first
    instant that beats the write it saw. A clamped create has no base: its retry
    reuses the stored `created_at` and writes nothing, and a tombstone this
-   wedding owns on its id wins. A clamped update, check-in or check-out without a base takes the
-   guest's `created_at` too; such a check-in writes its note on that tie. A seen
+   wedding owns on its id wins. A clamped update, check-in or check-out without
+   a base takes the guest's `created_at` too; such a check-in writes its note on
+   that tie. A seen
    mutation id is answered from `applied_mutations` before the write, so a tie
    carrying an id writes its note; only a legacy client without one guesses
    from the notes suffix. A slow clock with a base is raised to the same
@@ -376,14 +381,15 @@ list does not cover is a question for the owner, not a bug to fix.
    caps at 1ms past the newest write time stored for that guest, or at server
    time, whichever is later. That cap reads server time, so when it lands below
    the base instant the replay time is not the same on every attempt. Stability
-   there relies on the mutation id, and a legacy client without one can overwrite
-   a newer edit on retry. A replica whose clock runs
-   ahead stores times past this server's clock, and an edit made against one of
-   those must still win here. A client sending a base past every stored time
-   cannot push stored times past server time. A sync create for an id this wedding tombstoned is
-   `skipped` with reason "deleted", whatever the times, same as online `Create`.
-   The clamp sets only the merge time: a check-in stores its arrival as
-   `clientUpdatedAt` capped at server time. A missing time fails. Tests: `TestSync_FutureClockClamped`,
+   there relies on the mutation id, and a legacy client without one can
+   overwrite a newer edit on retry. A replica whose clock runs ahead stores
+   times past this server's clock, and an edit made against one of those must
+   still win here. A client sending a base past every stored time cannot push
+   stored times past server time. A sync create for an id this wedding
+   tombstoned is `skipped` with reason "deleted", whatever the times, same as
+   online `Create`. The clamp sets only the merge time: a check-in stores its
+   arrival as `clientUpdatedAt` capped at server time. A missing time fails.
+   Tests: `TestSync_FutureClockClamped`,
    `TestSync_FutureClockCheckInStoresArrivalNotBase`,
    `TestSync_FutureClockReplayIsNoOp`, `TestSync_FutureClockClampBeatsMsCutBase`,
    `TestSync_FutureClockCreateRetryKeepsLaterEdit`,

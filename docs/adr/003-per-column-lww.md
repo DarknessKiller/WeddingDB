@@ -44,8 +44,9 @@ stored time. Online and offline writes use this same rule.
   instant that beats the write it saw. A clamped create has no base: a retry
   reuses the stored `created_at` and writes nothing. A sync create for an id
   this wedding tombstoned is skipped with reason "deleted", whatever the times,
-  same as online `Create`. A clamped update, check-in or check-out without a base edits a
-  guest it created offline, so it takes that guest's `created_at` too; such a
+  same as online `Create`. A clamped update, check-in or check-out without a
+  base edits a guest it created offline, so it takes that guest's `created_at`
+  too; such a
   check-in writes its note on that tie. A seen `mutationId` is answered from
   `applied_mutations` before the write, so a tie carrying an id writes its
   note; only a legacy client without one guesses from the notes suffix.
@@ -57,9 +58,10 @@ stored time. Online and offline writes use this same rule.
   time stored for the guest, or at server time, whichever is later. That cap
   reads server time, so when it lands below the base instant the replay time is
   not the same on every attempt. Stability there relies on the `mutationId`, and
-  a legacy client without one can overwrite a newer edit on retry. A replica whose clock runs ahead stores times past this server's
-  clock, and an edit made against one of those must still win. A client sending a
-  base past every stored time cannot push stored times past server time.
+  a legacy client without one can overwrite a newer edit on retry. A replica
+  whose clock runs ahead stores times past this server's clock, and an edit
+  made against one of those must still win. A client sending a base past every
+  stored time cannot push stored times past server time.
   The clamp sets only the merge time. A check-in stores its arrival as
   `clientUpdatedAt` capped at server time, never the base it was clamped to.
 - A retry can run after the device's clock lead has passed, so its time is no
@@ -87,6 +89,10 @@ stored time. Online and offline writes use this same rule.
 - Check-in on a guest already checked in keeps `checkedInAt`, `rsvp` and
   `notes`. A replay from a device whose clock runs ahead would otherwise win and
   append its note twice. `angbaoAmt` and `giftItem` still merge by this rule.
+- A check-in note is appended to the stored notes as a `notes` write. It loses
+  like any write when another device wrote `notes` later, and it is dropped
+  when the joined notes would pass the notes cap. The check-in still reports
+  `applied` because `checkedInAt` won.
 
 ## Alternatives
 
@@ -106,7 +112,8 @@ stored time. Online and offline writes use this same rule.
 - Rows that predate the column fall back to `updated_at` until their first merged
   write, which seeds every group with that `updated_at`. After the seed, a sparse
   write moves only the groups it carries.
-- A losing mutation is safe, not silent: the response returns `serverRecord`, and
-  the client reverts.
+- A mutation that wins no column returns `serverRecord`, and the client
+  reverts. A mutation that wins some columns reports `applied` and does not
+  list the columns it lost, so a dropped check-in note goes unreported.
 - Behaviour rules live in
   [CODING_STANDARDS.md#offline-sync](../../CODING_STANDARDS.md#offline-sync).
