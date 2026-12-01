@@ -172,9 +172,20 @@ import X from 'lucide-svelte/icons/x';
   // without a reload.
   async function loadKioskConfig() {
     const wid = page.params.wid ?? '';
-    const data = await fetch(`/api/public/weddings/${wid}/kiosk`, { signal: withTimeout(15_000, pageAbort.signal) })
-      .then(r => r.ok ? r.json() : null)
+    const res = await fetch(`/api/public/weddings/${wid}/kiosk`, { signal: withTimeout(15_000, pageAbort.signal) })
       .catch(() => null);
+    // A refusal clears the guest list, so drop this wedding's branding too.
+    if (res && [403, 404, 410].includes(res.status)) {
+      kioskDescription = DEFAULT_DESCRIPTION;
+      kioskLogoUrl = '';
+      kioskBackgroundUrl = '';
+      weddingName = '';
+      weddingDate = '';
+      venueName = '';
+      venueAddress = '';
+      return;
+    }
+    const data = res?.ok ? await res.json().catch(() => null) : null;
     if (!data) return;
     // Apply the server value even when it's an empty string — only
     // undefined (field absent) means "keep the default".
@@ -208,7 +219,8 @@ import X from 'lucide-svelte/icons/x';
   }
 
   // Kiosk customization
-  let kioskDescription = $state('Enter your name to find your table and seat');
+  const DEFAULT_DESCRIPTION = 'Enter your name to find your table and seat';
+  let kioskDescription = $state(DEFAULT_DESCRIPTION);
   let kioskLogoUrl = $state('');
   let kioskBackgroundUrl = $state('');
   let kioskBackgroundSize = $state('cover');
