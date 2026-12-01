@@ -44,7 +44,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   let createPasswordMismatch = $derived(formConfirmPassword.length > 0 && formPassword !== formConfirmPassword);
   let canCreate = $derived(
-    formName.length > 0 &&
+    formName.trim().length > 0 &&
     formEmail.length > 0 &&
     guestEmailSchema.safeParse(formEmail).success &&
     isValidPassword(formPassword) &&

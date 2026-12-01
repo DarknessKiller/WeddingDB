@@ -18,7 +18,7 @@ import Mail from 'lucide-svelte/icons/mail';
 
   let passwordMismatch = $derived(confirmPassword.length > 0 && password !== confirmPassword);
   let canSubmit = $derived(
-    name.length > 0 &&
+    name.trim().length > 0 &&
     email.length > 0 &&
     isValidPassword(password) &&
     password === confirmPassword &&
