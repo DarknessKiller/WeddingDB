@@ -99,3 +99,29 @@ func TestRegister_EmailCaseInsensitive(t *testing.T) {
 		t.Fatalf("stored email = %q, want case@example.com", admin.Email)
 	}
 }
+
+// A whitespace-only name is blank: register answers 400 and writes no user.
+func TestRegister_BlankNameIs400(t *testing.T) {
+	db := newSQLite(t, adminUsersDDL, userWeddingsDDL)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { testutil.NoErr(t, rdb.Close()) })
+	adminRepo := repository.NewAdminRepo(db)
+	authSvc := services.NewAuthService(adminRepo, repository.NewWeddingRepo(db), repository.NewTokenRepo(db), "secret", rdb)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Post(s, "/register", NewAuthHandler(authSvc, adminRepo).Register)
+
+	req := httptest.NewRequest(http.MethodPost, "/register",
+		strings.NewReader(`{"email":"blank@example.com","password":"NewPassw0rd!","name":"  \t "}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.Mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body %s", rec.Code, rec.Body.String())
+	}
+	var count int64
+	testutil.NoErr(t, db.Table("admin_users").Count(&count).Error)
+	if count != 0 {
+		t.Fatalf("blank name wrote %d user rows, want 0", count)
+	}
+}
