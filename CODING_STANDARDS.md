@@ -283,7 +283,8 @@ Design record: [ADR 001](docs/adr/001-offline-sync.md) and
 - Sync posts at most 100 mutations and at most 900 KB of UTF-8 JSON per request
   (`nextChunk` in `queue.ts`), so a batch stays under the 1 MiB body limit. The
   handler enforces the count (`maxSyncMutations`) and answers HTTP 400 above it.
-  A 4xx drops the chunk, except 401, 403, 413 and 429, which keep it queued.
+  A 4xx drops the chunk, except 401, 403, 408, 413, 425 and 429, which keep it
+  queued. 408 and 425 are transient: dropping them would lose the edits.
 - A mutation carries `clientUpdatedAt` and `baseUpdatedAt`.
 - Sync runs on `online`, visibility change, mount, and manual retry. The queue
   drains before the guest list is reseeded.
