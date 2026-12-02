@@ -34,6 +34,55 @@ func TestEncodeUUID_NoPadding(t *testing.T) {
 	}
 }
 
+func TestDecodeUUID(t *testing.T) {
+	id := uuid.MustParse("123e4567-e89b-12d3-a456-426614174000")
+
+	tests := []struct {
+		name    string
+		in      string
+		want    uuid.UUID
+		wantErr bool
+	}{
+		{name: "plain uuid string", in: id.String(), want: id},
+		{name: "raw url base64", in: EncodeUUID(id), want: id},
+		{name: "padded url base64", in: base64.URLEncoding.EncodeToString(id[:]), want: id},
+		{
+			name:    "15 byte payload",
+			in:      base64.RawURLEncoding.EncodeToString(id[:15]),
+			want:    uuid.Nil,
+			wantErr: true,
+		},
+		{
+			name:    "17 byte payload",
+			in:      base64.RawURLEncoding.EncodeToString(append(id[:], 0)),
+			want:    uuid.Nil,
+			wantErr: true,
+		},
+		{name: "invalid base64", in: "not*base64", want: uuid.Nil, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DecodeUUID(tt.in)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("DecodeUUID(%q) = %v, want error", tt.in, got)
+				}
+				if got != uuid.Nil {
+					t.Errorf("DecodeUUID(%q) UUID = %v, want uuid.Nil", tt.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DecodeUUID(%q) unexpected error: %v", tt.in, err)
+			}
+			if got != tt.want {
+				t.Errorf("DecodeUUID(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestEncodeUUID_Length(t *testing.T) {
 	orig := uuid.New()
 	encoded := EncodeUUID(orig)

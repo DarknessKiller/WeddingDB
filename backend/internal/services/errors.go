@@ -1,6 +1,9 @@
 package services
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	// ErrAlreadyCheckedIn is returned when a guest is already checked in (FIFO conflict).
@@ -19,11 +22,18 @@ var (
 	ErrTableNotFound   = errors.New("table not found")
 	ErrInvalidGuestPax = errors.New("guest pax must be at least 1")
 	ErrSeatRange       = errors.New("seat range exceeds table capacity")
+	// ErrTableFull is a headcount over capacity. It wraps ErrSeatRange for the
+	// HTTP mapping but stays retryable in sync: another guest may leave the table.
+	ErrTableFull       = fmt.Errorf("table is full: %w", ErrSeatRange)
 	ErrSSECapacity     = errors.New("too many streams for wedding")
 	ErrSSEUserCapacity = errors.New("too many streams for user")
 
 	// ErrGuestCapExceeded is returned when adding guests would cross the cap.
 	ErrGuestCapExceeded = errors.New("guest limit exceeded")
+
+	// ErrTableCapExceeded is returned when creating a table would cross
+	// MaxLayoutTables, which the layout save already rejects.
+	ErrTableCapExceeded = fmt.Errorf("table limit reached (max %d)", MaxLayoutTables)
 
 	// ErrGuestIDTaken is returned when a client-chosen guest ID already
 	// belongs to another wedding.

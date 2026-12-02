@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"weddingdb/internal/models"
 
@@ -17,9 +18,11 @@ func NewAdminRepo(db *gorm.DB) *AdminRepo {
 	return &AdminRepo{db: db}
 }
 
+// FindByEmail matches case-insensitively; idx_admin_users_email_lower keeps
+// lower(email) unique, so at most one row matches.
 func (r *AdminRepo) FindByEmail(ctx context.Context, email string) (*models.AdminUser, error) {
 	var admin models.AdminUser
-	err := r.db.WithContext(ctx).Where("email = ?", email).First(&admin).Error
+	err := r.db.WithContext(ctx).Where("lower(email) = ?", strings.ToLower(strings.TrimSpace(email))).First(&admin).Error
 	return &admin, err
 }
 
@@ -60,8 +63,19 @@ func (r *AdminRepo) List(ctx context.Context) ([]models.AdminUser, error) {
 // Update writes the credential columns only, so a stale struct cannot restore
 // a role or name another request changed, and a deleted account stays deleted.
 func (r *AdminRepo) Update(ctx context.Context, admin *models.AdminUser) error {
+	return r.updateCredentials(ctx, admin, gorm.ErrRecordNotFound, "id = ?", admin.ID)
+}
+
+// UpdateIfPassword is Update guarded by the hash the caller verified, so an
+// admin reset landing in between wins. A miss (changed or deleted) is
+// ErrPasswordChanged.
+func (r *AdminRepo) UpdateIfPassword(ctx context.Context, admin *models.AdminUser, oldHash string) error {
+	return r.updateCredentials(ctx, admin, ErrPasswordChanged, "id = ? AND password = ?", admin.ID, oldHash)
+}
+
+func (r *AdminRepo) updateCredentials(ctx context.Context, admin *models.AdminUser, miss error, where string, args ...any) error {
 	res := r.db.WithContext(ctx).Model(&models.AdminUser{}).
-		Where("id = ?", admin.ID).
+		Where(where, args...).
 		Updates(map[string]any{
 			"password":              admin.Password,
 			"force_password_change": admin.ForcePasswordChange,
@@ -70,9 +84,31 @@ func (r *AdminRepo) Update(ctx context.Context, admin *models.AdminUser) error {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+		return miss
 	}
 	return nil
+}
+
+// TokenVersion returns the stored revocation counter. A missing account is
+// gorm.ErrRecordNotFound, so a deleted user's token never matches version 0.
+func (r *AdminRepo) TokenVersion(ctx context.Context, id uuid.UUID) (int, error) {
+	var tv []int
+	err := r.db.WithContext(ctx).Model(&models.AdminUser{}).Where("id = ?", id).Pluck("token_version", &tv).Error
+	if err != nil {
+		return 0, err
+	}
+	if len(tv) == 0 {
+		return 0, gorm.ErrRecordNotFound
+	}
+	return tv[0], nil
+}
+
+// RaiseTokenVersion stores tv unless a higher value is already stored, so
+// concurrent revokes never lower it.
+func (r *AdminRepo) RaiseTokenVersion(ctx context.Context, id uuid.UUID, tv int) error {
+	return r.db.WithContext(ctx).Model(&models.AdminUser{}).
+		Where("id = ? AND token_version < ?", id, tv).
+		Update("token_version", tv).Error
 }
 
 // keepAnotherAdmin locks every admin row and returns ErrLastAdmin when id is
@@ -133,6 +169,14 @@ func (r *AdminRepo) GetUserWeddings(ctx context.Context, userID uuid.UUID) ([]mo
 		Where("user_weddings.user_id = ?", userID).
 		Find(&weddings).Error
 	return weddings, err
+}
+
+// CountExistingWeddings returns how many of the given wedding IDs exist in
+// wedding_events. Grants are rejected when it is short of len(ids).
+func (r *AdminRepo) CountExistingWeddings(ctx context.Context, ids []uuid.UUID) (int64, error) {
+	var n int64
+	err := r.db.WithContext(ctx).Model(&models.WeddingEvent{}).Where("id IN ?", ids).Count(&n).Error
+	return n, err
 }
 
 // SetUserWeddings replaces a user's wedding associations in a single transaction.

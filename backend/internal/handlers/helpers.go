@@ -41,7 +41,7 @@ func DecodeID(s string) (uuid.UUID, error) {
 // requireAdmin returns an error if the caller is not admin.
 func requireAdmin(ctx context.Context) error {
 	if RoleFromContext(ctx) != "admin" {
-		return errUnauthorized("admin role required")
+		return errForbidden("admin role required")
 	}
 	return nil
 }
@@ -68,19 +68,15 @@ func requireWeddingAccess(ctx context.Context, weddingID uuid.UUID) error {
 // constraint (such as a duplicate wedding grant) on the email.
 func isEmailUniqueViolation(err error) bool {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
-		return pgErr.Code == "23505" && pgErr.ConstraintName == "idx_admin_users_email"
+		return pgErr.Code == "23505" &&
+			(pgErr.ConstraintName == "idx_admin_users_email" || pgErr.ConstraintName == "idx_admin_users_email_lower")
 	}
 	// sqlite, used in tests, exposes the column but not a constraint name.
 	return strings.Contains(err.Error(), "UNIQUE constraint failed: admin_users.email")
 }
 
-type unauthorizedError struct{ msg string }
-
-func (e unauthorizedError) Error() string { return e.msg }
-
 type forbiddenError struct{ msg string }
 
 func (e forbiddenError) Error() string { return e.msg }
 
-func errUnauthorized(msg string) error { return unauthorizedError{msg} }
-func errForbidden(msg string) error    { return forbiddenError{msg} }
+func errForbidden(msg string) error { return forbiddenError{msg} }

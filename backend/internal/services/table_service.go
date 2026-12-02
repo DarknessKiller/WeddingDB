@@ -33,7 +33,7 @@ func (s *TableService) Get(ctx context.Context, id, weddingID uuid.UUID) (*model
 func (s *TableService) Create(ctx context.Context, t *models.BanquetTable) error {
 	// There is no foreign key on wedding_id, so verify the wedding exists (under
 	// the same lock guest writes take) before inserting an orphan table.
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := repository.LockWedding(tx, t.WeddingID); err != nil {
 			return err
 		}
@@ -45,12 +45,27 @@ func (s *TableService) Create(ctx context.Context, t *models.BanquetTable) error
 				return err
 			}
 		}
+		// The layout save rejects more tables than the cap, so creating one past
+		// it would leave a wedding that can never save its layout again.
+		var n int64
+		if err := tx.Model(&models.BanquetTable{}).
+			Where("wedding_id = ?", t.WeddingID).Count(&n).Error; err != nil {
+			return err
+		}
+		if n >= MaxLayoutTables {
+			return ErrTableCapExceeded
+		}
 		return repository.NewTableRepo(tx).Create(ctx, t)
 	})
+	if err != nil {
+		return err
+	}
+	s.sseHub.publishTablesChanged(t.WeddingID)
+	return nil
 }
 
 func (s *TableService) Update(ctx context.Context, t *models.BanquetTable) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := repository.LockWedding(tx, t.WeddingID); err != nil {
 			return err
 		}
@@ -63,6 +78,11 @@ func (s *TableService) Update(ctx context.Context, t *models.BanquetTable) error
 		}
 		return repo.Update(ctx, t)
 	})
+	if err != nil {
+		return err
+	}
+	s.sseHub.publishTablesChanged(t.WeddingID)
+	return nil
 }
 
 func (s *TableService) Delete(ctx context.Context, id, weddingID uuid.UUID) error {
@@ -111,5 +131,6 @@ func (s *TableService) Delete(ctx context.Context, id, weddingID uuid.UUID) erro
 	for i := range affected {
 		s.sseHub.publishGuest("update", &affected[i], weddingID)
 	}
+	s.sseHub.publishTablesChanged(weddingID)
 	return nil
 }

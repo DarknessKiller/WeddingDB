@@ -13,16 +13,20 @@ import Users from 'lucide-svelte/icons/users';
 import Building2 from 'lucide-svelte/icons/building-2';
 import Key from 'lucide-svelte/icons/key';
 import Shield from 'lucide-svelte/icons/shield';
+import AlertCircle from 'lucide-svelte/icons/alert-circle';
 import Check from 'lucide-svelte/icons/check';
 import LogOut from 'lucide-svelte/icons/log-out';
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import PasswordRequirements from '#lib/components/ui/PasswordRequirements.svelte';
-  import { LIMITS, PASSWORD_PATTERN } from '#lib/utils/limits.ts';
+  import { LIMITS, PASSWORD_PATTERN, isValidPassword } from '#lib/utils/limits.ts';
+  import { guestEmailSchema } from '#lib/utils/reservation.ts';
   import { canSaveGrants, grantsLoading, loadWeddingGrants, type GrantsState } from '#lib/utils/userGrants.ts';
 
   let admins = $state<User[]>([]);
   let weddings = $state<Wedding[]>([]);
   let loading = $state(true);
+  // A failed load must not read as "no users": keep the reason and offer Retry.
+  let loadError = $state('');
 
   const auth = getAuth();
   if (auth.role !== 'admin') {
@@ -42,7 +46,8 @@ import LogOut from 'lucide-svelte/icons/log-out';
   let canCreate = $derived(
     formName.length > 0 &&
     formEmail.length > 0 &&
-    formPassword.length >= 8 &&
+    guestEmailSchema.safeParse(formEmail).success &&
+    isValidPassword(formPassword) &&
     formPassword === formConfirmPassword &&
     /[a-zA-Z]/.test(formPassword) &&
     /\d/.test(formPassword) &&
@@ -84,7 +89,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   let resetPasswordMismatch = $derived(resetConfirmPassword.length > 0 && resetPassword_ !== resetConfirmPassword);
   let canReset = $derived(
-    resetPassword_.length >= 8 &&
+    isValidPassword(resetPassword_) &&
     resetPassword_ === resetConfirmPassword &&
     /[a-zA-Z]/.test(resetPassword_) &&
     /\d/.test(resetPassword_) &&
@@ -101,8 +106,10 @@ import LogOut from 'lucide-svelte/icons/log-out';
       const [a, w] = await Promise.all([listUsers(), listWeddings()]);
       admins = a;
       weddings = w;
+      loadError = '';
     } catch (e: any) {
-      addToast(e.message ?? 'Failed to load data', 'error');
+      loadError = e.message ?? 'Failed to load data';
+      addToast(loadError, 'error');
     } finally {
       loading = false;
     }
@@ -245,6 +252,17 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   {#if loading}
     <div class="text-center py-20 text-gray-500">Loading users...</div>
+  {:else if loadError}
+    <div class="flex flex-col items-center justify-center py-20 text-center">
+      <div class="w-16 h-16 bg-red-50 rounded-full flex items-center justify-center mb-4">
+        <AlertCircle class="w-8 h-8 text-red" />
+      </div>
+      <p class="text-red font-medium">Failed to load users</p>
+      <p class="text-sm text-gray-500 mt-1 mb-4">{loadError}</p>
+      <button onclick={() => loadData()} class="px-4 py-2 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors">
+        Retry
+      </button>
+    </div>
   {:else if admins.length === 0}
     <div class="text-center py-20 text-gray-500">No users found</div>
   {:else}
@@ -283,7 +301,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
                   </div>
                 {:else}
                   <button onclick={() => startEditRole(user)}
-                    class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold cursor-pointer hover:opacity-80 transition-opacity {user.role === 'admin' ? 'bg-gold-50 text-gold border border-gold-200' : 'bg-gray-100 text-gray-600 border border-gray-200'}">
+                    class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold cursor-pointer hover:opacity-80 transition-opacity {user.role === 'admin' ? 'bg-gold-50 text-gold-ink border border-gold-200' : 'bg-gray-100 text-gray-600 border border-gray-200'}">
                     {user.role === 'admin' ? 'Admin' : 'User'}
                   </button>
                 {/if}
@@ -324,7 +342,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
             {#if editingRoleUserId === user.id}
               <div class="flex items-center gap-1 flex-shrink-0">
                 <select bind:value={editingRoleValue}
-                  class="px-2 py-1 border border-gray-200 rounded-lg text-xs font-semibold bg-white focus:border-red outline-none">
+                  class="px-2 py-1 border border-gray-200 rounded-lg text-xs font-semibold bg-white focus:border-red">
                   <option value="user">User</option>
                   <option value="admin">Admin</option>
                 </select>
@@ -339,7 +357,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
               </div>
             {:else}
               <button onclick={() => startEditRole(user)}
-                class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold flex-shrink-0 cursor-pointer hover:opacity-80 transition-opacity {user.role === 'admin' ? 'bg-gold-50 text-gold border border-gold-200' : 'bg-gray-100 text-gray-600 border border-gray-200'}">
+                class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold flex-shrink-0 cursor-pointer hover:opacity-80 transition-opacity {user.role === 'admin' ? 'bg-gold-50 text-gold-ink border border-gold-200' : 'bg-gray-100 text-gray-600 border border-gray-200'}">
                 {user.role === 'admin' ? 'Admin' : 'User'}
               </button>
             {/if}

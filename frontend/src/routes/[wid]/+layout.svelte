@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { isNetworkError } from '#lib/api/client.ts';
+  import { useCachedFallback } from '#lib/api/client.ts';
   import Sidebar from '#lib/components/layout/Sidebar.svelte';
   import Header from '#lib/components/layout/Header.svelte';
   import Drawer from '#lib/components/ui/Drawer.svelte';
@@ -12,7 +12,8 @@
   import { getQueue, syncQueue } from '#lib/offline/queue.ts';
   import { getWedding } from '#lib/api/weddings.ts';
   import { listTables } from '#lib/api/tables.ts';
-  import { guestList, initializeSSE, readCachedGuests, refreshGuests } from '#lib/stores/guestEvents.ts';
+  import { guestList, guestLoadState, initializeSSE, keepQueuedRows, readCachedGuests, refreshGuests, bumpTablesRevision } from '#lib/stores/guestEvents.ts';
+  import { get } from 'svelte/store';
   import { toGuest } from '#lib/utils/guestTransform.ts';
 
   let { children } = $props();
@@ -24,6 +25,8 @@
   let offline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
   let queued = $state(0);
   let loadError = $state(false);
+  // The list on screen came from the offline cache, not a live fetch.
+  let stale = $state(false);
   // Queue sync and guest loading fail independently; one banner each.
   let syncError = $state(false);
   // The current wedding's drain+reseed, so "Sync now" takes the same path as reconnect.
@@ -40,25 +43,23 @@
   // the live list with the last seed and undo check-ins made since.
   const loadGuests = async (forWid: string, allowCache = false) => {
     try {
-      return (await fetchAllGuests(forWid)).map(toGuest);
+      const list = (await fetchAllGuests(forWid)).map(toGuest);
+      stale = false;
+      return list;
     } catch (e) {
       // Only a network failure may fall back to cache. A 403 or other 4xx is
       // not offline, and showing another session's cached guests would leak them.
-      if (!allowCache || !isNetworkError(e)) throw e;
+      if (!useCachedFallback(allowCache, e)) throw e;
       const cached = readCachedGuests(forWid);
-      if (cached) return cached;
+      // A timeout while nominally online lands here too: say the list is saved data.
+      if (cached) { stale = true; return cached; }
       throw e;
     }
   };
 
-  async function retryGuests() {
-    loadError = false;
-    try {
-      await refreshGuests(() => loadGuests(wid), wid);
-    } catch {
-      loadError = true;
-    }
-  }
+  // Drain, then reseed keeping queued rows: a raw reseed would hide queued edits.
+  // doSync sets and clears loadError itself.
+  const retryGuests = () => syncNow?.();
 
   // One setup per wedding id: changing wedding tears down SSE and reloads.
   $effect(() => {
@@ -70,6 +71,7 @@
     // Do not show the previous wedding's tables, count or seat setting until
     // this wedding's fetches land (or fail).
     weddingTables.set({ wid: '', tables: [] });
+    stale = false;
     showSeatNumbers.set(false);
     weddingTitle.set('');
     $isDrawerOpen = false;
@@ -86,54 +88,95 @@
       return list;
     };
 
+    // Retryable edits still queued keep their optimistic rows; the rest reseed.
+    const loadKeepingQueued = async () => keepQueuedRows(await loadThis(), getQueue(forWid));
+
     // Queue drains before reseed, on SSE reconnect too.
     const syncThenLoad = async () => {
       try {
         await syncQueue(forWid);
         syncError = false;
-      } catch (e) {
-        // Reseeding after a failed drain would clobber optimistic queued edits;
-        // let the caller end the sync window and replay queued SSE events.
+      } catch {
+        // Still reseed: loadKeepingQueued replays the queue onto the fetched rows,
+        // and skipping would leave events missed during the gap unloaded.
         syncError = true;
+      }
+      let list;
+      try {
+        list = await loadKeepingQueued();
+      } catch (e) {
+        // A failed first load must show. A seeded list stays usable, so a resync
+        // that timed out after a stream drop keeps its rows and no banner.
+        if (!cancelled && get(guestLoadState) !== 'ready') loadError = true;
         throw e;
       }
-      // Retryable edits are still queued: a reseed would hide their optimistic values.
-      if (getQueue(forWid).length) throw new Error('edits still queued');
-      return loadThis();
+      // The list is up: a banner from an earlier failed load is stale now.
+      if (!cancelled) { loadError = false; refreshQueued(); }
+      // A resync means the stream was down: those table/layout events were not
+      // replayed, so reload the meta and let the pages reload their own data.
+      // loadMeta publishes nothing, so this cannot feed itself.
+      if (!cancelled) { loadMeta(forWid); bumpTablesRevision(); }
+      return list;
+    };
+
+    // Table names and the seat-number setting load once; a transient failure must
+    // not leave UUID table names for the whole session, so doSync re-runs both.
+    let metaError = false;
+    const loadMeta = (forWid2: string) => {
+      listTables(forWid2).then((t) => {
+        if (!cancelled) weddingTables.set({ wid: forWid2, tables: t, failed: false });
+      }).catch((e: any) => {
+        if (cancelled) return;
+        metaError = true;
+        // Mark the failure: an empty list here is "could not load", not "no tables".
+        const prev = get(weddingTables);
+        weddingTables.set({ wid: forWid2, tables: prev.wid === forWid2 ? prev.tables : [], failed: true });
+        addToast(e?.message ?? 'Failed to load tables', 'error');
+      });
+      getWedding(forWid2).then((w) => {
+        if (cancelled) return;
+        weddingTitle.set(w.name || '');
+        setShowSeatNumbers(forWid2, w.showSeatNumbers ?? false);
+      }).catch((e: any) => {
+        if (cancelled) return;
+        metaError = true;
+        addToast(e?.message ?? 'Failed to load wedding settings', 'error');
+      });
     };
 
     let syncing = false;
+    // A sync asked for while one runs: the running drain read its queue before
+    // that edit was queued, and its timer is spent, so run once more after.
+    let pending = false;
     async function doSync() {
+      if (cancelled || typeof window === 'undefined' || !navigator.onLine) return;
       // One drain at a time: online+visible can fire together, and two drains
       // would replay the same mutations twice.
-      if (syncing || cancelled || typeof window === 'undefined' || !navigator.onLine) return;
+      if (syncing) { pending = true; return; }
       syncing = true;
       try {
         // Queue and guest loading fail independently; one banner each.
-        let drained = false;
         try {
           await syncQueue(forWid);
           if (!cancelled) syncError = false;
-          drained = true;
         } catch {
           if (!cancelled) syncError = true;
         }
-        // Reseeding after a failed drain would overwrite the optimistic editing
-        // that is still queued; the next drain retries and reseeds.
-        // Same when retryable edits stayed queued: keep the optimistic list.
-        if (!drained || getQueue(forWid).length) return;
         try {
           // Refresh inside the syncing window so SSE events arriving mid-fetch
           // are queued and replayed after the seed instead of being clobbered.
-          await refreshGuests(loadThis, forWid);
+          await refreshGuests(loadKeepingQueued, forWid);
           if (cancelled) return;
           loadError = false;
           refreshQueued();
         } catch {
-          if (!cancelled) loadError = true;
+          if (!cancelled && get(guestLoadState) !== 'ready') loadError = true;
         }
+        // Idempotent, and only after a failure: retry / reconnect recover the meta.
+        if (metaError && !cancelled) { metaError = false; loadMeta(forWid); }
       } finally {
         syncing = false;
+        if (pending && !cancelled) { pending = false; void doSync(); }
       }
     }
     syncNow = doSync;
@@ -141,6 +184,15 @@
     const onOnline = () => { offline = false; refreshQueued(); doSync(); };
     const onOffline = () => { offline = true; };
     const onVis = () => { if (document.visibilityState === 'visible' && navigator.onLine) doSync(); };
+    // A timed-out request queues while still online, so no 'online' event will
+    // drain it. One pending timer at a time; a drain that dequeues nothing fires
+    // no event, so a failing retry does not loop.
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const onQueueChanged = () => {
+      refreshQueued();
+      if (!queued || !navigator.onLine || drainTimer) return;
+      drainTimer = setTimeout(() => { drainTimer = undefined; doSync(); }, 3000);
+    };
 
     void (async () => {
       if (!await validateToken() || cancelled) return;
@@ -151,56 +203,51 @@
       document.addEventListener('visibilitychange', onVis);
       window.addEventListener('storage', refreshQueued);
       // same-tab queue updates: storage events only fire in other tabs
-      window.addEventListener('offline-queue-changed', refreshQueued);
+      window.addEventListener('offline-queue-changed', onQueueChanged);
       localCleanupListeners = () => {
         window.removeEventListener('online', onOnline);
         window.removeEventListener('offline', onOffline);
         document.removeEventListener('visibilitychange', onVis);
         window.removeEventListener('storage', refreshQueued);
-        window.removeEventListener('offline-queue-changed', refreshQueued);
+        window.removeEventListener('offline-queue-changed', onQueueChanged);
       };
       refreshQueued();
 
       // initial sync before seed
       if (navigator.onLine) {
+        syncing = true;
         try {
           await syncQueue(forWid);
+          // The drain's snapshot predates an edit queued meanwhile; send it too.
+          if (pending && !cancelled) { pending = false; await syncQueue(forWid); }
           if (!cancelled) syncError = false;
         } catch {
           // Edits stay queued; say so instead of hiding it behind a clean reseed.
           if (!cancelled) syncError = true;
+        } finally {
+          syncing = false;
         }
       }
 
       if (cancelled) return;
       // Subscribe before the snapshot; guestEvents queues mutations until seeding completes.
-      localCleanupSSE = initializeSSE(syncThenLoad);
+      localCleanupSSE = initializeSSE(syncThenLoad, () => loadMeta(forWid));
       try {
         // refreshGuests keeps the syncing window open across fetch+seed even if
         // initializeSSE early-returned, so mid-fetch SSE events can't be clobbered.
-        await refreshGuests(() => loadThis(true), forWid);
+        await refreshGuests(async () => keepQueuedRows(await loadThis(true), getQueue(forWid)), forWid);
         if (cancelled) return;
         loadError = false;
       } catch {
         if (!cancelled) loadError = true;
       }
 
-      listTables(forWid).then((t) => {
-        if (!cancelled) weddingTables.set({ wid: forWid, tables: t });
-      }).catch((e: any) => {
-        if (!cancelled) addToast(e?.message ?? 'Failed to load tables', 'error');
-      });
-      getWedding(forWid).then((w) => {
-        if (cancelled) return;
-        weddingTitle.set(w.name || '');
-        setShowSeatNumbers(forWid, w.showSeatNumbers ?? false);
-      }).catch((e: any) => {
-        if (!cancelled) addToast(e?.message ?? 'Failed to load wedding settings', 'error');
-      });
+      loadMeta(forWid);
     })();
 
     return () => {
       cancelled = true;
+      clearTimeout(drainTimer);
       if (syncNow === doSync) syncNow = undefined;
       localCleanupListeners?.();
       localCleanupSSE?.();
@@ -240,6 +287,9 @@
         <div class="offline-banner" role="status">Offline — changes queued{queued ? ` (${queued})` : ''}</div>
       {:else if queued}
         <div class="offline-banner queued" role="status">{queued} queued — syncing on reconnect <button onclick={() => syncNow?.()}>Sync now</button></div>
+      {/if}
+      {#if stale && !offline}
+        <div class="offline-banner" role="status">Showing saved guests — live data unavailable <button onclick={retryGuests}>Retry</button></div>
       {/if}
       {#if loadError}
         <div class="offline-banner" role="status">Could not load guests <button onclick={retryGuests}>Retry</button></div>

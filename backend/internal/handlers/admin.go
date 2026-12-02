@@ -5,7 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/mail"
+	"slices"
+	"strings"
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
 	"weddingdb/internal/services"
@@ -35,6 +36,24 @@ func (h *AdminHandler) revokeUserTokens(ctx context.Context, id uuid.UUID) error
 	return nil
 }
 
+// requireExistingWeddings rejects a grant set naming a wedding that does not
+// exist: the grant row would dangle and the user would see no weddings at login.
+// Call it before any write, so a bad id cannot strip existing grants.
+func (h *AdminHandler) requireExistingWeddings(ctx context.Context, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	n, err := h.adminRepo.CountExistingWeddings(ctx, ids)
+	if err != nil {
+		slog.ErrorContext(ctx, "count weddings failed", "err", err)
+		return fuego.InternalServerError{Title: "Failed to check weddings"}
+	}
+	if n != int64(len(ids)) {
+		return fuego.BadRequestError{Title: "Invalid weddings: unknown wedding ID"}
+	}
+	return nil
+}
+
 type AdminRequest struct {
 	Email    string   `json:"email"`
 	Password string   `json:"password,omitempty"`
@@ -46,7 +65,7 @@ type AdminRequest struct {
 func (h *AdminHandler) List(c fuego.ContextNoBody) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	return h.adminRepo.List(ctx)
 }
@@ -54,13 +73,15 @@ func (h *AdminHandler) List(c fuego.ContextNoBody) (any, error) {
 func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
-	if _, err := mail.ParseAddress(body.Email); err != nil {
+	body.Email = strings.ToLower(strings.TrimSpace(body.Email))
+	// Bare address only: a display-name form would be stored and never match at login.
+	if body.Email == "" || !services.ValidGuestEmail(body.Email) {
 		return nil, fuego.BadRequestError{Title: "Invalid email format"}
 	}
 	if err := services.ValidateAdminText(body.Name, body.Email); err != nil {
@@ -90,6 +111,9 @@ func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
+	if err := h.requireExistingWeddings(ctx, ids); err != nil {
+		return nil, err
+	}
 	admin := &models.AdminUser{
 		Email:    body.Email,
 		Password: string(hash),
@@ -109,7 +133,7 @@ func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error
 func (h *AdminHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	adminID := AdminIDFromContext(ctx)
 	id, err := DecodeID(c.PathParam("id"))
@@ -121,14 +145,18 @@ func (h *AdminHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 	}
 	if _, err := h.adminRepo.FindByID(ctx, id); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// A retry after a failed post-delete revoke lands here: finish the revoke.
+			if err := h.revokeUserTokens(ctx, id); err != nil {
+				return nil, err
+			}
 			return nil, fuego.NotFoundError{Title: "User not found"}
 		}
 		slog.ErrorContext(ctx, "load user failed", "user", id, "err", err)
 		return nil, fuego.InternalServerError{Title: "Failed to load user"}
 	}
-	// Revoke before deleting: once the row is gone, a failed revocation cannot be
-	// retried through this endpoint. A failed delete after the revoke only leaves
-	// the user logged out, and the admin can retry.
+	// Revoke before deleting so a failed delete leaves the user logged out and
+	// the admin can retry; the retry path above revokes again if the row is gone.
+	// The post-delete revoke below covers a login between the two calls.
 	if err := h.revokeUserTokens(ctx, id); err != nil {
 		return nil, err
 	}
@@ -136,6 +164,11 @@ func (h *AdminHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 		if errors.Is(err, repository.ErrLastAdmin) {
 			return nil, fuego.BadRequestError{Title: "Cannot delete the last admin"}
 		}
+		return nil, err
+	}
+	// Revoke again: a login between the first revoke and the delete minted a
+	// token at the bumped version, which would otherwise stay valid.
+	if err := h.revokeUserTokens(ctx, id); err != nil {
 		return nil, err
 	}
 	c.SetStatus(204)
@@ -149,7 +182,7 @@ type AssignWeddingsRequest struct {
 func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -181,6 +214,9 @@ func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequ
 		kept[wid] = true
 		ids = append(ids, wid)
 	}
+	if err := h.requireExistingWeddings(ctx, ids); err != nil {
+		return nil, err
+	}
 	// Fetch the old grants so removing access can revoke live sessions. Without
 	// them the revocation below cannot run, so the request fails instead of
 	// leaving a removed wedding's token valid.
@@ -188,17 +224,27 @@ func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequ
 	if err != nil {
 		return nil, err
 	}
+	removed := slices.ContainsFunc(oldWeddings, func(w models.WeddingEvent) bool { return !kept[w.ID] })
+	// Refresh re-checks access, so the scoped token would die at its next
+	// refresh; until then it still works. Revoke before the write so a failed
+	// revoke can be retried: once the grants change, a retry sees no removal.
+	if removed {
+		if err := h.revokeUserTokens(ctx, admin.ID); err != nil {
+			return nil, err
+		}
+	}
 	if err := h.adminRepo.SetUserWeddings(ctx, admin.ID, ids); err != nil {
 		return nil, fuego.InternalServerError{Title: "Failed to assign weddings"}
 	}
-	for _, w := range oldWeddings {
-		if !kept[w.ID] {
-			// Refresh re-checks access, so the scoped token would die at its next
-			// refresh; until then it still works. Report a revoke failure.
-			if err := h.revokeUserTokens(ctx, admin.ID); err != nil {
-				return nil, err
-			}
-			break
+	// Revoke again: a session scoped to the removed wedding between the first
+	// revoke and the write would otherwise survive until its next refresh.
+	// Only on removal: an unchanged save must not log the user out everywhere.
+	// A retry after this revoke failed sees no removal and skips it; the session
+	// raced in above then lives until its access token expires (15 min), since
+	// refresh re-checks the grant.
+	if removed {
+		if err := h.revokeUserTokens(ctx, admin.ID); err != nil {
+			return nil, err
 		}
 	}
 	return admin, nil
@@ -207,7 +253,7 @@ func (h *AdminHandler) AssignWeddings(c fuego.ContextWithBody[AssignWeddingsRequ
 func (h *AdminHandler) GetUserWeddings(c fuego.ContextNoBody) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	id, err := DecodeID(c.PathParam("id"))
 	if err != nil {
@@ -232,7 +278,7 @@ type ResetPasswordRequest struct {
 func (h *AdminHandler) ResetPassword(c fuego.ContextWithBody[ResetPasswordRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -262,6 +308,11 @@ func (h *AdminHandler) ResetPassword(c fuego.ContextWithBody[ResetPasswordReques
 	if err != nil {
 		return nil, fuego.InternalServerError{Title: "Failed to hash password"}
 	}
+	// Revoke before setting the flag: it lets change-password skip the
+	// current-password proof, so a pre-reset session must be dead first.
+	if err := h.revokeUserTokens(ctx, id); err != nil {
+		return nil, err
+	}
 	admin.Password = string(hash)
 	admin.ForcePasswordChange = true
 	if err := h.adminRepo.Update(ctx, admin); err != nil {
@@ -280,12 +331,16 @@ func (h *AdminHandler) ResetPassword(c fuego.ContextWithBody[ResetPasswordReques
 
 type UpdateRoleRequest struct {
 	Role string `json:"role"`
+	// RevokeSessions lets a retry finish a role change whose post-write revoke
+	// failed: the role is already stored, so only a revoke can close a session
+	// minted with the old role in between.
+	RevokeSessions bool `json:"revokeSessions"`
 }
 
 func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -312,6 +367,24 @@ func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (a
 		slog.ErrorContext(ctx, "load user failed", "user", id, "err", err)
 		return nil, fuego.InternalServerError{Title: "Failed to load user"}
 	}
+	if admin.Role == body.Role {
+		// Nothing changes, so skip the write: re-sending the same role must not
+		// end the target's sessions unless the caller asks for the retry revoke.
+		if !body.RevokeSessions {
+			return admin, nil
+		}
+		if err := h.revokeUserTokens(ctx, id); err != nil {
+			return nil, err
+		}
+		return admin, nil
+	}
+	// Revoke before the write: a failed revoke must leave the stored role
+	// untouched so the retry still sees a change and revokes. A revoke failure
+	// after the write would make the retry a no-op and keep the old role claim
+	// alive in a live token.
+	if err := h.revokeUserTokens(ctx, id); err != nil {
+		return nil, err
+	}
 	if err := h.adminRepo.UpdateRole(ctx, id, body.Role); err != nil {
 		if errors.Is(err, repository.ErrLastAdmin) {
 			return nil, fuego.BadRequestError{Title: "Cannot demote the last admin"}
@@ -322,8 +395,8 @@ func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (a
 		return nil, fuego.InternalServerError{Title: "Failed to update role"}
 	}
 	admin.Role = body.Role
-	// Force re-login so role claims in live tokens update. Report a revoke
-	// failure so the admin retries; the role is already stored.
+	// Revoke again so a login between the write and this response is closed too.
+	// Report a revoke failure so the admin retries; the role is already stored.
 	if err := h.revokeUserTokens(ctx, id); err != nil {
 		return nil, err
 	}
@@ -333,7 +406,7 @@ func (h *AdminHandler) UpdateRole(c fuego.ContextWithBody[UpdateRoleRequest]) (a
 // RevokeUser bumps the target user's token version in Redis, invalidating all their active tokens.
 func (h *AdminHandler) RevokeUser(c fuego.ContextNoBody) (any, error) {
 	if err := requireAdmin(c.Context()); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 
 	callerID := AdminIDFromContext(c.Context())

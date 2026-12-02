@@ -1,9 +1,10 @@
 <script lang="ts">
   import { page } from '$app/state';
+  import { onMount } from 'svelte';
   import { sidebarCollapsed, getAuth, clearAuth } from '#lib/stores/index.ts';
   import { setWeddingId } from '#lib/stores/weddingId.ts';
   import { clearGuestCaches, clearGuestStores } from '#lib/stores/guestEvents.ts';
-  import { goto } from '$app/navigation';
+  import { goto, onNavigate } from '$app/navigation';
   import Menu from 'lucide-svelte/icons/menu';
 import X from 'lucide-svelte/icons/x';
 import LogOut from 'lucide-svelte/icons/log-out';
@@ -27,7 +28,32 @@ import LogOut from 'lucide-svelte/icons/log-out';
     (auth.name || 'A').split(' ').map((w: string) => w[0]).join('').toUpperCase().slice(0, 2)
   );
 
-  async function handleLogout() {
+  // Session state is torn down only when the navigation to /login actually
+  // proceeds: HallMap's unsaved-edits guard may cancel it, and the user must
+  // then stay signed in with their guest data to save.
+  let loggingOut = false;
+  onNavigate(async ({ to }) => {
+    if (!loggingOut) return;
+    if (to?.url.pathname === '/login') await endSession();
+    else loggingOut = false; // the logout was abandoned
+  });
+
+  function handleLogout() {
+    loggingOut = true;
+    return goto('/login', { replaceState: true });
+  }
+
+  // Escape closes the open nav. A dialog on top swallows the key first
+  // (registerEscape stops it in the capture phase).
+  onMount(() => {
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !$sidebarCollapsed) $sidebarCollapsed = true;
+    };
+    window.addEventListener('keydown', onKeydown);
+    return () => window.removeEventListener('keydown', onKeydown);
+  });
+
+  async function endSession() {
     const { refreshToken, accessToken } = getAuth();
     if (refreshToken) {
       try {
@@ -49,7 +75,6 @@ import LogOut from 'lucide-svelte/icons/log-out';
     // emails, notes and angbao amounts) on this device.
     clearGuestStores();
     clearGuestCaches();
-    goto('/login', { replaceState: true });
   }
 </script>
 
@@ -58,6 +83,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
     onclick={() => $sidebarCollapsed = !$sidebarCollapsed}
     class="header-menu-btn"
     aria-label="Toggle menu"
+    aria-expanded={!$sidebarCollapsed}
   >
     {#if $sidebarCollapsed}
       <Menu class="w-5 h-5" />

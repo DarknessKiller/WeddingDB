@@ -12,6 +12,9 @@ var (
 	// ErrLastAdmin is returned when a delete or demotion would leave no admin.
 	ErrLastAdmin = errors.New("cannot remove the last admin")
 
+	// ErrPasswordChanged reports that the stored hash changed after the caller read it.
+	ErrPasswordChanged = errors.New("password changed elsewhere")
+
 	// ErrCapacityBelowSeated refuses a table shrink that would strand a guest
 	// already seated past the new capacity.
 	ErrCapacityBelowSeated = errors.New("capacity is below an already seated guest")

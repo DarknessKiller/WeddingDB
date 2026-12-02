@@ -16,10 +16,15 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   import ImageEditor from '#lib/components/ui/ImageEditor.svelte';
   import { uploadFile } from '#lib/api/client.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
+  import { changedFields } from '#lib/utils/changedFields.ts';
+  import { copyText } from '#lib/utils/clipboard.ts';
+  import { beforeNavigate } from '$app/navigation';
+  import { onMount } from 'svelte';
 
   let wid = $derived(page.params.wid ?? '');
   let wedding = $state<Wedding | null>(null);
   let loading = $state(true);
+  let loadError = $state(false);
   let saving = $state(false);
 
   let kioskDescription = $state('');
@@ -33,10 +38,12 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   let kioskLogoPosX = $state('50%');
   let kioskLogoPosY = $state('50%');
   let kioskIdleResetSeconds = $state(0);
-  let kioskLogoBlur = $state(0);
   let weddingNameEdit = $state('');
   let venueName = $state('');
   let venueAddress = $state('');
+
+  // Form values as loaded or last saved; Save sends only fields that differ.
+  let loadedKiosk: ReturnType<typeof kioskPayload> | null = null;
 
   async function loadSettings() {
     const forWid = wid;
@@ -52,17 +59,21 @@ import MapPin from 'lucide-svelte/icons/map-pin';
         kioskLogoUrl = wedding.kioskLogoUrl ?? '';
         kioskBackgroundUrl = wedding.kioskBackgroundUrl ?? '';
         kioskBackgroundBlur = wedding.kioskBackgroundBlur ?? 0;
-        kioskBackgroundSize = wedding.kioskBackgroundSize ?? 'cover';
-        kioskBackgroundPosX = wedding.kioskBackgroundPosX ?? '50%';
-        kioskBackgroundPosY = wedding.kioskBackgroundPosY ?? '50%';
-        kioskLogoSize = wedding.kioskLogoSize ?? 'contain';
-        if (wedding.kioskLogoPosX) kioskLogoPosX = wedding.kioskLogoPosX;
-        if (wedding.kioskLogoPosY) kioskLogoPosY = wedding.kioskLogoPosY;
+        kioskBackgroundSize = wedding.kioskBackgroundSize || 'cover';
+        kioskBackgroundPosX = wedding.kioskBackgroundPosX || '50%';
+        kioskBackgroundPosY = wedding.kioskBackgroundPosY || '50%';
+        kioskLogoSize = wedding.kioskLogoSize || 'contain';
+        kioskLogoPosX = wedding.kioskLogoPosX || '50%';
+        kioskLogoPosY = wedding.kioskLogoPosY || '50%';
         setShowSeatNumbers(wedding.id, wedding.showSeatNumbers ?? false);
         kioskIdleResetSeconds = wedding.kioskIdleResetSeconds ?? 0;
+        loadedKiosk = kioskPayload();
       }
     } catch {
-      if (forWid === wid) addToast('Failed to load settings', 'error');
+      if (forWid === wid) {
+        loadError = true;
+        addToast('Failed to load settings', 'error');
+      }
     } finally {
       if (forWid === wid) loading = false;
     }
@@ -71,6 +82,7 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   $effect(() => {
     if (!wid) return;
     loading = true;
+    loadError = false;
     void loadSettings();
   });
 
@@ -79,7 +91,7 @@ import MapPin from 'lucide-svelte/icons/map-pin';
       venueName, venueAddress, kioskDescription, kioskLogoUrl,
       kioskBackgroundUrl, kioskBackgroundBlur, kioskBackgroundSize,
       kioskBackgroundPosX, kioskBackgroundPosY, kioskLogoSize,
-      kioskLogoPosX, kioskLogoPosY, showSeatNumbers: $showSeatNumbers,
+      kioskLogoPosX, kioskLogoPosY,
       kioskIdleResetSeconds,
     };
   }
@@ -89,7 +101,7 @@ import MapPin from 'lucide-svelte/icons/map-pin';
     const next = !$showSeatNumbers;
     setShowSeatNumbers(wedding.id, next);
     try {
-      await updateKioskSettings(wedding.id, { ...kioskPayload(), showSeatNumbers: next });
+      await updateKioskSettings(wedding.id, { showSeatNumbers: next }); // omitted fields stay unchanged, so unsaved form edits are not sent
     } catch (e: any) {
       setShowSeatNumbers(wedding.id, !next);
       addToast(e.message ?? 'Failed to save', 'error');
@@ -104,10 +116,13 @@ import MapPin from 'lucide-svelte/icons/map-pin';
     }
     saving = true;
     try {
+      const sent = kioskPayload();
       const updated = await updateKioskSettings(wedding.id, {
         ...(name !== wedding.name ? { name } : {}),
-        ...kioskPayload(),
+        // showSeatNumbers is saved by its toggle only.
+        ...(loadedKiosk ? changedFields(sent, loadedKiosk) : sent),
       });
+      loadedKiosk = sent;
       wedding = updated;
       weddingTitle.set(updated.name ?? '');
       setShowSeatNumbers(updated.id, updated.showSeatNumbers ?? false);
@@ -123,13 +138,28 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   async function copyKioskLink() {
     if (!wedding) return;
     const url = `${window.location.origin}/kiosk/${wedding.id}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      addToast('Kiosk link copied!', 'success');
-    } catch {
-      addToast('Failed to copy', 'error');
-    }
+    if (await copyText(url)) addToast('Kiosk link copied!', 'success');
+    else addToast('Failed to copy', 'error');
   }
+
+  // Unsaved name/form edits would be discarded silently on navigation.
+  function hasUnsavedChanges() {
+    if (!wedding || !loadedKiosk) return false;
+    if (weddingNameEdit.trim() !== (wedding.name ?? '')) return true;
+    return Object.keys(changedFields(kioskPayload(), loadedKiosk)).length > 0;
+  }
+
+  beforeNavigate((nav) => {
+    if (saving || !hasUnsavedChanges()) return;
+    if (!confirm('Discard unsaved kiosk settings?')) nav.cancel();
+  });
+
+  // Reload/close: beforeNavigate only sees in-app navigation.
+  onMount(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedChanges()) e.preventDefault(); };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  });
 </script>
 
 <svelte:head> <title>{$weddingTitle ? `${$weddingTitle} – Settings` : 'Settings – WeddingDB'}</title></svelte:head>
@@ -149,6 +179,13 @@ import MapPin from 'lucide-svelte/icons/map-pin';
           </div>
         </div>
       {/each}
+    </div>
+  {:else if loadError || !wedding}
+    <div class="flex flex-col items-center justify-center py-20 text-center">
+      <p class="text-red font-medium">Failed to load settings</p>
+      <button onclick={() => { loading = true; loadError = false; void loadSettings(); }} class="mt-4 min-h-11 px-4 py-2 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors">
+        Retry
+      </button>
     </div>
   {:else}
     <div class="space-y-6">
@@ -231,7 +268,6 @@ import MapPin from 'lucide-svelte/icons/map-pin';
               bind:size={kioskLogoSize}
               bind:posX={kioskLogoPosX}
               bind:posY={kioskLogoPosY}
-              bind:blur={kioskLogoBlur}
               label="Logo"
               aspect="square"
             />
@@ -247,6 +283,7 @@ import MapPin from 'lucide-svelte/icons/map-pin';
               bind:posX={kioskBackgroundPosX}
               bind:posY={kioskBackgroundPosY}
               bind:blur={kioskBackgroundBlur}
+              showBlur
               label="Background"
             />
           </div>

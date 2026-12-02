@@ -77,6 +77,7 @@ func newWeddingRepoDB(t *testing.T) *gorm.DB {
 	for _, ddl := range []string{
 		`CREATE TABLE guest_records (id TEXT PRIMARY KEY, wedding_id TEXT)`,
 		`CREATE TABLE guest_tombstones (guest_id TEXT PRIMARY KEY, wedding_id TEXT)`,
+		`CREATE TABLE applied_mutations (wedding_id TEXT, mutation_id TEXT)`,
 		`CREATE TABLE banquet_tables (id TEXT PRIMARY KEY, wedding_id TEXT)`,
 		`CREATE TABLE hall_elements (id TEXT PRIMARY KEY, wedding_id TEXT)`,
 		`CREATE TABLE user_weddings (id TEXT PRIMARY KEY, wedding_id TEXT)`,

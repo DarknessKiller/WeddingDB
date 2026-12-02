@@ -9,6 +9,7 @@ import Users from 'lucide-svelte/icons/users';
   import { LIMITS } from '#lib/utils/limits.ts';
   import { clampTableCapacity } from '#lib/utils/seat.ts';
   import { untrack, onMount } from 'svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   let {
     title = 'Add Table',
@@ -36,29 +37,38 @@ import Users from 'lucide-svelte/icons/users';
   } = $props();
 
   let editing = $state(untrack(() => startEditing));
-  onMount(() => registerEscape(onClose));
+  // Values the drawer opened with: what closing would discard.
+  let start = { name, capacity, isVip };
+  let confirmDiscard = $state(false);
+  onMount(() => registerEscape(requestClose));
   const isEdit = $derived(title === 'Edit Table');
   const percentage = $derived(capacity > 0 ? Math.round((occupied / capacity) * 100) : 0);
   const floor = $derived(Math.max(1, seatedFloor));
   // Out-of-range values are clamped when the field is committed, not on every
   // keystroke: clamping mid-entry would rewrite the digits the user is typing.
   const capacityOutOfRange = $derived(capacity < floor || capacity > LIMITS.tableCapacity);
+
+  // Any user close path: edited fields ask before dropping the edits.
+  function requestClose() {
+    if (editing && (name !== start.name || capacity !== start.capacity || isVip !== start.isVip)) confirmDiscard = true;
+    else onClose();
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="drawer-overlay" onclick={onClose} role="presentation">
+<div class="drawer-overlay" onclick={requestClose} role="presentation">
   <div class="drawer-backdrop" aria-hidden="true"></div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title" onclick={(e) => e.stopPropagation()} use:trapFocus tabindex="-1">
-    <div class="drawer-pill flex sm:hidden" onclick={onClose} role="presentation">
+    <div class="drawer-pill flex sm:hidden" onclick={requestClose} role="presentation">
       <div class="drawer-pill-bar"></div>
     </div>
     <div class="drawer-header">
       <h2 id="drawer-title" class="drawer-title">{title}</h2>
       <div class="drawer-actions">
-        <button onclick={onClose} class="drawer-icon-btn flex" aria-label="Close">
+        <button onclick={requestClose} class="drawer-icon-btn flex" aria-label="Close">
           <X class="w-5 h-5" />
         </button>
       </div>
@@ -103,7 +113,7 @@ import Users from 'lucide-svelte/icons/users';
                 <Users class="w-3 h-3" /> {occupied}/{capacity}
               </span>
               {#if isVip}
-                <span class="inline-flex items-center gap-1 px-2 py-0.5 bg-gold-50 text-gold border border-gold-200 rounded-full text-[11px] font-bold">
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 bg-gold-50 text-gold-ink border border-gold-200 rounded-full text-[11px] font-bold">
                   <Star class="w-3 h-3 fill-gold" /> VIP
                 </span>
               {/if}
@@ -141,6 +151,17 @@ import Users from 'lucide-svelte/icons/users';
   </div>
 </div>
 
+<ConfirmDialog
+  open={confirmDiscard}
+  title="Discard unsaved changes?"
+  message="Your edits to this table will be lost."
+  confirmLabel="Discard"
+  cancelLabel="Keep editing"
+  variant="warning"
+  onConfirm={() => { confirmDiscard = false; onClose(); }}
+  onCancel={() => confirmDiscard = false}
+/>
+
 <style>
   @import './drawer.css';
 
@@ -168,7 +189,7 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   .avatar-table { background: #FDEAEA; color: #A11217; border: 2px solid #FAC5C5; }
-  .avatar-vip { background: #FDF8E8; color: #B8941F; border: 2px solid #E8CC6E; }
+  .avatar-vip { background: #FDF8E8; color: var(--color-gold-ink); border: 2px solid #E8CC6E; }
 
   .table-name-lg {
     font-size: 1.125rem;

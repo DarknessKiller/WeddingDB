@@ -35,7 +35,7 @@ func newAuthRoutes(t *testing.T) *authRoutes {
 	testutil.NoErr(t, err)
 	for _, stmt := range []string{
 		`CREATE TABLE admin_users (id TEXT PRIMARY KEY, email TEXT, password TEXT, name TEXT, role TEXT,
-			force_password_change INTEGER, created_at DATETIME, updated_at DATETIME)`,
+			force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`,
 		`CREATE TABLE user_weddings (id TEXT PRIMARY KEY, user_id TEXT, wedding_id TEXT, created_at DATETIME)`,
 		`CREATE TABLE refresh_tokens (id TEXT PRIMARY KEY, admin_id TEXT, token_version INTEGER DEFAULT 0,
 			wedding_id TEXT, token TEXT UNIQUE, expires_at DATETIME, created_at DATETIME, rotated_at DATETIME, replaced_by TEXT)`,
@@ -54,8 +54,11 @@ func newAuthRoutes(t *testing.T) *authRoutes {
 	return &authRoutes{s: s.Mux, db: db, mr: mr, secret: secret}
 }
 
+// token mints an access token for id, creating the account if missing: a token
+// for an account with no row is rejected.
 func (a *authRoutes) token(t *testing.T, id uuid.UUID, role string) string {
 	t.Helper()
+	testutil.NoErr(t, a.db.FirstOrCreate(&models.AdminUser{ID: id, Email: id.String() + "@x.test", Role: role}).Error)
 	claims := services.AccessClaims{AdminID: id, Role: role, RegisteredClaims: jwt.RegisteredClaims{
 		ID: uuid.NewString(), ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
 	}}
@@ -88,6 +91,7 @@ func TestRegisteredAuthRejectionVsOutage(t *testing.T) {
 		t.Fatalf("unknown refresh: status %d, want 401, body %s", rec.Code, rec.Body.String())
 	}
 
+	tok := a.token(t, uuid.New(), "admin")
 	sqlDB, err := a.db.DB()
 	testutil.NoErr(t, err)
 	testutil.NoErr(t, sqlDB.Close())
@@ -96,7 +100,6 @@ func TestRegisteredAuthRejectionVsOutage(t *testing.T) {
 		t.Fatalf("refresh during DB outage: status %d, body %s", rec.Code, rec.Body.String())
 	}
 
-	tok := a.token(t, uuid.New(), "admin")
 	a.mr.Close()
 	rec = a.post("/api/auth/select-wedding", tok, body)
 	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "dial") {

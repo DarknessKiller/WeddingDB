@@ -6,7 +6,13 @@ vi.mock('#lib/api/client.ts', () => ({ apiFetch: (...a: unknown[]) => apiFetch(.
 vi.mock('#lib/stores/index.ts', () => ({ addToast: vi.fn() }));
 vi.mock('#lib/stores/guestEvents.ts', async () => {
 	const { writable } = await import('svelte/store');
-	return { applyGuestResponse: vi.fn(), clearGuestCaches, guestMap: writable(new Map([['g1', { updatedAt: new Date('2025-12-31T00:00:00Z') }]])) };
+	// The row carries an optimistic local-clock stamp; serverStamp is what the server last sent.
+	return {
+		applyGuestResponse: vi.fn(),
+		clearGuestCaches,
+		guestMap: writable(new Map([['g1', { updatedAt: new Date('2027-01-01T00:00:00Z') }]])),
+		serverStamp: (id: string) => (id === 'g1' ? Date.parse('2025-12-31T00:00:00Z') : undefined)
+	};
 });
 
 function memoryStorage() {
@@ -39,6 +45,80 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('offline queue storage', () => {
+	it('folds an update into the guest\'s queued create so the create can be corrected', async () => {
+		const { enqueue, getQueue } = await import('./queue');
+		const create = { mutationId: 'c1', op: 'create' as const, guestId: 'g1', clientUpdatedAt: '2026-01-01T00:00:00Z', payload: { name: 'A', tableId: 'T', seatNum: 5 } };
+		enqueue('w1', create);
+		enqueue('w1', { ...mutation(2), payload: { tableId: 'T6', seatNum: 1 } });
+		enqueue('w1', { ...mutation(3), guestId: 'other', payload: { seatNum: 9 } });
+
+		const q = getQueue('w1');
+		expect(q[0].payload).toEqual({ name: 'A', tableId: 'T6', seatNum: 1 });
+		// The update stays queued too: a drain already sending the create must not lose it.
+		expect(q.map((m) => m.mutationId)).toEqual(['c1', 'm2', 'm3']);
+		expect(q[2].payload).toEqual({ seatNum: 9 });
+	});
+
+	it('appends a whole batch in order with one write', async () => {
+		const base = memoryStorage();
+		let writes = 0;
+		vi.stubGlobal('localStorage', {
+			...base,
+			setItem: (k: string, v: string) => {
+				if (k === 'offline_queue_w1') writes++;
+				base.setItem(k, v);
+			}
+		});
+		vi.stubGlobal('navigator', {}); // no Web Locks: one unlocked write is the whole batch
+		const { enqueueBatch, getQueue } = await import('./queue');
+
+		await enqueueBatch('w1', [mutation(1), mutation(2), mutation(3)]);
+
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m1', 'm2', 'm3']);
+		expect(writes).toBe(1);
+	});
+
+	it('does not rewrite the queue when the locked merge finds nothing left to add', async () => {
+		const base = memoryStorage();
+		let writes = 0;
+		vi.stubGlobal('localStorage', {
+			...base,
+			setItem: (k: string, v: string) => {
+				if (k === 'offline_queue_w1') writes++;
+				base.setItem(k, v);
+			}
+		});
+		// Web Locks present: the merge pass runs in the same tab and has nothing to add.
+		vi.stubGlobal('navigator', { locks: { request: (_k: string, cb: () => void) => Promise.resolve(cb()) } });
+		const { enqueueBatch, getQueue } = await import('./queue');
+
+		await enqueueBatch('w1', [mutation(1), mutation(2), mutation(3)]);
+
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m1', 'm2', 'm3']);
+		expect(writes).toBe(1);
+	});
+
+	it('folds a batch update into the guest create and still queues the update', async () => {
+		const { enqueueBatch, getQueue } = await import('./queue');
+		const create = { mutationId: 'c1', op: 'create' as const, guestId: 'g1', clientUpdatedAt: '2026-01-01T00:00:00Z', payload: { name: 'A', tableId: 'T', seatNum: 5 } };
+
+		await enqueueBatch('w1', [create, { ...mutation(2), payload: { tableId: 'T6', seatNum: 1 } }]);
+
+		const q = getQueue('w1');
+		expect(q[0].payload).toEqual({ name: 'A', tableId: 'T6', seatNum: 1 });
+		expect(q.map((m) => m.mutationId)).toEqual(['c1', 'm2']);
+	});
+
+	it('refuses a batch that would overflow the cap without writing any of it', async () => {
+		const seeded = Array.from({ length: 500 }, (_, i) => mutation(i));
+		localStorage.setItem('offline_queue_w1', JSON.stringify(seeded));
+		const { enqueueBatch, getQueue } = await import('./queue');
+
+		await expect(enqueueBatch('w1', [mutation(900)])).rejects.toThrow(/Offline queue full/);
+
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(seeded.map((m) => m.mutationId));
+	});
+
 	it('sends the queue in chunks of 100', async () => {
 		const { enqueue, getQueue, syncQueue } = await import('./queue');
 		for (let i = 0; i < 250; i++) enqueue('w1', mutation(i));
@@ -82,6 +162,31 @@ describe('offline queue storage', () => {
 		await pending;
 	});
 
+	it('folds a cross-tab update into a create that landed after it', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const request = vi.fn((_name: string, cb: () => void) => gate.then(() => cb()));
+		vi.stubGlobal('navigator', { locks: { request } });
+		const { enqueue, getQueue } = await import('./queue');
+
+		// Tab B queues an update while the queue is empty, so its unlocked write
+		// has no create to fold into yet.
+		const pending = enqueue('w1', { ...mutation(1), payload: { tableId: 'T6', seatNum: 1 } });
+		// Tab A queues the create for that guest before B's lock callback runs
+		// (its write is synchronous, its lock callback waits behind the gate).
+		const create = { mutationId: 'c1', op: 'create' as const, guestId: 'g1', clientUpdatedAt: '2026-01-01T00:00:00Z', payload: { name: 'A' } };
+		void enqueue('w1', create);
+
+		release();
+		await pending;
+
+		// Already queued by mutationId, so the locked callback must still fold:
+		// an unfolded edit stays behind a create that keeps failing.
+		const q = getQueue('w1');
+		expect(q).toHaveLength(2);
+		expect(q.find((x) => x.mutationId === 'c1')?.payload).toEqual({ name: 'A', tableId: 'T6', seatNum: 1 });
+	});
+
 	it('handles a Web Lock rejection without losing the persisted mutation', async () => {
 		const request = vi.fn(() => Promise.reject(new Error('lock denied')));
 		vi.stubGlobal('navigator', { locks: { request } });
@@ -113,11 +218,33 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1')).toEqual([]);
 	});
 
-	it('stamps baseUpdatedAt from the guest this device last saw', async () => {
+	it('removes only the deleted wedding\'s queue and keeps the others', async () => {
+		const { enqueue, getQueue, removeQueue } = await import('./queue');
+		const dispatchEvent = vi.fn(() => true);
+		vi.stubGlobal('window', { dispatchEvent });
+		enqueue('w1', mutation(1));
+		enqueue('w2', mutation(2));
+
+		removeQueue('w1');
+
+		expect(getQueue('w1')).toEqual([]);
+		expect(getQueue('w2').map((m) => m.mutationId)).toEqual(['m2']);
+		// The [wid] layout listens for this to refresh its banner.
+		expect(dispatchEvent).toHaveBeenCalled();
+	});
+
+	it('stamps baseUpdatedAt from the server stamp, not the optimistic row', async () => {
 		const { enqueue, getQueue } = await import('./queue');
 		enqueue('w1', mutation(1));
 		enqueue('w1', { ...mutation(2), op: 'create', guestId: 'new' });
 		expect(getQueue('w1').map((m) => m.baseUpdatedAt)).toEqual(['2025-12-31T00:00:00.000Z', null]);
+	});
+
+	it('keeps a base the caller stamped, even null', async () => {
+		const { enqueue, getQueue } = await import('./queue');
+		enqueue('w1', { ...mutation(1), baseUpdatedAt: null });
+		enqueue('w1', { ...mutation(2), baseUpdatedAt: '2025-01-01T00:00:00.000Z' });
+		expect(getQueue('w1').map((m) => m.baseUpdatedAt)).toEqual([null, '2025-01-01T00:00:00.000Z']);
 	});
 
 	it('a different user logging in drops the previous user edits', async () => {
@@ -158,7 +285,17 @@ describe('offline queue storage', () => {
 		await claimQueues('id-b', 'bob@x.io', () => false);
 
 		expect(getQueue('w1')).toHaveLength(1);
-		expect(localStorage.getItem('offline_owner')).toBe('id-a');
+		// The device changed hands: a later login by the old owner must clear and ask again.
+		expect(localStorage.getItem('offline_owner')).toBe('id-b');
+		// Caches are not edits: the previous account's lists go even when the edits stay.
+		expect(clearGuestCaches).toHaveBeenCalledOnce();
+
+		// The old owner returning after the new user cached data must not skip the clear.
+		clearGuestCaches.mockClear();
+		const ask = vi.fn(() => false);
+		await claimQueues('id-a', 'alice@x.io', ask);
+		expect(clearGuestCaches).toHaveBeenCalledOnce();
+		expect(ask).toHaveBeenCalledWith(1, 'b***@x.io');
 	});
 
 	it('a second drain joins the one in flight instead of replaying the queue', async () => {
@@ -171,12 +308,34 @@ describe('offline queue storage', () => {
 		const second = syncQueue('w1');
 
 		expect(second).toBe(first);
-		expect(apiFetch).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(apiFetch).toHaveBeenCalledOnce());
 
 		release(ok([{ status: 'applied' }]));
 		expect(await first).toEqual({ applied: 1, skipped: 0, dropped: 0 });
 		expect(await second).toEqual({ applied: 1, skipped: 0, dropped: 0 });
 		expect(getQueue('w1')).toEqual([]);
+	});
+
+	it('drains under a cross-tab lock and reads the queue inside it', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const names: string[] = [];
+		vi.stubGlobal('navigator', { locks: { request: (name: string, cb: () => unknown) => {
+			names.push(name);
+			// Another tab holds the drain lock; the queue lock is free.
+			return name.startsWith('offline_sync_') ? gate.then(cb) : Promise.resolve().then(cb);
+		} } });
+		const { syncQueue } = await import('./queue');
+		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
+
+		const run = syncQueue('w1');
+		// The other tab finishes its drain and empties the queue first.
+		localStorage.setItem('offline_queue_w1', '[]');
+		release();
+
+		expect(await run).toEqual({ applied: 0, skipped: 0, dropped: 0 });
+		expect(apiFetch).not.toHaveBeenCalled();
+		expect(names).toContain('offline_sync_w1');
 	});
 
 	it('drops a failed mutation only when the server marks it not retryable', async () => {
@@ -228,6 +387,121 @@ describe('offline queue storage', () => {
 		expect(addToast).toHaveBeenCalledWith('Offline edits still queued: seat 3 is taken', 'error');
 	});
 
+	it('a drain that dequeues nothing fires no queue-changed event', async () => {
+		// The [wid] layout schedules a drain on this event; firing it here would retry forever.
+		const { enqueue, syncQueue } = await import('./queue');
+		enqueue('w1', mutation(1));
+		const dispatchEvent = vi.fn(() => true);
+		vi.stubGlobal('window', { dispatchEvent });
+		apiFetch.mockResolvedValue(ok([{ status: 'failed', reason: 'seat 3 is taken', retryable: true }]));
+
+		await syncQueue('w1');
+		expect(dispatchEvent).not.toHaveBeenCalled();
+	});
+
+	it('splits chunks by byte size so large edits stay under the body cap', async () => {
+		const { nextChunk } = await import('./queue');
+		const big = Array.from({ length: 100 }, (_, i) => ({ ...mutation(i), payload: { notes: '\u5bb4'.repeat(4000) } }));
+		const first = nextChunk(big, 0);
+		expect(first.length).toBeGreaterThan(0);
+		expect(first.length).toBeLessThan(100);
+		expect(new TextEncoder().encode(JSON.stringify({ mutations: first })).length).toBeLessThan(1024 * 1024);
+	});
+
+	it('413 keeps the chunk instead of discarding it', async () => {
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue({ ok: false, status: 413, text: async () => 'too large' } as Response);
+
+		await expect(syncQueue('w1')).rejects.toThrow(/413/);
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m1']);
+	});
+
+	it('408 keeps the chunk instead of discarding it', async () => {
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue({ ok: false, status: 408, text: async () => 'timeout' } as Response);
+
+		await expect(syncQueue('w1')).rejects.toThrow(/408/);
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m1']);
+	});
+
+	it('425 keeps the chunk instead of discarding it', async () => {
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue({ ok: false, status: 425, text: async () => 'too early' } as Response);
+
+		await expect(syncQueue('w1')).rejects.toThrow(/425/);
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m1']);
+	});
+
+	it('refuses the edit with a readable error when storage is full', async () => {
+		vi.stubGlobal('localStorage', {
+			get length() { return 0; },
+			key: () => null,
+			getItem: () => null,
+			removeItem: () => {},
+			setItem: () => { throw new DOMException('full', 'QuotaExceededError'); }
+		});
+		const { enqueue } = await import('./queue');
+
+		// Synchronous, so the caller refuses before its optimistic patch.
+		expect(() => enqueue('w1', mutation(1))).toThrow(/Offline storage is full/);
+	});
+
+	it('a failed dequeue write does not throw out of the drain and still notifies', async () => {
+		const map = new Map<string, string>();
+		let full = false;
+		vi.stubGlobal('localStorage', {
+			get length() { return map.size; },
+			key: (i: number) => [...map.keys()][i] ?? null,
+			getItem: (k: string) => map.get(k) ?? null,
+			removeItem: (k: string) => void map.delete(k),
+			setItem: (k: string, v: string) => {
+				if (full) throw new DOMException('full', 'QuotaExceededError');
+				map.set(k, String(v));
+			}
+		});
+		const dispatchEvent = vi.fn(() => true);
+		vi.stubGlobal('window', { dispatchEvent });
+		const { dequeueByIds, getQueue } = await import('./queue');
+		const { addToast } = await import('#lib/stores/index.ts');
+		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
+		full = true;
+
+		await dequeueByIds('w1', ['m1']);
+
+		// The applied mutation stays and replays as a no-op next drain.
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m1']);
+		expect(dispatchEvent).toHaveBeenCalled();
+		// Silent until now: the queue never shrinks, so the operator is told once.
+		expect(vi.mocked(addToast)).toHaveBeenCalledWith('Offline storage is full; queued edits will retry', 'error');
+	});
+
+	it('does not rewrite an unchanged kiosk cache', async () => {
+		const { cacheGuests } = await import('./queue');
+		const setItem = vi.spyOn(localStorage, 'setItem');
+
+		cacheGuests('w1', [{ id: 'g1' }]);
+		cacheGuests('w1', [{ id: 'g1' }]);
+
+		expect(setItem).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(localStorage.getItem('kiosk_cache_w1') as string)).toEqual([{ id: 'g1' }]);
+	});
+
+	it('removeKioskCache drops only the deleted wedding kiosk cache', async () => {
+		const { removeKioskCache } = await import('./queue');
+		localStorage.setItem('kiosk_cache_w1', '[]');
+		localStorage.setItem('kiosk_cache_w2', '[]');
+		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
+
+		removeKioskCache('w1');
+
+		expect(localStorage.getItem('kiosk_cache_w1')).toBeNull();
+		expect(localStorage.getItem('kiosk_cache_w2')).toBe('[]');
+		expect(localStorage.getItem('offline_queue_w1')).not.toBeNull();
+	});
+
 	it('403 keeps the queue for the owner-change prompt instead of discarding it', async () => {
 		const { enqueue, getQueue, syncQueue } = await import('./queue');
 		enqueue('w1', mutation(1));
@@ -256,6 +530,28 @@ describe('offline queue storage', () => {
 		release();
 		expect((await pending).dropped).toBe(0);
 		expect(getQueue('w1')).toEqual([]);
+	});
+
+	it('a dropped chunk shows the server reason from its JSON body', async () => {
+		const { enqueue, syncQueue } = await import('./queue');
+		const { addToast } = await import('#lib/stores/index.ts');
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue({ ok: false, status: 400, text: async () => '{"title":"Guest is already seated"}' } as Response);
+
+		await syncQueue('w1');
+
+		expect(vi.mocked(addToast)).toHaveBeenCalledWith('1 offline edit discarded: Guest is already seated', 'error');
+	});
+
+	it('a dropped chunk with no JSON body shows its trimmed plain-text reason', async () => {
+		const { enqueue, syncQueue } = await import('./queue');
+		const { addToast } = await import('#lib/stores/index.ts');
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue({ ok: false, status: 422, text: async () => '  table full  ' } as Response);
+
+		await syncQueue('w1');
+
+		expect(vi.mocked(addToast)).toHaveBeenCalledWith('1 offline edit discarded: table full', 'error');
 	});
 
 	it('merges a mutation another tab writes while enqueue is saving', async () => {

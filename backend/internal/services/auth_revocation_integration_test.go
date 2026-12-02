@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ func newIntegrationAuthService(t *testing.T, secret string) (*AuthService, *mini
 		password TEXT NOT NULL,
 		name TEXT,
 		role TEXT NOT NULL,
-		force_password_change INTEGER DEFAULT 0,
+		force_password_change INTEGER DEFAULT 0, token_version INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME,
 		updated_at DATETIME
 	)`)
@@ -405,6 +406,7 @@ func TestSelectWedding_AdminKeepsUnscopedRefreshToken(t *testing.T) {
 func TestRevokeUserTokens_DeletesRefreshTokensAndBumpsTV(t *testing.T) {
 	svc, _, db := newIntegrationAuthService(t, "test-secret")
 	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
 	wid := uuid.New()
 
 	seedRefreshToken(t, db, adminID, &wid, "token-1")
@@ -437,6 +439,7 @@ func TestRevokeUserTokens_DeletesRefreshTokensAndBumpsTV(t *testing.T) {
 func TestRevokeUserTokens_InvalidatesExistingTokens(t *testing.T) {
 	svc, _, db := newIntegrationAuthService(t, "test-secret")
 	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
 	wid := uuid.New()
 
 	tok := signTestToken(t, "test-secret", AccessClaims{
@@ -467,9 +470,122 @@ func TestRevokeUserTokens_InvalidatesExistingTokens(t *testing.T) {
 	}
 }
 
+// Redis restarting empty must not revive tokens revoked before the restart.
+func TestRevokeUserTokens_SurvivesRedisDataLoss(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID: adminID,
+		Role:    "admin",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.New().String(),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	if err := svc.RevokeUserTokens(ctx, adminID); err != nil {
+		t.Fatalf("RevokeUserTokens failed: %v", err)
+	}
+	mr.FlushAll()
+	if _, err := svc.ValidateToken(ctx, tok); err == nil {
+		t.Fatal("revoked token accepted after Redis lost its data")
+	}
+	// A second revoke after the loss must go above the stored version.
+	if err := svc.RevokeUserTokens(ctx, adminID); err != nil {
+		t.Fatalf("second revoke failed: %v", err)
+	}
+	if tv, err := svc.GetTokenVersion(ctx, adminID); err != nil || tv != 2 {
+		t.Fatalf("tv = %d, %v; want 2", tv, err)
+	}
+}
+
+// Redis restored from an old snapshot holds a version below Postgres. A revoke
+// must still go above the durable version, or tokens minted there stay valid.
+func TestRevokeUserTokens_StaleRedisSnapshotGoesAboveDurableVersion(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
+	for range 3 {
+		testutil.NoErr(t, svc.RevokeUserTokens(ctx, adminID))
+	}
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID:      adminID,
+		Role:         "admin",
+		TokenVersion: 3,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.New().String(),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	testutil.NoErr(t, mr.Set("user:"+adminID.String()+":tv", "1"))
+	testutil.NoErr(t, svc.RevokeUserTokens(ctx, adminID))
+	if _, err := svc.ValidateToken(ctx, tok); err == nil {
+		t.Fatal("token minted at durable version accepted after revoke")
+	}
+	if tv, err := svc.GetTokenVersion(ctx, adminID); err != nil || tv != 4 {
+		t.Fatalf("tv = %d, %v; want 4", tv, err)
+	}
+}
+
+// A deleted account's token must not validate once Redis loses the cached
+// version: the missing row reads as rejected, not as version 0.
+func TestValidateToken_DeletedUserRejectedAfterRedisDataLoss(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "user")
+	testutil.NoErr(t, svc.RevokeUserTokens(ctx, adminID))
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID:      adminID,
+		Role:         "user",
+		TokenVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.New().String(),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	testutil.NoErr(t, db.Delete(&models.AdminUser{}, "id = ?", adminID).Error)
+	mr.FlushAll()
+	if _, err := svc.ValidateToken(ctx, tok); !errors.Is(err, ErrTokenRejected) {
+		t.Fatalf("ValidateToken err = %v, want ErrTokenRejected", err)
+	}
+	// Revoking a deleted account has nothing left to do and must not fail.
+	testutil.NoErr(t, svc.RevokeUserTokens(ctx, adminID))
+}
+
+// A Redis snapshot taken before a revoke still holds the old version: the
+// durable admin_users.token_version must reject the token anyway.
+func TestValidateToken_StaleRedisSnapshotCannotReviveToken(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "user")
+	// Redis kept the pre-revoke version 1; Postgres already revoked at 2.
+	testutil.NoErr(t, mr.Set("user:"+adminID.String()+":tv", "1"))
+	testutil.NoErr(t, db.Model(&models.AdminUser{}).Where("id = ?", adminID).Update("token_version", 2).Error)
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID:      adminID,
+		Role:         "user",
+		TokenVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.New().String(),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	if _, err := svc.ValidateToken(t.Context(), tok); !errors.Is(err, ErrTokenRejected) {
+		t.Fatalf("ValidateToken err = %v, want ErrTokenRejected", err)
+	}
+}
+
 func TestRevokeUserTokens_DeleteBeforeIncrOrdering(t *testing.T) {
 	svc, _, db := newIntegrationAuthService(t, "test-secret")
 	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
 
 	seedRefreshToken(t, db, adminID, nil, "orphan-token")
 
@@ -500,6 +616,7 @@ func TestDiscardIfRevoked_RemovesSuccessorMintedUnderOldVersion(t *testing.T) {
 	svc, _, db := newIntegrationAuthService(t, "test-secret")
 	ctx := context.Background()
 	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
 
 	if err := svc.RevokeUserTokens(ctx, adminID); err != nil {
 		t.Fatalf("RevokeUserTokens failed: %v", err)
@@ -518,9 +635,10 @@ func TestDiscardIfRevoked_RemovesSuccessorMintedUnderOldVersion(t *testing.T) {
 }
 
 func TestDiscardIfRevoked_KeepsCurrentSession(t *testing.T) {
-	svc, _, _ := newIntegrationAuthService(t, "test-secret")
+	svc, _, db := newIntegrationAuthService(t, "test-secret")
 	ctx := context.Background()
 	adminID := uuid.New()
+	seedAdmin(t, db, adminID, "admin")
 
 	if err := svc.discardIfRevoked(ctx, adminID, "unused", 0); err != nil {
 		t.Fatalf("current-version session should survive, got %v", err)

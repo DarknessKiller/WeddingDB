@@ -35,7 +35,25 @@ stored time. Online and offline writes use this same rule.
   client payload never touches the rest of the row. Patches built in Go rather
   than decoded carry every group.
 - Online writes stamp server time on each column they change. Offline writes
-  stamp `clientUpdatedAt`, clamped to server time when it is in the future.
+  stamp `clientUpdatedAt`, clamped when in the future to 1ms after
+  `baseUpdatedAt` cut to ms (or server time without one), so a replay keeps its
+  time. The client sends `baseUpdatedAt` cut to ms, so the next ms is the first
+  instant that beats the write it saw. A clamped create has no base: a retry
+  reuses the stored `created_at` and writes nothing, and any tombstone on its
+  id wins. A clamped update, check-in or check-out without a base edits a
+  guest it created offline, so it takes that guest's `created_at` too; such a
+  check-in writes its note on that tie. A seen `mutationId` is answered from
+  `applied_mutations` before the write, so a tie carrying an id writes its
+  note; only a legacy client without one guesses from the notes suffix.
+  A slow `clientUpdatedAt` that is not past that same 1ms-after-base instant
+  is raised to it (capped at server time): the edit came after the write it saw.
+  The clamp sets only the merge time. A check-in stores its arrival as
+  `clientUpdatedAt` capped at server time, never the base it was clamped to.
+- A retry can run after the device's clock lead has passed, so its time is no
+  longer clamped and is later than its first attempt. The server stores each
+  written `mutationId` per wedding (`applied_mutations`) in the write's
+  transaction and answers a seen id `applied` with the stored row, without
+  writing. The time rules above cover clients that send no id.
 - Column groups: `name`, `email`, `pax`, `tableId`+`seatNum`, `rsvp`,
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   - `tableId` and `seatNum` form one group with one time. A seat only means
@@ -47,7 +65,9 @@ stored time. Online and offline writes use this same rule.
   client restores the guest; kept queued, it could never win and would block
   the queue counter forever.
 - Seat overlap and the guest cap are checked on the merged result, not per
-  mutation.
+  mutation. An offline seat whose table is gone, or that no longer fits it,
+  lands the guest unseated with the rest of the write applied: another device
+  deleted or shrank the table, and dropping the write would lose the guest.
 - Ties count as newer, matching current offline code.
 - Check-in on a guest already checked in keeps `checkedInAt`, `rsvp` and
   `notes`. A replay from a device whose clock runs ahead would otherwise win and

@@ -25,6 +25,9 @@ const guestRecordsDDL = `CREATE TABLE guest_records (
 	angbao_amt INTEGER, gift_item TEXT, field_times TEXT,
 	created_at DATETIME, updated_at DATETIME)`
 
+const guestTombstonesDDL = `CREATE TABLE guest_tombstones (
+	guest_id TEXT PRIMARY KEY, wedding_id TEXT NOT NULL, deleted_at DATETIME)`
+
 const banquetTablesDDL = `CREATE TABLE banquet_tables (
 	id TEXT PRIMARY KEY, wedding_id TEXT NOT NULL, name TEXT NOT NULL,
 	capacity INTEGER, x REAL NOT NULL DEFAULT 0, y REAL NOT NULL DEFAULT 0,
@@ -88,7 +91,7 @@ func TestGuestCreate_KeepsAngbaoAndGift(t *testing.T) {
 // TestGuestImport_KeepsAngbaoAndGift covers the bulk create payload fields the
 // optimistic client echoes.
 func TestGuestImport_KeepsAngbaoAndGift(t *testing.T) {
-	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL)
+	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL, guestTombstonesDDL)
 	svc := services.NewGuestService(repository.NewGuestRepo(db), nil, db)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
 	fuego.Post(s, "/api/weddings/{wid}/guests/import", NewGuestHandler(svc).BulkImport)
@@ -130,7 +133,7 @@ func TestGuestCreate_SeatWithoutTableIs400(t *testing.T) {
 // A create retried with its client ID returns the stored guest with 200 and no
 // second row; the same ID under another wedding is 409 without its data.
 func TestGuestCreate_ClientIDIsIdempotent(t *testing.T) {
-	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL)
+	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL, guestTombstonesDDL)
 	svc := services.NewGuestService(repository.NewGuestRepo(db), nil, db)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
 	fuego.Post(s, "/api/weddings/{wid}/guests", NewGuestHandler(svc).Create)
@@ -162,5 +165,31 @@ func TestGuestCreate_ClientIDIsIdempotent(t *testing.T) {
 	}
 	if rec := post(wid, `{"id":"not-an-id!","name":"Bob","pax":1}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad id status = %d, want 400", rec.Code)
+	}
+}
+
+// A table without a seat stores no seat, like sync and import: defaulting to
+// seat 1 failed with an overlap when seat 1 was taken.
+func TestGuestCreate_TableWithoutSeatStoresNoSeat(t *testing.T) {
+	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL)
+	svc := services.NewGuestService(repository.NewGuestRepo(db), nil, db)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Post(s, "/api/weddings/{wid}/guests", NewGuestHandler(svc).Create)
+
+	wid, tid := uuid.New(), uuid.New()
+	testutil.NoErr(t, db.Create(&models.BanquetTable{ID: tid, WeddingID: wid, Name: "T1", Capacity: 10}).Error)
+	testutil.NoErr(t, db.Create(&models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "Occupant", Pax: 1, TableID: &tid, SeatNum: new(1)}).Error)
+	body := `{"name":"Alice","pax":1,"tableId":"` + utils.EncodeUUID(tid) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/weddings/"+utils.EncodeUUID(wid)+"/guests", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.Mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201, body %s", rec.Code, rec.Body.String())
+	}
+	var got models.GuestRecord
+	testutil.NoErr(t, db.Where("wedding_id = ? AND name = ?", wid, "Alice").First(&got).Error)
+	if got.TableID == nil || *got.TableID != tid || got.SeatNum != nil {
+		t.Fatalf("stored table/seat = %v/%v, want %v/nil", got.TableID, got.SeatNum, tid)
 	}
 }

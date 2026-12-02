@@ -1,7 +1,7 @@
 import { apiFetch } from '#lib/api/client.ts';
 import { addToast } from '#lib/stores/index.ts';
 import { get } from 'svelte/store';
-import { applyGuestResponse, clearGuestCaches, guestMap } from '#lib/stores/guestEvents.ts';
+import { applyGuestResponse, clearGuestCaches, serverStamp } from '#lib/stores/guestEvents.ts';
 import type { GuestResponse } from '#lib/api/guests.ts';
 import { weddingId as currentWeddingId } from '#lib/stores/weddingId.ts';
 
@@ -24,11 +24,25 @@ export function getQueue(wid: string): QueuedMutation[] {
 	if (typeof window === 'undefined' || !wid) return [];
 	try { return JSON.parse(localStorage.getItem(qkey(wid)) || '[]'); } catch { return []; }
 }
+// A full disk rejects with a raw DOMException the UI cannot show: name it.
 function setQueue(wid: string, q: QueuedMutation[]) {
-	localStorage.setItem(qkey(wid), JSON.stringify(q));
+	try {
+		localStorage.setItem(qkey(wid), JSON.stringify(q));
+	} catch {
+		throw new Error('Offline storage is full: reconnect to sync before making more changes');
+	}
 }
 
 const QUEUE_CAP = 500;
+
+// A create that keeps failing (seat taken, table full) is fixed by a later edit
+// only if the edit reaches the create itself: folded in, the next drain sends the
+// corrected row. The update stays queued as well, for a drain already in flight.
+function foldIntoCreate(q: QueuedMutation[], m: QueuedMutation) {
+	if (m.op !== 'update') return;
+	const c = q.find((x) => x.op === 'create' && x.guestId === m.guestId);
+	if (c) c.payload = { ...c.payload, ...m.payload };
+}
 
 // A full queue refuses the edit: dropping the oldest could lose a create and,
 // with it, every later edit to that guest. Throws before any optimistic patch.
@@ -36,16 +50,23 @@ export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 	if (getQueue(wid).length >= QUEUE_CAP) {
 		throw new Error(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before making more changes`);
 	}
-	// The guest's updatedAt as this device last saw it, read before the optimistic patch. Null for a create.
-	m.baseUpdatedAt ??= get(guestMap).get(m.guestId)?.updatedAt?.toISOString() ?? null;
+	// Callers stamp the base before their online attempt. Absent only for a create
+	// and direct callers: fall back to the server stamp (not the row stamp, which an
+	// optimistic patch sets from the local clock).
+	if (!('baseUpdatedAt' in m)) {
+		const seen = serverStamp(m.guestId);
+		m.baseUpdatedAt = seen != null ? new Date(seen).toISOString() : null;
+	}
 	const write = () => {
 		const q = getQueue(wid);
+		foldIntoCreate(q, m);
 		q.push(m);
 		setQueue(wid, q);
 		// Without Web Locks another tab can write between the read above and this
 		// write. Re-read and merge by mutationId so its edit survives ours.
 		const persisted = getQueue(wid);
 		if (!persisted.some((x) => x.mutationId === m.mutationId)) {
+			foldIntoCreate(persisted, m);
 			persisted.push(m);
 			setQueue(wid, persisted);
 		}
@@ -59,7 +80,13 @@ export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 	if (typeof navigator !== 'undefined' && navigator.locks) {
 		return navigator.locks.request(qkey(wid), () => {
 			const q = getQueue(wid);
-			if (q.some((x) => x.mutationId === m.mutationId)) return;
+			// Fold before the idempotency return: another tab's create may have landed
+			// after our unlocked write, and an unfolded edit stays behind it.
+			foldIntoCreate(q, m);
+			if (q.some((x) => x.mutationId === m.mutationId)) {
+				setQueue(wid, q);
+				return;
+			}
 			q.push(m);
 			setQueue(wid, q);
 			notifyChanged();
@@ -68,14 +95,68 @@ export function enqueue(wid: string, m: QueuedMutation): Promise<void> {
 	return Promise.resolve();
 }
 
+// The batch form of enqueue: one read, one write, one notify. A bulk offline
+// delete of 300 guests would otherwise rewrite the whole queue 300 times.
+// Refuses the whole batch before writing when it would overflow the cap, so the
+// caller keeps its own state and can retry; the toast is the caller's, because a
+// queued write must not be announced as done. Throws before any call-site patch.
+export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<void> {
+	if (!ms.length) return;
+	for (const m of ms) {
+		// Same fallback as enqueue: callers stamp the base before their online attempt.
+		if (!('baseUpdatedAt' in m)) {
+			const seen = serverStamp(m.guestId);
+			m.baseUpdatedAt = seen != null ? new Date(seen).toISOString() : null;
+		}
+	}
+	const full = () => new Error(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before making more changes`);
+	const write = (batch: QueuedMutation[], refuse: boolean) => {
+		const q = getQueue(wid);
+		if (q.length + batch.length > QUEUE_CAP) {
+			if (refuse) throw full();
+			return;
+		}
+		for (const m of batch) {
+			foldIntoCreate(q, m);
+			q.push(m);
+		}
+		setQueue(wid, q);
+		notifyChanged();
+	};
+	// Persist synchronously first, as enqueue does: a reload right after keeps them.
+	write(ms, true);
+	// Then merge again under the lock, serialized across tabs.
+	if (typeof navigator !== 'undefined' && navigator.locks) {
+		return navigator.locks.request(qkey(wid), () => {
+			const q = getQueue(wid);
+			// The unlocked write above is already in storage for this tab; only a
+			// mutation another tab wrote meanwhile is missing. Rewriting an
+			// unchanged queue would fire a second notifyChanged for nothing.
+			const rest = ms.filter((m) => !q.some((x) => x.mutationId === m.mutationId));
+			if (!rest.length) return;
+			write(rest, false);
+		}).catch(() => {});
+	}
+}
+
 export function dequeueByIds(wid: string, ids: string[]): void | Promise<void> {
+	// No event for a no-op: the [wid] layout re-drains on it, so a drain that
+	// kept every edit (retryable failures) would loop.
+	if (!ids.length) return;
 	const s = new Set(ids);
 	const write = () => {
-		setQueue(wid, getQueue(wid).filter(x => !s.has(x.mutationId)));
-		// A concurrent tab may have written the removed mutations back; drop them again.
-		const after = getQueue(wid);
-		const left = after.filter((x) => !s.has(x.mutationId));
-		if (left.length !== after.length) setQueue(wid, left);
+		// Best-effort: a failed write must not abort a drain that already applied
+		// the batch. The kept mutations replay as idempotent on the next drain.
+		try {
+			setQueue(wid, getQueue(wid).filter(x => !s.has(x.mutationId)));
+			// A concurrent tab may have written the removed mutations back; drop them again.
+			const after = getQueue(wid);
+			const left = after.filter((x) => !s.has(x.mutationId));
+			if (left.length !== after.length) setQueue(wid, left);
+		} catch {
+			// The applied batch is gone from the server but still queued: say so once.
+			addToast('Offline storage is full; queued edits will retry', 'error');
+		}
 		notifyChanged();
 	};
 	// Same lock as enqueue: an unlocked read-modify-write could land after
@@ -86,8 +167,32 @@ export function dequeueByIds(wid: string, ids: string[]): void | Promise<void> {
 	write();
 }
 
+/** Drop one wedding's queued edits. The wedding is gone, so nothing will ever drain them. */
+export function removeQueue(wid: string): void | Promise<void> {
+	const write = () => {
+		try { localStorage.removeItem(qkey(wid)); } catch {}
+		notifyChanged();
+	};
+	// Same lock as enqueue: an unlocked remove could delete a mutation another tab
+	// is writing right now.
+	if (typeof navigator !== 'undefined' && navigator.locks) {
+		return navigator.locks.request(qkey(wid), write).catch(() => {});
+	}
+	write();
+}
+
+/** Drop one wedding's kiosk cache. The wedding is gone, so its public list must go too. */
+export function removeKioskCache(wid: string) {
+	try { localStorage.removeItem(ckey(wid)); } catch {}
+}
+
 export function cacheGuests(wid: string, guests: unknown[]) {
-	try { localStorage.setItem(ckey(wid), JSON.stringify(guests)); } catch {}
+	try {
+		const v = JSON.stringify(guests);
+		// The kiosk re-caches on every poll: an unchanged list must not rewrite storage.
+		if (v === localStorage.getItem(ckey(wid))) return;
+		localStorage.setItem(ckey(wid), v);
+	} catch {}
 }
 export function loadCachedGuests<T>(wid: string): T[] | null {
 	try {
@@ -98,8 +203,37 @@ export function loadCachedGuests<T>(wid: string): T[] | null {
 
 // The backend caps request bodies at 1 MiB, so the queue goes up in chunks.
 const SYNC_CHUNK = 100;
+// UTF-8 bytes per chunk, below 1 MiB to leave room for the JSON wrapper.
+const SYNC_CHUNK_BYTES = 900_000;
+const utf8 = new TextEncoder();
+
+/** Mutations from `start`, up to SYNC_CHUNK of them and SYNC_CHUNK_BYTES; always at least one. */
+export function nextChunk(q: QueuedMutation[], start: number): QueuedMutation[] {
+	let end = start;
+	let bytes = 0;
+	while (end < q.length && end - start < SYNC_CHUNK) {
+		bytes += utf8.encode(JSON.stringify(q[end])).length + 1;
+		if (bytes > SYNC_CHUNK_BYTES && end > start) break;
+		end++;
+	}
+	return q.slice(start, end);
+}
 
 export type SyncSummary = { applied: number; skipped: number; dropped: number };
+
+// The server's own reason, so the operator knows what the edit lost to. A body
+// is only trusted as JSON when it parses; plain text is used trimmed and capped.
+function rejectionReason(raw: string): string {
+	const text = raw.trim();
+	let msg = text;
+	try {
+		const j = JSON.parse(text) as { title?: unknown; error?: unknown };
+		const v = typeof j.title === 'string' ? j.title : typeof j.error === 'string' ? j.error : '';
+		if (v.trim()) msg = v.trim();
+	} catch {}
+	if (!msg) return 'rejected by the server';
+	return msg.length > 200 ? `${msg.slice(0, 200)}...` : msg;
+}
 
 // One drain per wedding at a time. The mount, the SSE reconnect, `online` and a
 // manual retry can all fire together, and two overlapping drains replay the same
@@ -109,7 +243,14 @@ const inFlight = new Map<string, Promise<SyncSummary>>();
 export function syncQueue(wid: string): Promise<SyncSummary> {
 	const running = inFlight.get(wid);
 	if (running) return running;
-	const run = drainQueue(wid).finally(() => { inFlight.delete(wid); });
+	// inFlight is per tab. The Web Lock serializes drains across tabs, and the
+	// queue is read inside it, so a second tab never re-sends what the first
+	// already applied. Not the qkey lock: dequeueByIds takes that one mid-drain.
+	const drain = () => drainQueue(wid);
+	const locked = typeof navigator !== 'undefined' && navigator.locks
+		? navigator.locks.request(`offline_sync_${wid}`, drain)
+		: drain();
+	const run = locked.finally(() => { inFlight.delete(wid); });
 	inFlight.set(wid, run);
 	return run;
 }
@@ -118,8 +259,9 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 	const q = getQueue(wid);
 	let applied = 0, skipped = 0, dropped = 0;
 	let retryReason = '';
-	for (let start = 0; start < q.length; start += SYNC_CHUNK) {
-		const chunk = q.slice(start, start + SYNC_CHUNK);
+	for (let start = 0; start < q.length; ) {
+		const chunk = nextChunk(q, start);
+		start += chunk.length;
 		const res = await apiFetch(`/api/weddings/${wid}/guests/sync`, {
 			method: 'POST',
 			body: JSON.stringify({ mutations: chunk })
@@ -130,9 +272,11 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 			// queue for good. Drop the chunk and say so.
 			// 403 means the queue belongs to another account (or lacks rights):
 			// never drop it silently; it must reach the owner-change prompt.
-			if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403 && res.status !== 429) {
+			// 413 is our chunking, not the edits: keep them for the next drain.
+			// 408 and 425 are transient: the same edits can succeed on a retry.
+			if (res.status >= 400 && res.status < 500 && ![401, 403, 408, 413, 425, 429].includes(res.status)) {
 				await dequeueByIds(wid, chunk.map((m) => m.mutationId));
-				addToast(`${chunk.length} offline edit${chunk.length === 1 ? '' : 's'} discarded: rejected by the server`, 'error');
+				addToast(`${chunk.length} offline edit${chunk.length === 1 ? '' : 's'} discarded: ${rejectionReason(t)}`, 'error');
 				continue;
 			}
 			throw new Error(`sync failed ${res.status} ${t}`);
@@ -157,6 +301,9 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 				retryReason ||= r.reason || 'the server refused it for now';
 			}
 		}
+		// Fewer results than edits means the server never reported on the rest:
+		// say so instead of leaving the queue quietly stalled.
+		if (data.results.length < chunk.length) retryReason ||= 'server returned fewer results than edits';
 		await dequeueByIds(wid, doneIds);
 		if (droppedReasons.length) {
 			addToast(`${droppedReasons.length} offline edit${droppedReasons.length === 1 ? '' : 's'} discarded: ${droppedReasons[0]}`, 'error');
@@ -198,12 +345,15 @@ export async function claimQueues(
 		const left = queuedWeddings();
 		const count = left.reduce((n, wid) => n + getQueue(wid).length, 0);
 		const prevLabel = localStorage.getItem(OWNER_LABEL_KEY) || 'the previous account';
-		// Declined: keep the edits and the old owner, so the next login asks again.
-		if (count && !confirmDiscard(count, prevLabel)) return;
-		for (const wid of left) localStorage.removeItem(qkey(wid));
 		// The previous account's cached guest lists hold emails and angbao amounts.
+		// Caches are not edits: they go even when the discard is declined.
 		clearGuestCaches();
-		notifyChanged();
+		// Declined: keep the edits. The owner still moves to this user, so the old
+		// owner returning later clears this user's caches and is asked again.
+		if (!count || confirmDiscard(count, prevLabel)) {
+			for (const wid of left) localStorage.removeItem(qkey(wid));
+			notifyChanged();
+		}
 	}
 	localStorage.setItem(OWNER_KEY, ownerId);
 	localStorage.setItem(OWNER_LABEL_KEY, maskEmail(email));

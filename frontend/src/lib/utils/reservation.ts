@@ -27,9 +27,20 @@ export const guestFormSchema = z.object({
 	email: guestEmailSchema,
 	pax: z.number({ error: 'Pax must be a whole number' }).int('Pax must be a whole number')
 		.min(1, 'At least 1 guest').max(LIMITS.guestPax, `Max ${LIMITS.guestPax} guests`),
-	// A number input reads '' or null when empty: both mean no angbao.
-	angbaoAmt: z.union([z.literal(''), z.null(), z.undefined(), z.number().int(ANGBAO_ERROR).min(0, ANGBAO_ERROR).max(LIMITS.angbaoAmt, ANGBAO_ERROR)], { error: ANGBAO_ERROR }),
+	// A number input reads '' or null when empty: both mean no angbao. The drawer
+	// seeds this field with String(guest.angbaoAmount), so a numeric string is valid.
+	// Blanks-only input is not RM0 either: it trims to undefined before the union.
+	angbaoAmt: z.preprocess(
+		(v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+		z.union([z.literal(''), z.null(), z.undefined(), z.coerce.number({ error: ANGBAO_ERROR }).int(ANGBAO_ERROR).min(0, ANGBAO_ERROR).max(LIMITS.angbaoAmt, ANGBAO_ERROR)], { error: ANGBAO_ERROR })
+	),
 });
+
+/** True when the reservation form differs from its initial state. Field-for-field
+ * (a JSON compare), so a reverted value counts as clean again. */
+export function reservationDirty(form: ReservationForm, initial: ReservationForm): boolean {
+	return JSON.stringify(form) !== JSON.stringify(initial);
+}
 
 /** Per-field messages for the guest drawer form, empty when it may be saved. */
 export function guestFormErrors(form: unknown): { name?: string[]; email?: string[]; pax?: string[]; angbaoAmt?: string[] } {
@@ -49,13 +60,27 @@ export function seatSelectionError(form: {
 	if (form.seatNumbers.length < form.pax) {
 		return `Select ${form.pax} seat(s) for ${form.pax} guest(s)`;
 	}
+	// The server books a contiguous run from the first seat.
+	if (Math.max(...form.seatNumbers) - Math.min(...form.seatNumbers) + 1 !== form.seatNumbers.length) {
+		return 'Select seats next to each other';
+	}
 	return undefined;
+}
+
+// tableHeadcount is the pax already assigned to a table, seated or not: the
+// server caps a table by total pax, so seat numbers alone understate the load.
+export function tableHeadcount(
+	guests: readonly { tableId: string | null; pax: number }[], tableId: string
+): number {
+	return guests.reduce((sum, g) => (String(g.tableId) === tableId ? sum + g.pax : sum), 0);
 }
 
 // closestEmptySeats returns the first contiguous run of `count` free seats, so
 // the server's seatNum..seatNum+pax-1 assignment matches the seats shown.
-export function closestEmptySeats(capacity: number, occupied: Set<number>, count: number): number[] {
+// `headcount` is the pax already on the table; the party must fit alongside it.
+export function closestEmptySeats(capacity: number, occupied: Set<number>, count: number, headcount = 0): number[] {
 	if (count < 1) return [];
+	if (count + headcount > capacity) return [];
 	for (let start = 1; start + count - 1 <= capacity; start++) {
 		let free = true;
 		for (let seat = start; seat < start + count; seat++) {

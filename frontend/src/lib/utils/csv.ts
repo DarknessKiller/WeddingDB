@@ -25,20 +25,26 @@ export function parseCsv(text: string): string[][] {
 			}
 			continue;
 		}
-		if (ch === '"' && field === '') {
+		// Spaces before an opening quote (`a, "b, c"`) are padding, not content.
+		if (ch === '"' && field.trim() === '') {
 			quoted = true;
+			field = '';
 		} else if (ch === ',') {
 			row.push(field);
 			field = '';
-		} else if (ch === '\n') {
+		} else if (ch === '\n' || ch === '\r') {
+			// A bare \r (old Mac) ends a row too; the \n of a \r\n pair is skipped.
+			if (ch === '\r' && text[i + 1] === '\n') i++;
 			row.push(field);
 			rows.push(row);
 			row = [];
 			field = '';
-		} else if (ch !== '\r') {
+		} else {
 			field += ch;
 		}
 	}
+	// Otherwise the rest of the file silently becomes one field.
+	if (quoted) throw new Error('Unterminated quote in CSV');
 	if (field !== '' || row.length > 0) {
 		row.push(field);
 		rows.push(row);
@@ -87,19 +93,55 @@ export interface CsvGuestRow {
 
 // resolveImportTables matches a CSV table name to a known table and drops the
 // seat when the table did not resolve: the API rejects a seat without a table.
-export function resolveImportTables<T extends { table?: string; seat?: number }>(
+// A seat range past the table's capacity is dropped too: the API rejects the
+// whole import for one such row, so a duplicate seat (already taken, held by an
+// earlier row, or occupied by a guest already on the table) or a table past its
+// pax cap leaves only the bad row unassigned instead of failing the file.
+// A name shared by several tables is ambiguous, so it resolves to no table.
+export function resolveImportTables<T extends { table?: string; seat?: number; pax?: number }>(
 	rows: T[],
-	tables: { id: string; name: string }[]
+	tables: { id: string; name: string; capacity: number }[],
+	existingPax: Record<string, number> = {},
+	existingSeats: Record<string, Iterable<number>> = {}
 ): { rows: (T & { tableId?: string; seat?: number })[]; unresolved: number } {
 	let unresolved = 0;
+	// Seats claimed by earlier rows of the same file or by guests already on the
+	// table, and pax per table (seated or not): the server caps a table by total
+	// headcount, including guests already on it, so the cap starts from the
+	// current headcount.
+	const used = new Map<string, Set<number>>(Object.entries(existingSeats).map(([id, seats]) => [id, new Set(seats)]));
+	const paxIn = new Map(Object.entries(existingPax));
 	const resolved = rows.map((g) => {
 		if (!g.table) {
 			if (g.seat !== undefined) unresolved++;
 			return { ...g, seat: undefined };
 		}
-		const match = tables.find((t) => t.name.toLowerCase() === g.table!.toLowerCase());
-		if (!match) unresolved++;
-		return { ...g, tableId: match?.id, seat: match ? g.seat : undefined };
+		const name = g.table.trim().toLowerCase();
+		const matches = tables.filter((t) => t.name.trim().toLowerCase() === name);
+		if (matches.length !== 1) {
+			unresolved++;
+			return { ...g, tableId: undefined, seat: undefined };
+		}
+		const match = matches[0];
+		const pax = g.pax ?? 1;
+		if ((paxIn.get(match.id) ?? 0) + pax > match.capacity) {
+			unresolved++;
+			return { ...g, tableId: undefined, seat: undefined };
+		}
+		paxIn.set(match.id, (paxIn.get(match.id) ?? 0) + pax);
+		let seat = g.seat;
+		if (seat !== undefined) {
+			const taken = used.get(match.id) ?? new Set<number>();
+			const seats = Array.from({ length: pax }, (_, i) => seat! + i);
+			if (seat < 1 || seats.some((s) => s > match.capacity || taken.has(s))) {
+				unresolved++;
+				seat = undefined;
+			} else {
+				for (const s of seats) taken.add(s);
+				used.set(match.id, taken);
+			}
+		}
+		return { ...g, tableId: match.id, seat };
 	});
 	return { rows: resolved, unresolved };
 }

@@ -89,6 +89,32 @@ describe('SSEClient', () => {
 		client.disconnect();
 	});
 
+	it('drops a hung handshake after the stall window and reconnects', async () => {
+		vi.useFakeTimers();
+		try {
+			// Proxy accepted the connection but never sent headers: fetch settles only on abort.
+			fetchMock.mockImplementation((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+				init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+			}));
+			const { getSSIClient } = await import('./sse');
+			const client = getSSIClient();
+			const status = vi.fn();
+			client.onStatus(status);
+			client.connect('wedding-123');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(fetchMock).toHaveBeenCalledOnce();
+
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(status).toHaveBeenCalledWith('reconnecting', false);
+
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			client.disconnect();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('drops a silent stream after the stall window and reconnects with resync', async () => {
 		vi.useFakeTimers();
 		try {

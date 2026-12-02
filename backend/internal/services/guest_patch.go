@@ -138,6 +138,18 @@ func (p *GuestPatch) applyTo(dst *models.GuestRecord) ([]string, error) {
 	return carried, nil
 }
 
+// carriesNoEditableField reports whether a decoded patch names only fields the
+// merge cannot apply (a bare seatNum, an unknown key), so a write would change
+// nothing. A Go-built patch (p.set == nil) carries every group, so it is not
+// caught here; an empty decoded {} does carry no group and stays a 200 no-op.
+func (p *GuestPatch) carriesNoEditableField() bool {
+	if p == nil || len(p.set) == 0 {
+		return false
+	}
+	carried, err := p.applyTo(&models.GuestRecord{})
+	return err == nil && len(carried) == 0
+}
+
 // ValidGuestEmail reports whether email is empty or one bare address. A display
 // name ("Tan <t@x.io>") or surrounding space is refused, so the stored value is
 // always sendable. Checked only when a write carries email: legacy rows keep

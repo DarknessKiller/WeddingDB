@@ -150,6 +150,18 @@ Store backups off-host and rehearse restores before relying on them.
 
 `--force` drops and recreates an existing target database. Leave it off and restore into a fresh name to keep the old data intact.
 
+### Pruning orphaned uploads
+
+A failed index append or a crash can leave files in `./uploads` that no `.hash-index` line names, and nothing reclaims them. `cmd/prune-uploads` lists or deletes them; run it from `backend` with the app stopped:
+
+```sh
+cd backend
+go run ./cmd/prune-uploads -dir ./uploads           # dry run, prints candidates and a count
+go run ./cmd/prune-uploads -dir ./uploads -delete   # removes them
+```
+
+It reads `<dir>/.hash-index` and only considers regular files directly in the directory, skipping dotfiles, symlinks and subdirectories. A missing index is an error and deletes nothing, and a failed delete makes the command exit non-zero. `-older` defaults to `24h`: younger files are never candidates, so an upload still being written is safe. Do not run it when the index may be missing or stale relative to the volume, such as after restoring the uploads archive without its index or restoring database and uploads separately.
+
 ### Updating
 
 ```sh
@@ -157,6 +169,8 @@ docker compose pull migrate app && docker compose up -d
 ```
 
 New releases are tagged `v*`, and `latest` tracks the newest tag. Images are published without the `v` (tag `v0.14.6` publishes `:0.14.6`). To pin a version, use `ghcr.io/darknesskiller/weddingdb:0.14.6`. Do not upgrade on an event day.
+
+The compose network is pinned to `172.30.255.0/28` so `TRUSTED_PROXIES` can trust only its gateway. A stack created before that pin keeps its old network, and Compose stops with a network config error. Run `docker compose down` and then `docker compose up -d` once to recreate it. Named volumes survive `down`; never add `-v`, which deletes the database.
 
 ## Local development
 
@@ -178,6 +192,8 @@ cd backend
 cp .env.example .env
 # Edit .env with your database credentials
 
+# The migrate job creates the schema; it needs only DATABASE_URL.
+go run ./cmd/migrate/
 go run ./cmd/server/
 ```
 
@@ -193,7 +209,7 @@ Server runs at `http://localhost:8080`.
 | `PORT` | Server port | `8080` |
 | `PUBLIC_URL` | Public server URL (used in OpenAPI spec) | `http://localhost:{PORT}` |
 | `CORS_ORIGIN` | Allowed CORS origin (credentials allowed only for this origin; unset reflects request origin without credentials) | `http://localhost:5173` |
-| `TRUSTED_PROXIES` | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted | unset (header ignored) |
+| `TRUSTED_PROXIES` | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted. List proxy hops only: a client inside a trusted range can forge its address and bypass rate limits | unset (header ignored); compose sets `127.0.0.1/32,172.30.255.1/32` (loopback and the pinned `172.30.255.0/28` network gateway) |
 | `OTEL_ENABLED` | Enable OpenTelemetry tracing | `false` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP HTTP endpoint | `http://localhost:4318/v1/traces` |
 | `OTEL_LOG_SQL` | `all` records SQL text on `gorm.query` spans (may contain PII) | off |
@@ -242,7 +258,7 @@ Jaeger UI at `http://localhost:16686`. Request spans record the route pattern, t
 | `/reservation` | Guest registration with seat picker |
 | `/tables` | Table overview with capacity bars |
 | `/users` | Admin user management |
-| `/settings` | App settings (placeholder) |
+| `/settings` | Kiosk settings: branding, background, logo placement, idle reset |
 | `/change-password` | Change password (post-login for forced changes) |
 | `/kiosk` | Standalone guest self-service kiosk |
 | `/reports` | Report exports (CSV/XLSX) for angpao data |
@@ -301,6 +317,7 @@ Jaeger UI at `http://localhost:16686`. Request spans record the route pattern, t
 | POST | `/api/weddings/{wid}/guests/{id}/checkin` | Check in guest |
 | POST | `/api/weddings/{wid}/guests/{id}/checkout` | Check out guest |
 | POST | `/api/weddings/{wid}/guests/{id}/seat` | Assign seat |
+| DELETE | `/api/weddings/{wid}/guests/{id}/seat` | Unassign seat |
 | POST | `/api/weddings/{wid}/guests/sync` | Replay queued offline mutations (batch, per-item result) |
 | POST | `/api/weddings/{wid}/guests/import` | Bulk import guests (1,000 guests per wedding, counted per person) |
 | GET | `/api/weddings/{wid}/guests/search?q=` | Search guests |
@@ -310,12 +327,16 @@ Jaeger UI at `http://localhost:16686`. Request spans record the route pattern, t
 
 Guest limit: 1,000 guests per wedding, counted per person. A guest entry for a couple counts as two.
 
+Bulk import is strict per row, matching single create: a blank name or an `rsvp` outside confirmed/pending/declined/no_response rejects the whole request with 400, and no rows are imported.
+
+The server search endpoints (`/guests/search`) exist for external clients. The SPA does not call them for type-ahead: it ranks guest and pinyin matches in the browser (`frontend/src/lib/utils/guestSearch.ts`) so search works offline. The two orderings are not identical by design.
+
 ### Reports and realtime
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/weddings/{wid}/reports/angpao?format=csv\|xlsx` | Export angpao report (CSV or Excel) |
-| GET | `/api/weddings/{wid}/events` | SSE stream for real-time guest events (auth via `?token=`) |
+| GET | `/api/weddings/{wid}/events` | SSE stream for real-time guest events (auth via `Authorization: Bearer <jwt>`; a `?token=` query parameter is rejected with 401) |
 
 ### Public endpoints (no auth required)
 

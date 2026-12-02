@@ -106,4 +106,23 @@ func TestGuestUpdate_SparsePatch(t *testing.T) {
 	if stored.Pax != 3 || stored.Notes != "keep" || stored.TableID != nil {
 		t.Fatalf("stored row = pax %d notes %q table %v", stored.Pax, stored.Notes, stored.TableID)
 	}
+
+	// A patch carrying only unknown or unappliable keys has nothing to merge and
+	// must answer 400 instead of a silent no-op; a truly empty body stays a 200.
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"seatNum":3}`, http.StatusBadRequest},
+		{`{"foo":1}`, http.StatusBadRequest},
+		{`{}`, http.StatusOK},
+	} {
+		if rec := put(tc.body); rec.Code != tc.want {
+			t.Fatalf("%s status = %d, want %d, body %s", tc.body, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+	testutil.NoErr(t, db.First(&stored, "id = ?", guest.ID).Error)
+	if stored.Pax != 3 || stored.SeatNum != nil || stored.TableID != nil {
+		t.Fatalf("rejected patches wrote pax %d seat %v table %v", stored.Pax, stored.SeatNum, stored.TableID)
+	}
 }

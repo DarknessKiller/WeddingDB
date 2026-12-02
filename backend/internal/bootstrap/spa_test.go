@@ -39,4 +39,11 @@ func TestSpaHandler_RejectsTraversal(t *testing.T) {
 			t.Fatalf("%s status %d, want 404", target, rec.Code)
 		}
 	}
+	// An unknown API path is a caller mistake, not a client route: the SPA shell
+	// would answer it 200 and hide the typo.
+	for _, target := range []string{"/api", "/api/no/such/route", "/API", "/API/no/such/route"} {
+		if rec := get(target); rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "shell") {
+			t.Fatalf("%s status %d body %q, want 404", target, rec.Code, rec.Body.String())
+		}
+	}
 }

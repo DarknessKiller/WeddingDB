@@ -64,6 +64,7 @@ func TestWeddingDelete_MissingIs404(t *testing.T) {
 	db := newSQLite(t, weddingEventsDDL,
 		`CREATE TABLE guest_records (id TEXT PRIMARY KEY, wedding_id TEXT)`,
 		`CREATE TABLE guest_tombstones (guest_id TEXT PRIMARY KEY, wedding_id TEXT)`,
+		`CREATE TABLE applied_mutations (wedding_id TEXT, mutation_id TEXT)`,
 		`CREATE TABLE banquet_tables (id TEXT PRIMARY KEY, wedding_id TEXT)`,
 		`CREATE TABLE hall_elements (id TEXT PRIMARY KEY, wedding_id TEXT)`,
 		`CREATE TABLE user_weddings (id TEXT PRIMARY KEY, wedding_id TEXT)`,
@@ -91,7 +92,7 @@ func TestLayoutGet_MissingWeddingIs404(t *testing.T) {
 			stroke_color TEXT, opacity REAL, z_index INTEGER, created_at DATETIME, updated_at DATETIME)`,
 	)
 	h := NewLayoutHandler(
-		services.NewLayoutService(repository.NewLayoutRepo(db)),
+		services.NewLayoutService(repository.NewLayoutRepo(db), nil),
 		services.NewTableService(repository.NewTableRepo(db), nil, db),
 		services.NewWeddingService(repository.NewWeddingRepo(db)),
 	)

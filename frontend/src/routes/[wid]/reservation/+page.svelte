@@ -3,22 +3,24 @@
   let wid = $derived(page.params.wid ?? '');
   import { addToast } from '#lib/stores/index.ts';
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
-  import { goto } from '$app/navigation';
+  import { goto, beforeNavigate } from '$app/navigation';
+  import { onMount } from 'svelte';
   import { cn } from '#lib/utils/index.ts';
   import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
 import AlertCircle from 'lucide-svelte/icons/alert-circle';
   import { createGuest } from '#lib/api/guests.ts';
-  import { guestList } from '#lib/stores/guestEvents.ts';
+  import { guestList, tablesRevision } from '#lib/stores/guestEvents.ts';
   import { listTables } from '#lib/api/tables.ts';
   import { getLayout } from '#lib/api/layout.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
-  import { reservationSchema as schema, seatSelectionError, closestEmptySeats, seatOccupant, type ReservationForm as FormData } from '#lib/utils/reservation.ts';
+  import { tableName } from '#lib/utils/tableName.ts';
+  import { reservationSchema as schema, seatSelectionError, closestEmptySeats, seatOccupant, tableHeadcount, reservationDirty, type ReservationForm as FormData } from '#lib/utils/reservation.ts';
   import type { BanquetTable, Guest, HallElement } from '#lib/types/index.ts';
   import HallMap from '#lib/components/seating/HallMap.svelte';
 
   let apiTables = $state<BanquetTable[]>([]);
   // Seeded by the [wid] layout over SSE, so a seat taken elsewhere shows here.
-  let apiGuests = $derived($guestList);
+  let apiGuests = $derived([...$guestList]);
   let elements = $state<HallElement[]>([]);
   let hallWidth = $state(860);
   let hallHeight = $state(1000);
@@ -70,24 +72,45 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
         .filter(g => g.tableId === tableId && g.seatNumber !== null)
         .flatMap(g => Array.from({ length: g.pax }, (_, i) => g.seatNumber! + i))
     );
-    return closestEmptySeats(table.capacity, occupied, count);
+    return closestEmptySeats(table.capacity, occupied, count, tableHeadcount(apiGuests, tableId));
   }
 
   function handleSeatClick(tableId: string, seatNum: number, guest: Guest | null) {
-    if (!guest && form.tableId === tableId) {
+    if (guest) return;
+    const sameTable = form.tableId === tableId;
+    // Dropping a pick is always allowed; adding one must fit the headcount,
+    // since the server caps the table by total pax, seated or not.
+    if (!(sameTable && isSeatSelected(seatNum))) {
+      const table = apiTables.find(t => t.id === tableId);
+      const headcount = tableHeadcount(apiGuests, tableId);
+      // The Pax box is bound live and can be empty: clamp it, or the sum is NaN
+      // and a full table never reports it.
+      if (table && headcount + clampPax(form.pax) > table.capacity) {
+        addToast(`Table is full: ${headcount} of ${table.capacity} pax already on it`, 'error');
+        return;
+      }
+    }
+    if (sameTable) {
       toggleSeat(seatNum);
-    } else if (!guest) {
+    } else {
       form.tableId = tableId;
       form.seatNumbers = [seatNum];
     }
   }
 
   function handleTableClick(id: string) {
+    const pax = clampPax(form.pax);
+    const headcount = tableHeadcount(apiGuests, id);
+    const table = apiTables.find(t => t.id === id);
+    if (table && headcount + pax > table.capacity) {
+      addToast(`Table is full: ${headcount} of ${table.capacity} pax already on it`, 'error');
+      return;
+    }
     form.tableId = id;
-    form.seatNumbers = findClosestEmptySeats(id, form.pax);
+    form.seatNumbers = findClosestEmptySeats(id, pax);
   }
 
-  let form = $state<FormData>({
+  const INITIAL_FORM: FormData = {
     name: '',
     email: '',
     pax: 1,
@@ -97,10 +120,42 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
     dietary: [],
     notes: '',
     isVip: false,
+  };
+
+  let form = $state<FormData>({ ...INITIAL_FORM });
+  // Set once the guest is created: the page navigates away with no prompt.
+  let saved = $state(false);
+
+  function isDirty(): boolean {
+    return reservationDirty(form, INITIAL_FORM);
+  }
+
+  beforeNavigate((nav) => {
+    if (isSubmitting || saved || !isDirty()) return;
+    if (!confirm('Discard unsaved reservation?')) nav.cancel();
+  });
+
+  // Reload/close: beforeNavigate only sees in-app navigation.
+  onMount(() => {
+    const warn = (e: BeforeUnloadEvent) => {
+      if (!isSubmitting && !saved && isDirty()) e.preventDefault();
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
   });
 
   let errors = $state<Record<string, string>>({});
   let isSubmitting = $state(false);
+
+  // Another device changed a table or the layout: refresh the map, but never
+  // while the form is being submitted. The effect re-runs once it settles.
+  let lastTablesRevision = $tablesRevision;
+  $effect(() => {
+    const rev = $tablesRevision;
+    if (rev === lastTablesRevision || isSubmitting) return;
+    lastTablesRevision = rev;
+    void loadData();
+  });
 
   function getSeatGuestLocal(tableId: string, seatNum: number): Guest | undefined {
     return seatOccupant(apiGuests, tableId, seatNum);
@@ -150,6 +205,14 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
     }
   }
 
+  // The Pax box is bound live, so it can hold an empty or half-typed value;
+  // clamp only once the value is committed, never while the user types.
+  function clampPax(value: unknown): number {
+    const n = Math.trunc(Number(value));
+    if (!Number.isFinite(n)) return 1;
+    return Math.min(LIMITS.guestPax, Math.max(1, n));
+  }
+
   const DIETARY_OPTIONS = [
     { id: 'halal', label: 'Halal' },
     { id: 'vegetarian', label: 'Vegetarian' },
@@ -160,6 +223,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   ];
 
   function validate() {
+    form.pax = clampPax(form.pax);
     const fieldErrors: Record<string, string> = {};
     const result = schema.safeParse(form);
     if (!result.success) {
@@ -173,6 +237,16 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
     // The store is live: someone may have taken a shown seat since it was picked.
     else if (form.tableId && form.seatNumbers?.some(seat => getSeatGuestLocal(form.tableId!, seat))) {
       fieldErrors.seatNumbers = 'Seat(s) now taken; pick again';
+    }
+    // Capacity counts every pax on the table, seated or not, so seats alone
+    // can look free while the server answers "table is full".
+    const table = form.tableId ? apiTables.find(t => t.id === form.tableId) : undefined;
+    if (table) {
+      const headcount = tableHeadcount(apiGuests, form.tableId!);
+      const party = form.seatNumbers?.length || form.pax;
+      if (headcount + party > table.capacity) {
+        fieldErrors.seatNumbers = `Table is full: ${headcount} of ${table.capacity} pax already on it, no room for ${party}`;
+      }
     }
     errors = fieldErrors;
     return Object.keys(fieldErrors).length === 0;
@@ -189,14 +263,13 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
     isSubmitting = true;
     try {
         const firstSeat = form.seatNumbers?.[0] ?? null;
-      // "no table" reservations send no seats; fall back to form.pax so pax
-      // is never 0 (backend rejects pax < 1).
-      const assignedPax = form.seatNumbers?.length || form.pax;
-      
-      await createGuest(wid, {
+
+      const { status } = await createGuest(wid, {
         name: form.name,
         email: form.email || undefined,
-        pax: assignedPax,
+        // The typed headcount is the guest's pax. Seats only have to cover it
+        // (seatSelectionError), so sending the seat count would rewrite it.
+        pax: form.pax,
         rsvp: form.rsvp,
         tableId: form.tableId,
         seatNum: firstSeat,
@@ -205,7 +278,9 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
         isVip: form.isVip ?? false,
       });
       
-      addToast(`Reservation for ${form.name} saved successfully`, 'success');
+      if (status === 'queued') addToast(`Reservation for ${form.name} queued offline; not saved yet`, 'info');
+      else addToast(`Reservation for ${form.name} saved successfully`, 'success');
+      saved = true;
       goto(`/${wid}/guests`);
     } catch (e) {
       addToast(e instanceof Error ? e.message : 'Failed to save reservation', 'error');
@@ -282,9 +357,16 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
               type="email"
               bind:value={form.email}
               maxlength={LIMITS.email}
-              class="w-full px-4 py-2.5 border border-gray-200 rounded-xl text-sm bg-white focus:border-gold focus:ring-2 focus:ring-gold/15 outline-none transition-all"
+              aria-invalid={errors.email ? 'true' : undefined}
+              aria-describedby={errors.email ? 'email-error' : undefined}
+              class={cn("w-full px-4 py-2.5 border rounded-xl text-sm bg-white outline-none transition-all",
+                errors.email ? "border-red focus:ring-2 focus:ring-red/15" : "border-gray-200 focus:border-gold focus:ring-2 focus:ring-gold/15"
+              )}
               placeholder="Optional"
             />
+            {#if errors.email}
+              <p id="email-error" class="mt-1 text-xs text-red flex items-center gap-1"><AlertCircle class="w-3 h-3" />{errors.email}</p>
+            {/if}
           </div>
           <div>
             <label for="pax" class="block text-sm font-semibold text-gray-700 mb-1.5">Pax *</label>
@@ -293,8 +375,13 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
               type="number"
               min="1"
               max={LIMITS.guestPax}
-              oninput={(e) => onPaxChange(Number(e.currentTarget.value) || 1)}
-              value={form.pax}
+              bind:value={form.pax}
+              oninput={(e) => {
+                // Leave the box as typed; only a usable value re-picks seats.
+                const n = Number(e.currentTarget.value);
+                if (Number.isInteger(n) && n >= 1) onPaxChange(Math.min(n, LIMITS.guestPax));
+              }}
+              onblur={() => { form.pax = clampPax(form.pax); }}
               class={cn("w-full px-4 py-2.5 border rounded-xl text-sm bg-white outline-none transition-all",
                 errors.pax ? "border-red focus:ring-2 focus:ring-red/15" : "border-gray-200 focus:border-gold focus:ring-2 focus:ring-gold/15"
               )}
@@ -310,6 +397,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
           <label for="table" class="block text-sm font-semibold text-gray-700 mb-1.5">Assign Table</label>
           <select
             id="table"
+            value={form.tableId ?? ''}
             onchange={(e) => onTableChange(e.currentTarget.value || null)}
             class="w-full px-4 py-2.5 border border-gray-200 rounded-xl text-sm bg-white focus:border-gold focus:ring-2 focus:ring-gold/15 outline-none transition-all"
           >
@@ -317,18 +405,23 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
             {#each apiTables as t}
               {@const tg = tableGuests[String(t.id)] ?? []}
               {@const occ = { occupied: tg.reduce((sum, g) => sum + g.pax, 0), capacity: t.capacity }}
-              <option value={t.id} selected={form.tableId === t.id}>
-                {t.name || `Table ${t.id}`} {t.isVip ? '★' : ''} – {occ.occupied}/{occ.capacity} seats
+              <option value={t.id}>
+                {tableName(t.id, apiTables, 'Unnamed table')} {t.isVip ? '★' : ''} – {occ.occupied}/{occ.capacity} seats
               </option>
             {/each}
           </select>
+          {#if apiTables.length === 0 && !errored}
+            <p class="mt-1.5 text-xs text-gray-500">
+              No tables yet. <a href="/{wid}/tables" class="text-red font-medium hover:underline">Add tables</a>.
+            </p>
+          {/if}
         </div>
 
         <!-- Seat info (from map selection) -->
         {#if form.tableId && form.seatNumbers && form.seatNumbers.length > 0}
           <div class="bg-gold-50 border border-gold/30 rounded-xl p-3 text-sm">
             <span class="font-semibold text-gray-700">Selected seats:</span>
-            <span class="text-gold font-medium">{form.seatNumbers.join(', ')}</span>
+            <span class="text-gold-ink font-medium">{form.seatNumbers.join(', ')}</span>
             <span class="text-gray-500 ml-1">({form.seatNumbers.length} of {form.pax})</span>
           </div>
         {/if}
@@ -354,7 +447,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
                   "flex-1 py-2.5 rounded-xl text-sm font-semibold border-2 transition-all",
                   form.rsvp === opt.value
                     ? opt.color === 'emerald' ? "bg-emerald-50 border-emerald-400 text-emerald-700" :
-                      opt.color === 'gold' ? "bg-gold-50 border-gold text-gold" :
+                      opt.color === 'gold' ? "bg-gold-50 border-gold text-gold-ink" :
                       "bg-red-50 border-red text-red"
                     : "bg-white border-gray-200 text-gray-600 hover:border-gray-300"
                 )}
@@ -377,7 +470,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
                 class={cn(
                   "px-3.5 py-2 rounded-xl text-sm font-medium border transition-all",
                   form.dietary?.includes(opt.id)
-                    ? "bg-gold-50 border-gold text-gold"
+                    ? "bg-gold-50 border-gold text-gold-ink"
                     : "bg-white border-gray-200 text-gray-600 hover:border-gray-300"
                 )}
               >

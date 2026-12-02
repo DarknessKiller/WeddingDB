@@ -64,7 +64,7 @@ func (f *FieldTimes) Scan(src any) error {
 
 type GuestRecord struct {
 	ID          uuid.UUID   `gorm:"type:uuid;primaryKey;default:gen_random_uuid()" json:"id"`
-	WeddingID   uuid.UUID   `gorm:"type:uuid;index;not null" json:"weddingId"`
+	WeddingID   uuid.UUID   `gorm:"type:uuid;not null" json:"weddingId"`
 	Name        string      `gorm:"size:255;not null" json:"name"`
 	NamePinyin  string      `gorm:"size:255" json:"-"`
 	Email       string      `gorm:"size:255" json:"email"`

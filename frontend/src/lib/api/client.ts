@@ -28,14 +28,24 @@ export function isNetworkError(e: unknown): boolean {
 	return e instanceof TypeError && /failed to fetch|networkerror|load failed/i.test((e as Error).message || '');
 }
 
+// The guest cache may seed the list only on a network failure, and only on the first load:
+// a resync that fell back to it would replace the live list with the last seed and undo later check-ins.
+export function useCachedFallback(allowCache: boolean, error: unknown): boolean {
+	return allowCache && isNetworkError(error);
+}
+
 async function doRefresh(): Promise<boolean> {
-	const { refreshToken } = getAuth();
+	const { refreshToken, accessToken } = getAuth();
 	if (!refreshToken) return false;
 	// A network failure rejects: the token was never seen by the server, so the
 	// session stays, and apiFetch callers can queue the edit.
+	// The access token rides along so the server blacklists the jti it replaces.
 	const refreshRes = await fetch(`${BASE}/api/auth/refresh`, {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
+		headers: {
+			'Content-Type': 'application/json',
+			...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+		},
 		body: JSON.stringify({ refreshToken }),
 		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
 	});
@@ -43,14 +53,17 @@ async function doRefresh(): Promise<boolean> {
 		const data = await refreshRes.json();
 		setAuth(data.accessToken, data.refreshToken, data.role ?? getAuth().role ?? '', data.name ?? getAuth().name ?? '');
 		if (data.forcePasswordChange) {
+			// The change-password page is where the forced user must be: let its request resend.
+			if (typeof window !== 'undefined' && window.location.pathname === '/change-password') return true;
 			// goto, not location.href: a reload would wipe the in-memory tokens.
 			void goto('/change-password?forced=1');
 			return false;
 		}
 		return true;
 	}
-	// Only 401 means the refresh token is dead. 503 and other errors keep the session for a retry.
-	if (refreshRes.status !== 401) return false;
+	// Only 401 means the refresh token is dead. 503 and other errors keep the session for a retry
+	// and surface as a network failure, so apiFetch callers queue the edit instead of a stale 401.
+	if (refreshRes.status !== 401) throw new TypeError('Failed to fetch: refresh temporarily unavailable');
 	clearAuth();
 	setWeddingId('');
 	// A revoked session must not leave the guest cache (emails, notes, angbao)
@@ -99,7 +112,7 @@ export async function apiFetch(path: string, opts: RequestInit = {}): Promise<Re
 				...opts,
 				signal: opts.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 				headers: {
-					'Content-Type': 'application/json',
+					...(!isDelete ? { 'Content-Type': 'application/json' } : {}),
 					...opts.headers,
 					Authorization: `Bearer ${newToken}`
 				}
@@ -109,12 +122,16 @@ export async function apiFetch(path: string, opts: RequestInit = {}): Promise<Re
 	return res;
 }
 
+// A 5 MiB file on slow venue Wi-Fi needs longer than a JSON call.
+const UPLOAD_TIMEOUT_MS = 60_000;
+
 export async function uploadFile(file: File): Promise<{ url: string; filename: string }> {
 	const { accessToken } = getAuth();
 	const formData = new FormData();
 	formData.append('file', file);
 	let res = await fetch('/api/upload', {
 		method: 'POST',
+		signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
 		headers: {
 			Authorization: `Bearer ${accessToken}`
 		},
@@ -127,6 +144,7 @@ export async function uploadFile(file: File): Promise<{ url: string; filename: s
 			const { accessToken: newToken } = getAuth();
 			res = await fetch('/api/upload', {
 				method: 'POST',
+				signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
 				headers: {
 					Authorization: `Bearer ${newToken}`
 				},
@@ -136,8 +154,8 @@ export async function uploadFile(file: File): Promise<{ url: string; filename: s
 	}
 
 	if (!res.ok) {
-		const err = await res.json().catch(() => ({ title: 'Upload failed' }));
-		throw new Error(err.title || 'Upload failed');
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Upload failed');
 	}
 	return res.json();
 }

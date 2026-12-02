@@ -19,22 +19,31 @@ export interface SaveLayoutPayload {
 	hallHeight: number;
 	tables: { id: string; x: number; y: number; degree: number; capacity: number; isVip: boolean }[];
 	elements: Omit<HallElement, 'weddingId'>[];
+	// The element ids the editor had when it opened. Absent keeps the legacy
+	// full replace; the server deletes only stored elements listed here.
+	knownElementIds?: string[];
 }
 
 export async function saveLayout(wid: string, data: SaveLayoutPayload): Promise<void> {
 	// Strip extra fields AND temp IDs (new-* → "") that Fuego rejects
 	const clean = {
 		...data,
+		// Temp ids never reach the server; a nil baseline stays absent.
+		knownElementIds: data.knownElementIds?.filter((id) => !id.startsWith('new-')),
 		elements: data.elements.map(({ id, type, x, y, degree, width, height, name, color, textColor, strokeColor, opacity, zIndex }) => ({
 			id: id.startsWith('new-') ? '' : id,
 			type, x, y, degree, width, height, name,
 			color: color || '', textColor: textColor || '', strokeColor: strokeColor || '',
-			opacity: opacity > 0 ? opacity : 1, zIndex
+			opacity: Number.isFinite(opacity) && opacity >= 0 && opacity <= 1 ? opacity : 1, zIndex
 		}))
 	};
 	const res = await apiFetch(`/api/weddings/${wid}/layout`, {
 		method: 'PATCH',
 		body: JSON.stringify(clean)
 	});
-	if (!res.ok) throw new Error('Failed to save layout');
+	if (!res.ok) {
+		// Keep the server's reason (a table capacity below its seated guests, a bad id).
+		const err = await res.json().catch(() => null);
+		throw new Error(err?.title || 'Failed to save layout');
+	}
 }

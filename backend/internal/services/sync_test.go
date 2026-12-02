@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +48,12 @@ func newGuestSyncService(t *testing.T) (*GuestService, *gorm.DB, uuid.UUID) {
 		guest_id TEXT PRIMARY KEY,
 		wedding_id TEXT NOT NULL,
 		deleted_at DATETIME NOT NULL
+	)`)
+	db.Exec(`CREATE TABLE applied_mutations (
+		wedding_id TEXT NOT NULL,
+		mutation_id TEXT NOT NULL,
+		applied_at DATETIME NOT NULL,
+		PRIMARY KEY (wedding_id, mutation_id)
 	)`)
 	db.Exec(`CREATE TABLE banquet_tables (
 		id TEXT PRIMARY KEY,
@@ -625,37 +632,44 @@ func TestSync_TableSeatValidation(t *testing.T) {
 		t.Fatalf("expected table+seat assigned, got table=%v seat=%v", g.TableID, g.SeatNum)
 	}
 
-	// Unknown table -> failed
-	gid = seed("GhostTable")
-	res, err = svc.Sync(ctx, wid, []SyncMutation{{
-		Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: base.Add(time.Minute),
-		Payload: &SyncPayload{Name: "GhostTable", Pax: 1, TableID: &missingID, SeatNum: &seat},
-	}})
-	testutil.NoErr(t, err)
-	if res[0].Status != "failed" {
-		t.Fatalf("unknown table should fail, got %v", res[0])
-	}
-
-	// Seat beyond capacity -> failed
-	gid = seed("TooDeep")
+	// A table that is gone, or a seat that no longer fits, never writes the
+	// seat: the guest lands unseated and the rest of the write applies.
+	angbao := 200
 	bigSeat := 5
-	res, err = svc.Sync(ctx, wid, []SyncMutation{{
-		Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: base.Add(time.Minute),
-		Payload: &SyncPayload{Name: "TooDeep", Pax: 1, TableID: &tID, SeatNum: &bigSeat},
-	}})
-	testutil.NoErr(t, err)
-	if res[0].Status != "failed" {
-		t.Fatalf("seat over capacity should fail, got %v", res[0])
+	unseated := func(name string, gid uuid.UUID, res []SyncResult) {
+		t.Helper()
+		if res[0].Status != "applied" {
+			t.Fatalf("%s: want applied unseated, got %+v", name, res[0])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.TableID != nil || g.SeatNum != nil {
+			t.Fatalf("%s: seat written: table=%v seat=%v", name, g.TableID, g.SeatNum)
+		}
+		if g.AngbaoAmt == nil || *g.AngbaoAmt != angbao {
+			t.Fatalf("%s: angbao lost: %v", name, g.AngbaoAmt)
+		}
 	}
+	for _, tc := range []struct {
+		name  string
+		table *string
+		seat  *int
+	}{{"GhostTable", &missingID, &seat}, {"TooDeep", &tID, &bigSeat}} {
+		gid = seed(tc.name)
+		res, err = svc.Sync(ctx, wid, []SyncMutation{{
+			Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: base.Add(time.Minute),
+			Payload: &SyncPayload{Name: tc.name, Pax: 1, TableID: tc.table, SeatNum: tc.seat, AngbaoAmt: &angbao},
+		}})
+		testutil.NoErr(t, err)
+		unseated("update "+tc.name, gid, res)
 
-	// Create with unknown table -> failed too
-	res, err = svc.Sync(ctx, wid, []SyncMutation{{
-		Op: SyncOpCreate, GuestID: uuid.New().String(), ClientUpdatedAt: base.Add(time.Minute),
-		Payload: &SyncPayload{Name: "FreshGhost", Pax: 1, TableID: &missingID, SeatNum: &seat},
-	}})
-	testutil.NoErr(t, err)
-	if res[0].Status != "failed" {
-		t.Fatalf("create with unknown table should fail, got %v", res[0])
+		gid = uuid.New()
+		res, err = svc.Sync(ctx, wid, []SyncMutation{{
+			Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: base.Add(time.Minute),
+			Payload: &SyncPayload{Name: "Fresh" + tc.name, Pax: 1, TableID: tc.table, SeatNum: tc.seat, AngbaoAmt: &angbao},
+		}})
+		testutil.NoErr(t, err)
+		unseated("create "+tc.name, gid, res)
 	}
 }
 
@@ -1081,10 +1095,13 @@ func TestSync_CreateRetryOfExistingGuestMerges(t *testing.T) {
 	}
 }
 
-// TestSyncErrorRetryable_TransientConflicts pins that a full guest cap or a taken
-// seat stays queued: both can clear while the edit waits offline.
+// TestSyncErrorRetryable_TransientConflicts pins that a full guest cap, a full
+// table or a taken seat stays queued: each can clear while the edit waits offline.
 func TestSyncErrorRetryable_TransientConflicts(t *testing.T) {
-	for _, err := range []error{ErrGuestCapExceeded, ErrSeatOverlap} {
+	if !errors.Is(ErrTableFull, ErrSeatRange) {
+		t.Fatal("ErrTableFull must wrap ErrSeatRange for the HTTP mapping")
+	}
+	for _, err := range []error{ErrGuestCapExceeded, ErrSeatOverlap, ErrTableFull} {
 		if !syncErrorRetryable(err) {
 			t.Fatalf("%v must be retryable", err)
 		}
@@ -1148,5 +1165,566 @@ func TestSync_ReplayedCreateAfterDeleteIsSkipped(t *testing.T) {
 	}
 	if _, err := svc.Get(ctx, gid, wid); err == nil {
 		t.Fatal("replayed create brought the deleted guest back")
+	}
+}
+
+// An edit queued behind a create that failed retryably reaches the server
+// before its guest exists. It must stay queued, not be dropped as skipped.
+func TestSync_EditOfNotYetCreatedGuestStaysQueued(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	at := time.Now().Add(-time.Minute)
+	checkin := SyncMutation{Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: at}
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{checkin})
+	testutil.NoErr(t, err)
+	if res[0].Status != "failed" || res[0].Retryable != nil {
+		t.Fatalf("checkin before create = %+v, want retryable failed", res[0])
+	}
+	res, err = svc.Sync(ctx, wid, []SyncMutation{
+		{Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: at.Add(-time.Second), Payload: &SyncPayload{Name: "Late", Pax: 1}},
+		checkin,
+	})
+	testutil.NoErr(t, err)
+	if res[1].Status != "applied" {
+		t.Fatalf("checkin after create = %+v, want applied", res[1])
+	}
+}
+
+// A delete that reaches the server before its guest's create must tombstone
+// the id, so the later create cannot bring the guest back.
+func TestSync_DeleteBeforeCreateBlocksCreate(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	at := time.Now().Add(-time.Minute)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{
+		{Op: SyncOpDelete, GuestID: gid.String(), ClientUpdatedAt: at},
+		{Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: at.Add(-time.Second), Payload: &SyncPayload{Name: "Ghost", Pax: 1}},
+		{Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: at.Add(-time.Second)},
+	})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("delete = %+v, want applied", res[0])
+	}
+	if res[1].Status != "skipped" || res[1].Reason != "deleted" {
+		t.Fatalf("create = %+v, want skipped/deleted", res[1])
+	}
+	if res[2].Status != "skipped" || res[2].Reason != "deleted" {
+		t.Fatalf("checkin = %+v, want skipped/deleted", res[2])
+	}
+	if _, err := svc.Get(ctx, gid, wid); err == nil {
+		t.Fatal("create resurrected a deleted guest")
+	}
+}
+
+// A check-in note that would push notes past the cap is dropped; the check-in
+// and its angbao still apply.
+func TestSync_CheckInNoteOverflowKeepsAngbao(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	base := time.Now().Add(-10 * time.Minute)
+	full := strings.Repeat("n", MaxNotesLen)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Full", Pax: 1, Notes: full, CreatedAt: base, UpdatedAt: base})
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: base.Add(time.Minute),
+		Payload: &SyncPayload{Notes: "late note", AngbaoAmt: new(100)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("checkin = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.CheckedInAt == nil || g.AngbaoAmt == nil || *g.AngbaoAmt != 100 || g.Notes != full {
+		t.Fatalf("guest = checkedIn %v angbao %v notesLen %d", g.CheckedInAt, g.AngbaoAmt, len(g.Notes))
+	}
+}
+
+// Online check-in drops a note that would push notes past the cap, like sync,
+// so the guest is still checked in.
+func TestCheckIn_NoteOverflowStillChecksIn(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	existing := strings.Repeat("n", MaxNotesLen-10)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Long", Pax: 1, Notes: existing, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+
+	g, err := svc.CheckIn(ctx, gid, wid, strings.Repeat("x", 20))
+	testutil.NoErr(t, err)
+	if g.CheckedInAt == nil || g.Notes != existing {
+		t.Fatalf("guest = checkedIn %v notesLen %d", g.CheckedInAt, len(g.Notes))
+	}
+}
+
+// A future-dated mutation replayed after a newer edit must not win again
+// (invariant 5): its clamped time is the same on every attempt.
+func TestSync_FutureClockReplayIsNoOp(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	base := time.Now().Add(-10 * time.Minute)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Skewy", Pax: 1, CreatedAt: base, UpdatedAt: base})
+	skewed := SyncMutation{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: time.Now().Add(time.Hour), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "FromSkewed", Pax: 1},
+	}
+	res, err := svc.Sync(ctx, wid, []SyncMutation{skewed})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("first attempt = %+v, want applied", res[0])
+	}
+	res, err = svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: time.Now(),
+		Payload: &SyncPayload{Name: "Newer", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("newer edit = %+v, want applied", res[0])
+	}
+	if _, err = svc.Sync(ctx, wid, []SyncMutation{skewed}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Newer" {
+		t.Fatalf("replay overwrote newer edit: name %q", g.Name)
+	}
+}
+
+// A fast-clock check-in clamps its merge time to just after an old base, but
+// the arrival it stores is the server time it reached, not that base.
+func TestSync_FutureClockCheckInStoresArrivalNotBase(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	base := time.Now().Add(-48 * time.Hour)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Door", Pax: 1, CreatedAt: base, UpdatedAt: base})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpCheckIn, GuestID: gid.String(),
+		ClientUpdatedAt: time.Now().Add(time.Minute), BaseUpdatedAt: &base,
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("check-in = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.CheckedInAt == nil || time.Since(*g.CheckedInAt).Abs() > 5*time.Second {
+		t.Fatalf("checkedInAt = %v, want close to server now", g.CheckedInAt)
+	}
+}
+
+// The client sends baseUpdatedAt cut to ms (toISOString), so a future-clock
+// edit or delete clamped near it must still beat the sub-ms write it saw.
+func TestSync_FutureClockClampBeatsMsCutBase(t *testing.T) {
+	stored := time.Now().Add(-10 * time.Minute).Truncate(time.Millisecond).Add(500 * time.Microsecond)
+	base := stored.Truncate(time.Millisecond)
+	for _, op := range []SyncOp{SyncOpUpdate, SyncOpDelete} {
+		t.Run(string(op), func(t *testing.T) {
+			svc, db, wid := newGuestSyncService(t)
+			ctx := context.Background()
+			gid := uuid.New()
+			db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, CreatedAt: stored, UpdatedAt: stored,
+				FieldTimes: models.FieldTimes{groupName: stored}})
+			res, err := svc.Sync(ctx, wid, []SyncMutation{{
+				Op: op, GuestID: gid.String(),
+				ClientUpdatedAt: time.Now().Add(time.Hour), BaseUpdatedAt: &base,
+				Payload: &SyncPayload{Name: "Edited", Pax: 1},
+			}})
+			testutil.NoErr(t, err)
+			if res[0].Status != "applied" {
+				t.Fatalf("%s = %+v, want applied", op, res[0])
+			}
+		})
+	}
+}
+
+// A future-clock create (no base) whose response was lost must not overwrite
+// a later online edit when retried: the clamp moves with server time.
+func TestSync_FutureClockCreateRetryKeepsLaterEdit(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	create := SyncMutation{
+		Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: time.Now().Add(time.Hour),
+		Payload: &SyncPayload{Name: "Offline", Pax: 1},
+	}
+	res, err := svc.Sync(ctx, wid, []SyncMutation{create})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("create = %+v, want applied", res[0])
+	}
+	_, err = svc.UpdatePatch(ctx, gid, wid, &GuestPatch{Name: "Online", Pax: 1})
+	testutil.NoErr(t, err)
+	res, err = svc.Sync(ctx, wid, []SyncMutation{create})
+	testutil.NoErr(t, err)
+	if res[0].Status == "failed" {
+		t.Fatalf("retry = %+v, want applied or skipped", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Online" {
+		t.Fatalf("create retry overwrote later edit: name %q", g.Name)
+	}
+}
+
+// A future-clock create retried after the guest was deleted must not bring it back.
+func TestSync_FutureClockCreateRetryAfterDeleteSkipped(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	create := SyncMutation{
+		Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: time.Now().Add(time.Hour),
+		Payload: &SyncPayload{Name: "Offline", Pax: 1},
+	}
+	res, err := svc.Sync(ctx, wid, []SyncMutation{create})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("create = %+v, want applied", res[0])
+	}
+	testutil.NoErr(t, svc.Delete(ctx, gid, wid))
+	res, err = svc.Sync(ctx, wid, []SyncMutation{create})
+	testutil.NoErr(t, err)
+	if res[0].Status != "skipped" || res[0].Reason != "deleted" {
+		t.Fatalf("retry = %+v, want skipped deleted", res[0])
+	}
+	if _, err := svc.Get(ctx, gid, wid); err == nil {
+		t.Fatal("create retry resurrected a deleted guest")
+	}
+}
+
+// A future-clock edit of a guest with no server stamp has no base either. Its
+// retry after a lost response must not take a later time than the first attempt.
+func TestSync_FutureClockBaselessEditRetryKeepsLaterEdit(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	future := time.Now().Add(time.Hour)
+	batch := []SyncMutation{
+		{Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: future, Payload: &SyncPayload{Name: "Offline", Pax: 1}},
+		{Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: future, Payload: &SyncPayload{Name: "Edited", Pax: 1}},
+		{Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: future},
+		{Op: SyncOpCheckOut, GuestID: gid.String(), ClientUpdatedAt: future},
+	}
+	res, err := svc.Sync(ctx, wid, batch)
+	testutil.NoErr(t, err)
+	for i, r := range res {
+		if r.Status != "applied" {
+			t.Fatalf("first attempt %s = %+v, want applied", batch[i].Op, r)
+		}
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Edited" || g.CheckedInAt != nil {
+		t.Fatalf("first attempt: name %q checkedInAt %v", g.Name, g.CheckedInAt)
+	}
+	_, err = svc.UpdatePatch(ctx, gid, wid, &GuestPatch{Name: "Online", Pax: 1})
+	testutil.NoErr(t, err)
+	_, err = svc.CheckIn(ctx, gid, wid, "")
+	testutil.NoErr(t, err)
+	res, err = svc.Sync(ctx, wid, batch)
+	testutil.NoErr(t, err)
+	for i, r := range res {
+		if r.Status == "failed" {
+			t.Fatalf("retry %s = %+v, want applied or skipped", batch[i].Op, r)
+		}
+	}
+	g, err = svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Online" || g.CheckedInAt == nil {
+		t.Fatalf("retry overwrote later edits: name %q checkedInAt %v", g.Name, g.CheckedInAt)
+	}
+}
+
+// A clamped batch retried after the device's lead has passed is no longer
+// clamped. Its mutation ids, not its times, must make the retry a no-op, or it
+// beats the edits other devices made in between (invariant 5).
+func TestSync_RetryAfterClockLeadPassedIsNoOp(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	future := time.Now().Add(300 * time.Millisecond)
+	batch := []SyncMutation{
+		{MutationID: "c1", Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: future, Payload: &SyncPayload{Name: "Offline", Pax: 1}},
+		{MutationID: "k1", Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: future, Payload: &SyncPayload{Notes: "brought hamper"}},
+	}
+	res, err := svc.Sync(ctx, wid, batch)
+	testutil.NoErr(t, err)
+	for i, r := range res {
+		if r.Status != "applied" {
+			t.Fatalf("first attempt %s = %+v, want applied", batch[i].Op, r)
+		}
+	}
+	_, err = svc.UpdatePatch(ctx, gid, wid, &GuestPatch{Name: "Online", Pax: 1})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, svc.CheckOut(ctx, gid, wid))
+	before, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	time.Sleep(time.Until(future) + 10*time.Millisecond)
+	res, err = svc.Sync(ctx, wid, batch)
+	testutil.NoErr(t, err)
+	for i, r := range res {
+		if r.Status != "applied" {
+			t.Fatalf("retry %s = %+v, want applied", batch[i].Op, r)
+		}
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Online" || g.CheckedInAt != nil || g.Notes != before.Notes {
+		t.Fatalf("retry overwrote later edits: name %q checkedInAt %v notes %q", g.Name, g.CheckedInAt, g.Notes)
+	}
+}
+
+// A future-clock base-less check-in ties its own create's time and must still
+// write its note, once, when its batch is retried after a lost response.
+func TestSync_FutureClockBaselessCheckInKeepsNote(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	for _, checkOut := range []bool{false, true} {
+		t.Run(map[bool]string{false: "checked in", true: "checked out"}[checkOut], func(t *testing.T) {
+			svc, _, wid := newGuestSyncService(t)
+			ctx := context.Background()
+			gid := uuid.New()
+			batch := []SyncMutation{
+				{Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: future, Payload: &SyncPayload{Name: "Walk-in", Pax: 1}},
+				{Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: future, Payload: &SyncPayload{Notes: "brought hamper"}},
+			}
+			if checkOut {
+				batch = append(batch, SyncMutation{Op: SyncOpCheckOut, GuestID: gid.String(), ClientUpdatedAt: future})
+			}
+			for attempt := range 2 {
+				res, err := svc.Sync(ctx, wid, batch)
+				testutil.NoErr(t, err)
+				if attempt == 0 && res[1].Status != "applied" {
+					t.Fatalf("checkin = %+v, want applied", res[1])
+				}
+				g, err := svc.Get(ctx, gid, wid)
+				testutil.NoErr(t, err)
+				if g.Notes != "brought hamper" || (g.CheckedInAt == nil) != checkOut {
+					t.Fatalf("attempt %d: notes %q checkedInAt %v", attempt, g.Notes, g.CheckedInAt)
+				}
+			}
+		})
+	}
+}
+
+// A base-less check-in from a device whose clock runs ahead ties its own
+// create's time, so a note that was already the end of the stored notes looked
+// like a replay and was dropped. A mutation id makes the replay exact, so the
+// note is appended, once, and the retry does not append it again.
+func TestSync_FutureClockBaselessCheckInKeepsSuffixNote(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	future := time.Now().Add(time.Hour)
+	batch := []SyncMutation{
+		{MutationID: "c1", Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: future,
+			Payload: &SyncPayload{Name: "Walk-in", Pax: 1, Notes: "no shellfish\nbrought hamper"}},
+		{MutationID: "k1", Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: future,
+			Payload: &SyncPayload{Notes: "brought hamper"}},
+	}
+	const want = "no shellfish\nbrought hamper\nbrought hamper"
+	for attempt := range 2 {
+		res, err := svc.Sync(ctx, wid, batch)
+		testutil.NoErr(t, err)
+		if res[1].Status != "applied" {
+			t.Fatalf("attempt %d checkin = %+v, want applied", attempt, res[1])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.Notes != want || g.CheckedInAt == nil {
+			t.Fatalf("attempt %d: notes %q checkedInAt %v", attempt, g.Notes, g.CheckedInAt)
+		}
+	}
+}
+
+// A legacy client sends no mutation id, so a tie can only be read from the
+// notes: a note the stored notes already end with is treated as a replay and
+// not appended again, on the first attempt or after a check-out.
+func TestSync_FutureClockLegacyCheckInTieKeepsNoteOnce(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	future := time.Now().Add(time.Hour)
+	checkin := SyncMutation{Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: future,
+		Payload: &SyncPayload{Notes: "brought hamper"}}
+	batch := []SyncMutation{
+		{Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: future,
+			Payload: &SyncPayload{Name: "Walk-in", Pax: 1, Notes: "no shellfish\nbrought hamper"}},
+		checkin,
+	}
+	notes := func() string {
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		return g.Notes
+	}
+	const want = "no shellfish\nbrought hamper"
+	for attempt := range 2 {
+		_, err := svc.Sync(ctx, wid, batch)
+		testutil.NoErr(t, err)
+		if got := notes(); got != want {
+			t.Fatalf("attempt %d: notes %q, want the note once", attempt, got)
+		}
+	}
+	// Checked out again, the replay reaches the note path with the check-in at a
+	// tie and must still not append its note.
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{Op: SyncOpCheckOut, GuestID: gid.String(), ClientUpdatedAt: future}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("checkout = %+v, want applied", res[0])
+	}
+	res, err = svc.Sync(ctx, wid, []SyncMutation{checkin})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("replay = %+v, want applied", res[0])
+	}
+	if got := notes(); got != want {
+		t.Fatalf("replay: notes %q, want the note once", got)
+	}
+}
+
+// A device whose clock runs ahead sends the same base for every queued op, so
+// all three clamp to one instant. The check-out stamps checkedInAt at that
+// instant, so the next check-in ties it. The mutation id rules out a replay, so
+// the tie writes its note instead of reporting applied without it.
+func TestSync_FutureClockTiedCheckInKeepsNote(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	base := time.Now().Add(-10 * time.Minute).Truncate(time.Millisecond)
+	future := time.Now().Add(time.Hour)
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Skewy", Pax: 1, CreatedAt: base, UpdatedAt: base})
+	mut := func(id string, op SyncOp, notes string) SyncMutation {
+		m := SyncMutation{MutationID: id, Op: op, GuestID: gid.String(), ClientUpdatedAt: future, BaseUpdatedAt: &base}
+		if notes != "" {
+			m.Payload = &SyncPayload{Notes: notes}
+		}
+		return m
+	}
+	res, err := svc.Sync(ctx, wid, []SyncMutation{
+		mut("k1", SyncOpCheckIn, "first"),
+		mut("k2", SyncOpCheckOut, ""),
+		mut("k3", SyncOpCheckIn, "second"),
+	})
+	testutil.NoErr(t, err)
+	for i, r := range res {
+		if r.Status != "applied" {
+			t.Fatalf("op %d = %+v, want applied", i, r)
+		}
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Notes != "first\nsecond" || g.CheckedInAt == nil {
+		t.Fatalf("notes %q checkedInAt %v, want both notes once", g.Notes, g.CheckedInAt)
+	}
+}
+
+// A slow-clock edit made after the device saw a server write must beat that
+// write: its base proves it came later.
+func TestSync_SlowClockEditBeatsSeenBase(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-time.Minute).Truncate(time.Microsecond)
+	base := stored.Truncate(time.Millisecond)
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored, UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: stored.Add(-3 * time.Minute), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "Seen", Pax: 1, AngbaoAmt: new(200)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("update = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.AngbaoAmt == nil || *g.AngbaoAmt != 200 {
+		t.Fatalf("angbao = %v, want 200", g.AngbaoAmt)
+	}
+}
+
+// Two import rows with one client id are a bad request, not "ID in use".
+func TestBulkCreate_DuplicateIDRejected(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	id := uuid.New()
+	_, err := svc.BulkCreate(context.Background(), []models.GuestRecord{
+		{ID: id, WeddingID: wid, Name: "A", Pax: 1},
+		{ID: id, WeddingID: wid, Name: "B", Pax: 1},
+	})
+	if !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("err = %v, want ErrGuestPatchInvalid", err)
+	}
+}
+
+// A delete for an id tombstoned in another wedding must not move that
+// tombstone, or the other wedding's stale creates could bring the guest back.
+func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid, other := uuid.New(), uuid.New()
+	at := time.Now().Add(-time.Hour).UTC()
+	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: gid, WeddingID: other, DeletedAt: at}).Error)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{Op: SyncOpDelete, GuestID: gid.String(), ClientUpdatedAt: time.Now().Add(-time.Minute)}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("delete = %+v, want applied", res[0])
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", gid).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}
+
+// A guest update carrying text Postgres cannot store fails without retry, or the
+// offline queue would replay it forever on a 22021 write error.
+func TestSync_RejectsUndecodableText(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	g := seedGuest(t, svc, wid, "Nul")
+
+	res, err := svc.Sync(context.Background(), wid, []SyncMutation{{
+		Op:              SyncOpUpdate,
+		GuestID:         g.ID.String(),
+		ClientUpdatedAt: time.Now().Add(time.Minute),
+		Payload:         &SyncPayload{Notes: "late\x00arrival"},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "failed" || res[0].Retryable == nil || *res[0].Retryable {
+		t.Fatalf("NUL notes update = %+v, want failed with retryable false", res[0])
+	}
+	var stored models.GuestRecord
+	testutil.NoErr(t, db.First(&stored, "id = ?", g.ID).Error)
+	if stored.Notes != "" {
+		t.Fatalf("notes = %q, want the refused write to leave it empty", stored.Notes)
+	}
+}
+
+// An overlapping delivery of the same mutation merges in both requests, because
+// the seen check reads outside the write transaction. The second markApplied
+// must be a no-op, not a 23505 that rolls back a write the server applied
+// (Offline sync invariant 5).
+func TestMarkApplied_DuplicateIsIdempotent(t *testing.T) {
+	_, db, wid := newGuestSyncService(t)
+	for range 2 {
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			return markApplied(tx, wid, "mutation-1")
+		}); err != nil {
+			t.Fatalf("markApplied: %v", err)
+		}
+	}
+	var n int64
+	testutil.NoErr(t, db.Model(&models.AppliedMutation{}).
+		Where("wedding_id = ? AND mutation_id = ?", wid, "mutation-1").Count(&n).Error)
+	if n != 1 {
+		t.Fatalf("applied_mutations rows = %d, want 1", n)
 	}
 }

@@ -25,7 +25,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   } = $props();
 
   let notes = $state('');
-  let confirmBtn: HTMLButtonElement;
+  let notesInput: HTMLInputElement;
 
   function onNotesKeydown(e: KeyboardEvent) {
     // Enter confirms; isComposing guards IME (Chinese) input.
@@ -60,7 +60,8 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   }
   onMount(async () => {
     await tick();
-    confirmBtn?.focus();
+    // Typing the note is the common path; Enter still confirms from here.
+    notesInput?.focus();
   });
   onMount(() => registerEscape(() => { if (!loading) onClose(); }));
 </script>
@@ -96,6 +97,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
         <input
           id="checkin-notes"
           type="text"
+          bind:this={notesInput}
           bind:value={notes}
           maxlength={LIMITS.checkInNote}
           onkeydown={onNotesKeydown}
@@ -105,7 +107,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
       </div>
     </div>
     <div class="flex gap-3 p-5 pt-0">
-      <button bind:this={confirmBtn} onclick={() => onConfirm(notes)} disabled={loading}
+      <button onclick={() => onConfirm(notes)} disabled={loading}
         class="flex-1 py-3 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
         {#if loading}
           <Loader2 class="w-4 h-4 text-white animate-spin" /> Processing...

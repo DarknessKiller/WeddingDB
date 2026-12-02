@@ -16,6 +16,7 @@ import (
 
 	"weddingdb/internal/models"
 	"weddingdb/internal/testutil"
+	"weddingdb/internal/utils"
 )
 
 func testSSEHub(t *testing.T) *SSEHub {
@@ -148,6 +149,94 @@ func TestSSEHub_FanOut(t *testing.T) {
 	}
 }
 
+// The event carries the same base64url wedding id as the REST payloads and the
+// route param, or the client's wedding-scope guard drops every live event.
+func TestPublishGuest_WeddingIDMatchesPublicEncoding(t *testing.T) {
+	wid := uuid.New()
+	hub := &SSEHub{ctx: context.Background(), publish: make(chan publishRequest, 1)}
+	hub.publishGuest("create", &models.GuestRecord{ID: uuid.New(), WeddingID: wid}, wid)
+
+	req := <-hub.publish
+	if req.event.WeddingID != utils.EncodeUUID(wid) {
+		t.Fatalf("event weddingId = %q, want %q", req.event.WeddingID, utils.EncodeUUID(wid))
+	}
+	if req.weddingID != wid {
+		t.Fatalf("routed wedding = %v, want %v", req.weddingID, wid)
+	}
+}
+
+// The tables control event is what makes another device refetch: it must carry
+// the encoded wedding id and no guest payload.
+func TestPublishTablesChanged_ControlEventPayload(t *testing.T) {
+	wid := uuid.New()
+	hub := &SSEHub{ctx: context.Background(), publish: make(chan publishRequest, 1)}
+	hub.publishTablesChanged(wid)
+
+	req := <-hub.publish
+	if req.weddingID != wid {
+		t.Fatalf("routed wedding = %v, want %v", req.weddingID, wid)
+	}
+	if req.event.Type != "tables" {
+		t.Fatalf("event type = %q, want \"tables\"", req.event.Type)
+	}
+	if req.event.WeddingID != utils.EncodeUUID(wid) {
+		t.Fatalf("event weddingId = %q, want %q", req.event.WeddingID, utils.EncodeUUID(wid))
+	}
+	if req.event.Guest != nil {
+		t.Fatalf("tables event must carry no guest payload, got %+v", req.event.Guest)
+	}
+	raw, err := json.Marshal(req.event)
+	testutil.NoErr(t, err)
+	var wire map[string]any
+	testutil.NoErr(t, json.Unmarshal(raw, &wire))
+	if wire["type"] != "tables" || wire["weddingId"] != utils.EncodeUUID(wid) {
+		t.Fatalf("wire event = %s", raw)
+	}
+	if _, ok := wire["guest"]; ok {
+		t.Fatalf("wire event carries a guest payload: %s", raw)
+	}
+}
+
+// A full queue must not block the committed table write: the event is dropped
+// and local clients are told to reconnect, exactly like a guest event.
+func TestPublishTablesChanged_QueueFullReconnectsClients(t *testing.T) {
+	wid := uuid.New()
+	client := &SSEClient{ID: uuid.New().String(), WeddingID: wid, Done: make(chan struct{})}
+	hub := &SSEHub{
+		clients: map[uuid.UUID]map[string]*SSEClient{wid: {client.ID: client}},
+		ctx:     context.Background(),
+		publish: make(chan publishRequest, ssePublishQueue),
+	}
+	for range ssePublishQueue {
+		hub.publish <- publishRequest{}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		hub.publishTablesChanged(wid)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("publishTablesChanged blocked on a full queue")
+	}
+	select {
+	case <-client.Done:
+	default:
+		t.Fatal("client was not asked to reconnect after a dropped tables event")
+	}
+	if len(hub.publish) != ssePublishQueue {
+		t.Fatalf("queue length = %d, want %d (event must be dropped)", len(hub.publish), ssePublishQueue)
+	}
+}
+
+// A nil hub is the pattern every service takes in tests and single-node setups.
+func TestPublishTablesChanged_NilHub(t *testing.T) {
+	var hub *SSEHub
+	hub.publishTablesChanged(uuid.New())
+}
+
 // A full publish queue must not block the guest write after commit. The event
 // is dropped and connected clients are forced to reconnect and resync.
 func TestSSEHub_PublishQueueFullReconnectsClients(t *testing.T) {
@@ -243,11 +332,11 @@ func TestSSEHub_PublishFailureReconnectsClients(t *testing.T) {
 	}
 }
 
-// A publish no subscriber received means this replica's subscriber is down or
-// reconnecting; local clients must reconnect instead of missing the event.
+// A publish no subscriber received still reaches local clients directly: the
+// replica must not depend on its own Redis subscriber being up.
 func TestSSEHub_PublishWithNoReceiverReconnectsClients(t *testing.T) {
 	wid := uuid.New()
-	client := &SSEClient{ID: uuid.New().String(), WeddingID: wid, Done: make(chan struct{})}
+	client := &SSEClient{ID: uuid.New().String(), WeddingID: wid, Chan: make(chan []byte, 1), Done: make(chan struct{})}
 	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	t.Cleanup(func() { testutil.NoErr(t, rdb.Close()) })
 	ready := make(chan struct{})
@@ -256,9 +345,90 @@ func TestSSEHub_PublishWithNoReceiverReconnectsClients(t *testing.T) {
 
 	testutil.NoErr(t, hub.Publish(t.Context(), wid, GuestEvent{Type: "create"}))
 	select {
+	case msg := <-client.Chan:
+		var ev GuestEvent
+		testutil.NoErr(t, json.Unmarshal(msg, &ev))
+		if ev.Type != "create" {
+			t.Fatalf("event type = %q, want create", ev.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("local client did not receive the event published with no receiver")
+	}
+	select {
 	case <-client.Done:
+		t.Fatal("client was asked to reconnect although it got the event directly")
 	default:
-		t.Fatal("client was not asked to reconnect after a publish with no receiver")
+	}
+}
+
+// The subscriber must skip this replica's own echo, or the event is delivered twice.
+func TestSSEHub_SubscriberSkipsOwnEcho(t *testing.T) {
+	hub := testSSEHub(t)
+	wid := uuid.New()
+	client := testSubscribe(t, hub, wid)
+
+	testutil.NoErr(t, hub.Publish(t.Context(), wid, GuestEvent{Type: "create", WeddingID: utils.EncodeUUID(wid)}))
+	select {
+	case <-client.Chan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not receive the published event")
+	}
+	// Give the subscriber time to drain the echo before asserting there is none.
+	select {
+	case msg := <-client.Chan:
+		t.Fatalf("event delivered twice: %s", msg)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// One Publish reaches clients on both replicas exactly once and no further: the
+// local copy is direct delivery, the remote one comes from Redis, and the
+// publisher's subscriber skips its own echo.
+func TestSSEHub_TwoHubsDeliverOnceEach(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb1 := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	rdb2 := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() {
+		testutil.NoErr(t, rdb1.Close())
+		testutil.NoErr(t, rdb2.Close())
+	})
+	hubA := NewSSEHub(rdb1)
+	hubB := NewSSEHub(rdb2)
+	t.Cleanup(func() {
+		hubA.Shutdown(context.Background())
+		hubB.Shutdown(context.Background())
+	})
+
+	wid := uuid.New()
+	clientA := testSubscribe(t, hubA, wid)
+	clientB := testSubscribe(t, hubB, wid)
+
+	testutil.NoErr(t, hubA.Publish(t.Context(), wid, GuestEvent{
+		Type:      "create",
+		WeddingID: utils.EncodeUUID(wid),
+		GuestID:   uuid.New().String(),
+	}))
+
+	for name, client := range map[string]*SSEClient{"A": clientA, "B": clientB} {
+		select {
+		case msg := <-client.Chan:
+			var ev GuestEvent
+			if err := json.Unmarshal(msg, &ev); err != nil {
+				t.Fatalf("hub %s: parse event: %v", name, err)
+			}
+			if ev.Type != "create" {
+				t.Fatalf("hub %s: type = %q, want create", name, ev.Type)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("hub %s: client did not receive the event", name)
+		}
+	}
+	for name, client := range map[string]*SSEClient{"A": clientA, "B": clientB} {
+		select {
+		case msg := <-client.Chan:
+			t.Fatalf("hub %s: event delivered more than once: %s", name, msg)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 

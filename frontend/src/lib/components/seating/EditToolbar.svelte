@@ -255,7 +255,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
 
   <button
     onclick={handleSave}
-    disabled={saving}
+    disabled={saving || !dirty}
     class="px-3 py-1.5 bg-red text-white rounded-lg font-semibold hover:bg-red-light transition-colors disabled:opacity-50 flex items-center gap-1"
   >
     <Save class="w-3 h-3" /> {saving ? 'Saving...' : 'Save'}

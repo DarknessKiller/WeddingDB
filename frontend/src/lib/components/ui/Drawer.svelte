@@ -20,6 +20,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   import { formatSeatRange } from '#lib/utils/seat.ts';
   import { guestPatch } from '#lib/utils/guestPatch.ts';
   import { guestFormErrors } from '#lib/utils/reservation.ts';
+  import { tableName as tableLabel } from '#lib/utils/tableName.ts';
   import { addToast } from '#lib/stores/index.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
   import { patchGuest } from '#lib/stores/guestEvents.ts';
@@ -37,9 +38,9 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   let { guest, tables = [], onClose, startEditing = false, createMode = false, showSeatNumbers = false }: { guest?: Guest; tables?: BanquetTable[]; onClose: () => void; startEditing?: boolean; createMode?: boolean; showSeatNumbers?: boolean } = $props();
 
-  onMount(() => registerEscape(onClose));
+  onMount(() => registerEscape(requestClose));
 
-  let tableName = $derived(guest ? (tables.find(t => t.id === guest.tableId)?.name ?? guest.tableId ?? '—') : '—');
+  let tableName = $derived(tableLabel(guest?.tableId, tables, 'Table'));
 
   let editing = $state(false);
   $effect(() => { editing = startEditing || createMode; });
@@ -51,6 +52,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   let showUnassignConfirm = $state(false);
   let showCheckInModal = $state(false);
+  let confirmDiscard = $state(false);
 
   async function refreshGuest() {
     if (!guest?.id) return;
@@ -160,7 +162,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     const projected = dragY + projectVelocity(velocity) * 16;
     // Dismiss if: past threshold OR fast flick downward
     if (projected > DISMISS_THRESHOLD || velocity > VELOCITY_THRESHOLD) {
-      onClose();
+      requestClose();
     } else {
       // Snap back: let CSS transition handle it by resetting dragY next frame
       requestAnimationFrame(() => { dragY = 0; });
@@ -178,17 +180,22 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     angbaoAmt: '',
     giftItem: '',
   });
+  // The form as it was when this guest opened it: what closing would discard.
+  let formStart = { ...form };
   // Errors show after the first save attempt, then track each keystroke.
   let triedSave = $state(false);
   let errors = $derived(triedSave ? guestFormErrors(form) : {});
 
   // Reset the form when the drawer switches guest or enters edit mode. An SSE
   // upsert replaces the guest object mid-edit, and that must not wipe typed fields.
+  // formBase is what the form started from, so a save patches only what this user edited.
   let formKey: { id: string | undefined; editing: boolean } | undefined;
+  let formBase: Guest | undefined;
   $effect(() => {
     if (!guest) return;
     if (formKey?.id === guest.id && formKey.editing === editing) return;
     formKey = { id: guest.id, editing };
+    formBase = { ...guest };
     triedSave = false;
     form.name = guest.name;
     form.email = guest.email ?? '';
@@ -199,6 +206,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     form.dietary = guest.dietaryRequirements;
     form.angbaoAmt = guest.angbaoAmount != null ? String(guest.angbaoAmount) : '';
     form.giftItem = guest.giftItem ?? '';
+    formStart = { ...form };
   });
 
   async function save() {
@@ -208,25 +216,37 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     try {
       const wid = get(weddingId);
       if (createMode) {
-        const created = await createGuest(wid, {
+        // RM 0 is a real amount: only an empty field is null.
+        const angbaoAmt = form.angbaoAmt === '' || form.angbaoAmt == null ? null : Number(form.angbaoAmt);
+        const { guest: created, status } = await createGuest(wid, {
           name: form.name, email: form.email || undefined,
           pax: form.pax, rsvp: form.rsvp, isVip: form.isVip, notes: form.notes,
-          dietary: form.dietary, angbaoAmt: form.angbaoAmt ? Number(form.angbaoAmt) : null,
+          dietary: form.dietary, angbaoAmt,
           giftItem: form.giftItem || null,
         });
-        addToast(`${created.name} created`, 'success');
+        // A queued create is not on the server yet: do not claim it was created.
+        if (status === 'queued') addToast(`${created.name} create queued offline; not saved yet`, 'info');
+        else addToast(`${created.name} created`, 'success');
         onClose();
       } else {
-        const updated = await updateGuest(wid, guest!.id, guestPatch(guest!, form));
+        const patch = guestPatch(formBase ?? guest!, form);
+        if (!Object.keys(patch).length) {
+          // Nothing changed: no PUT and no GET, just leave edit mode.
+          editing = false;
+          addToast('No changes', 'info');
+          return;
+        }
+        const { guest: updated, status } = await updateGuest(wid, guest!.id, patch);
+        // updateGuest already wrote the row to the store, which refreshes `guest`.
         if (updated) {
-          Object.assign(guest!, toGuest(updated));
           Object.assign(form, {
             angbaoAmt: updated.angbaoAmt != null ? String(updated.angbaoAmt) : '',
             giftItem: updated.giftItem ?? '',
           });
         }
         editing = false;
-        addToast('Guest updated', 'success');
+        if (status === 'queued') addToast('Guest update queued offline; not saved yet', 'info');
+        else addToast('Guest updated', 'success');
         await refreshGuest();
       }
     } catch (e: any) {
@@ -236,7 +256,14 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     }
   }
 
-  function cancel() { editing = false; onClose(); }
+  // Any user close path: an edited form asks before dropping the edits.
+  function requestClose() {
+    if (editing && JSON.stringify(form) !== JSON.stringify(formStart)) {
+      // Snap back under the dialog: "Keep editing" must not leave the drawer dragged open.
+      dragY = 0;
+      confirmDiscard = true;
+    } else onClose();
+  }
 
   async function handleCheckIn(notes: string) {
     if (!guest) return;
@@ -245,16 +272,15 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     checkingIn = true;
     const wid = get(weddingId);
     try {
-      await checkInGuest(wid, target.id, notes);
+      const status = await checkInGuest(wid, target.id, notes);
       // Notes are appended by the server and echoed back over SSE (or by the
       // offline optimisticPatch when queued) — appending here too duplicated them.
-      target.checkedIn = true;
-      target.checkedInAt = new Date();
-      target.rsvp = 'confirmed';
-      patchGuest(target.id, { checkedIn: true, checkedInAt: target.checkedInAt, rsvp: 'confirmed' });
-      localGuest = { ...target };
+      const checkedInAt = new Date();
+      patchGuest(target.id, { checkedIn: true, checkedInAt, rsvp: 'confirmed' });
+      localGuest = { ...target, checkedIn: true, checkedInAt, rsvp: 'confirmed' };
       showCheckInModal = false;
-      addToast(`${target.name} checked in`, 'success');
+      if (status === 'queued') addToast(`${target.name} check-in queued offline; not checked in yet`, 'info');
+      else addToast(`${target.name} checked in`, 'success');
     } catch (e: any) {
       if (e instanceof ConflictError) {
         showCheckInModal = false;
@@ -271,12 +297,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     if (!guest) return;
     const wid = get(weddingId);
     try {
-      await checkOutGuest(wid, guest.id);
-      guest.checkedIn = false;
-      guest.checkedInAt = undefined;
+      const status = await checkOutGuest(wid, guest.id);
       patchGuest(guest.id, { checkedIn: false, checkedInAt: undefined });
-      localGuest = { ...guest };
-      addToast(`${guest.name} checked out`, 'success');
+      localGuest = { ...guest, checkedIn: false, checkedInAt: undefined };
+      if (status === 'queued') addToast(`${guest.name} check-out queued offline; not checked out yet`, 'info');
+      else addToast(`${guest.name} checked out`, 'success');
       await refreshGuest();
     } catch (e: any) {
       addToast(e.message ?? 'Check-out failed', 'error');
@@ -293,12 +318,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     showUnassignConfirm = false;
     const wid = get(weddingId);
     try {
-      await unassignSeat(wid, guest.id);
-      guest.tableId = null;
-      guest.seatNumber = null;
+      const status = await unassignSeat(wid, guest.id);
       patchGuest(guest.id, { tableId: null, seatNumber: null });
-      localGuest = { ...guest };
-      addToast(`${guest.name} unassigned from table`, 'success');
+      localGuest = { ...guest, tableId: null, seatNumber: null };
+      if (status === 'queued') addToast(`${guest.name} unassign queued offline; not unassigned yet`, 'info');
+      else addToast(`${guest.name} unassigned from table`, 'success');
     } catch (e: any) {
       addToast(e.message ?? 'Unassign failed', 'error');
     }
@@ -306,7 +330,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="drawer-overlay" onclick={onClose} role="presentation">
+<div class="drawer-overlay" onclick={requestClose} role="presentation">
   <div class="drawer-backdrop" style="opacity: {dragging ? Math.max(0, 1 - dragY / 400) : 1}" aria-hidden="true" transition:fade={{ duration: 250 }}></div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -319,7 +343,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     out={outfade}
     style="transform: translateY({dragY}px); transition: {dragging ? 'none' : 'transform 300ms cubic-bezier(0.2, 0.8, 0.2, 1)'}"
   >
-    <div class="drawer-pill flex sm:hidden" onclick={onClose} role="presentation">
+    <div class="drawer-pill flex sm:hidden" onclick={requestClose} role="presentation">
       <div class="drawer-pill-bar"></div>
     </div>
     <div class="drawer-header">
@@ -328,7 +352,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         <button onclick={() => editing = true} class="drawer-icon-btn flex" aria-label="Edit">
           <Pencil class="w-5 h-5" />
         </button>
-        <button onclick={onClose} class="drawer-icon-btn hidden sm:flex" aria-label="Close">
+        <button onclick={requestClose} class="drawer-icon-btn hidden sm:flex" aria-label="Close">
           <X class="w-5 h-5" />
         </button>
       </div>
@@ -473,11 +497,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
           </div>
         {/if}
 
-        {#if localGuest.angbaoAmount || localGuest.giftItem}
+        {#if localGuest.angbaoAmount != null || localGuest.giftItem}
           <div class="compact-section">
             <div class="section-header">Gift Details</div>
             <div class="gift-card">
-              {#if localGuest.angbaoAmount}
+              {#if localGuest.angbaoAmount != null}
                 <div class="gift-row">
                   <Banknote class="gift-icon text-emerald-600" />
                   <span class="gift-label">Angbao:</span>
@@ -488,7 +512,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
                 <div class="gift-row">
                   <Gift class="gift-icon text-gold" />
                   <span class="gift-label">Gift:</span>
-                  <span class="gift-value text-gold-dark">{localGuest.giftItem}</span>
+                  <span class="gift-value text-gold-ink">{localGuest.giftItem}</span>
                 </div>
               {/if}
             </div>
@@ -524,6 +548,17 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     {/if}
   </div>
 </div>
+
+<ConfirmDialog
+  open={confirmDiscard}
+  title="Discard unsaved changes?"
+  message="Your edits to this guest will be lost."
+  confirmLabel="Discard"
+  cancelLabel="Keep editing"
+  variant="warning"
+  onConfirm={() => { confirmDiscard = false; onClose(); }}
+  onCancel={() => confirmDiscard = false}
+/>
 
 <ConfirmDialog
   open={showUnassignConfirm}
@@ -580,8 +615,8 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   }
 
   .avatar-default { background: #FDEAEA; color: #A11217; border: 2px solid #FAC5C5; }
-  .avatar-vip { background: #FDF8E8; color: #B8941F; border: 2px solid #E8CC6E; }
-  .avatar-checked { background: #ECFDF5; color: #059669; border: 2px solid #A7F3D0; }
+  .avatar-vip { background: #FDF8E8; color: var(--color-gold-ink); border: 2px solid #E8CC6E; }
+  .avatar-checked { background: #ECFDF5; color: #047857; border: 2px solid #A7F3D0; }
 
   .guest-name-lg {
     font-size: 1.125rem;
@@ -666,7 +701,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     text-align: center;
     font-weight: 700;
     font-size: 0.8125rem;
-    color: #B8941F;
+    color: var(--color-gold-ink);
   }
 
   .compact-section {
@@ -699,7 +734,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   .dietary-tag {
     padding: 0.25rem 0.625rem;
     background: #FFFBEB;
-    color: #D97706;
+    color: #B45309;
     border-radius: 9999px;
     font-size: 0.6875rem;
     font-weight: 500;
@@ -729,13 +764,14 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   .gift-row {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 0.5rem;
     font-size: 0.8125rem;
   }
 
   .gift-icon { width: 0.875rem; height: 0.875rem; flex-shrink: 0; }
   .gift-label { color: #6b7280; }
-  .gift-value { font-weight: 700; }
+  .gift-value { font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
 
   /* Edit mode */
   .form-textarea {
@@ -771,6 +807,6 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   .dietary-chip-active {
     background: #FDF8E8;
     border-color: #D4AF37;
-    color: #B8941F;
+    color: var(--color-gold-ink);
   }
 </style>

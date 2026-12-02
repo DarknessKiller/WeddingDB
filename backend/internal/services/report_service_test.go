@@ -19,6 +19,27 @@ import (
 	"gorm.io/gorm"
 )
 
+// csvSafe is pure string handling, so the injection guard is checked without a
+// database; the end-to-end export test below adds the Postgres path when one is
+// available.
+func TestCSVSafe_FormulaInjection(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"=cmd|calc", "'=cmd|calc"},
+		{" =1+1", "' =1+1"},
+		{"Tan", "Tan"},
+		{"\tcmd", "'\tcmd"},
+		{"\rcmd", "'\rcmd"},
+		{"\ncmd", "'\ncmd"},
+	} {
+		if got := csvSafe(tc.in); got != tc.want {
+			t.Errorf("csvSafe(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestGenerateCSV_FormulaInjection(t *testing.T) {
 	db, err := gorm.Open(postgres.Open(testutil.PgDSN(t)), &gorm.Config{})
 	testutil.NoErr(t, err)
@@ -396,5 +417,35 @@ func TestXLSXOutputStructure(t *testing.T) {
 	testutil.NoErr(t, err)
 	if cell != "450" {
 		t.Errorf("Summary B8 (table total): %q, want 450", cell)
+	}
+}
+
+// The "-" placeholder for no gift is not user text, so it is not CSV-escaped,
+// and an angbao of 0 shows as 0 in both CSV and XLSX.
+func TestReport_PlaceholderAndZeroAngbao(t *testing.T) {
+	_, db, wid := newGuestSyncService(t)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE wedding_events (id TEXT PRIMARY KEY, name TEXT NOT NULL)`).Error)
+	testutil.NoErr(t, db.Exec(`INSERT INTO wedding_events (id, name) VALUES (?, 'R')`, wid).Error)
+	testutil.NoErr(t, db.Create(&models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "Zero", Pax: 1, AngbaoAmt: intPtr(0)}).Error)
+	svc := NewReportService(repository.NewGuestRepo(db), repository.NewTableRepo(db), repository.NewWeddingRepo(db))
+
+	data, _, err := svc.GenerateCSV(context.Background(), wid)
+	testutil.NoErr(t, err)
+	reader := csv.NewReader(bytes.NewReader(data))
+	reader.FieldsPerRecord = -1
+	records, err := reader.ReadAll()
+	testutil.NoErr(t, err)
+	if row := records[1]; row[3] != "0" || row[4] != "-" {
+		t.Fatalf("csv row = %q, want angbao 0 and gift -", row)
+	}
+
+	data, _, err = svc.GenerateXLSX(context.Background(), wid)
+	testutil.NoErr(t, err)
+	f, err := excelize.OpenReader(bytes.NewReader(data))
+	testutil.NoErr(t, err)
+	got, err := f.GetCellValue("Guest Details", "D2")
+	testutil.NoErr(t, err)
+	if got != "RM 0" {
+		t.Fatalf("xlsx angbao = %q, want RM 0", got)
 	}
 }

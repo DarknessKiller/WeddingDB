@@ -11,10 +11,11 @@ services:
       JWT_SECRET: "${JWT_SECRET:?JWT_SECRET must be set, e.g. openssl rand -hex 32}"
       ADMIN_BOOTSTRAP_PASSWORD: "${ADMIN_BOOTSTRAP_PASSWORD:-}"
       STATIC_DIR: "./static"
-      # The host reverse proxy reaches the app from loopback (the port is bound to
-      # 127.0.0.1) or through the Docker bridge; trust both so rate limits count
-      # real clients, not one shared proxy IP.
-      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-172.16.0.0/12,127.0.0.1/32}"
+      # The host reverse proxy reaches the published 127.0.0.1 port, so the app
+      # sees the pinned network gateway as its peer. Trust only that hop and
+      # loopback: a whole private range would also trust clients inside it
+      # (phone hotspots hand out 172.20.10.x) and let them forge X-Forwarded-For.
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,172.30.255.1/32}"
       # Opt-in tracing: uncomment + run `docker compose --profile tracing up` to enable.
       # OTEL_ENABLED: true
       # OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
@@ -89,6 +90,14 @@ services:
       - "127.0.0.1:4318:4318"
     volumes:
       - jgdata:/badger
+
+# Pinned so the default TRUSTED_PROXIES can name the gateway exactly.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.255.0/28
+          gateway: 172.30.255.1
 
 volumes:
   pgdata:

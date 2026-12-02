@@ -78,3 +78,65 @@ func TestTokenRepo_DeleteChainFollowsSuccessors(t *testing.T) {
 		t.Fatalf("tokens left = %v, want [other]", left)
 	}
 }
+
+// A wedding selection that commits after Refresh read the row must reach the
+// successor; Rotate copies the scope as of the claim.
+func TestTokenRepo_RotateCarriesCurrentWeddingScope(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE refresh_tokens (
+		id TEXT PRIMARY KEY, admin_id TEXT, wedding_id TEXT, token TEXT,
+		expires_at DATETIME, created_at DATETIME, rotated_at DATETIME,
+		replaced_by TEXT, token_version INTEGER)`).Error)
+	repo := NewTokenRepo(db)
+	ctx := t.Context()
+	adminID := uuid.New()
+	testutil.NoErr(t, db.Create(&models.RefreshToken{ID: uuid.New(), AdminID: adminID, Token: "t0", ExpiresAt: time.Now().Add(time.Hour)}).Error)
+	wid := uuid.New()
+	testutil.NoErr(t, repo.UpdateWeddingScope(ctx, adminID, "t0", wid))
+
+	// The replacement was built from a read taken before the selection.
+	next := &models.RefreshToken{ID: uuid.New(), AdminID: adminID, Token: "t1", ExpiresAt: time.Now().Add(time.Hour)}
+	testutil.NoErr(t, repo.Rotate(ctx, "t0", next))
+	if next.WeddingID == nil || *next.WeddingID != wid {
+		t.Fatalf("replacement scope = %v, want %s", next.WeddingID, wid)
+	}
+	got, err := repo.FindByToken(ctx, "t1")
+	testutil.NoErr(t, err)
+	if got.WeddingID == nil || *got.WeddingID != wid {
+		t.Fatalf("stored successor scope = %v, want %s", got.WeddingID, wid)
+	}
+}
+
+// The timer cleanup deletes only rows past the cutoff: an expired session goes,
+// a live one and a rotated one (already unusable, kept for debugging) stay.
+func TestTokenRepo_DeleteExpired(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE refresh_tokens (
+		id TEXT PRIMARY KEY, admin_id TEXT, wedding_id TEXT, token TEXT,
+		expires_at DATETIME, created_at DATETIME, rotated_at DATETIME,
+		replaced_by TEXT, token_version INTEGER)`).Error)
+	repo := NewTokenRepo(db)
+	ctx := t.Context()
+	adminID := uuid.New()
+	rotatedAt := time.Now().Add(-time.Hour)
+	for _, tok := range []models.RefreshToken{
+		{ID: uuid.New(), AdminID: adminID, Token: "expired", ExpiresAt: time.Now().Add(-time.Hour)},
+		{ID: uuid.New(), AdminID: adminID, Token: "fresh", ExpiresAt: time.Now().Add(time.Hour)},
+		{ID: uuid.New(), AdminID: adminID, Token: "rotated", ExpiresAt: time.Now().Add(time.Hour), RotatedAt: &rotatedAt},
+	} {
+		testutil.NoErr(t, db.Create(&tok).Error)
+	}
+
+	n, err := repo.DeleteExpired(ctx, time.Now())
+	testutil.NoErr(t, err)
+	if n != 1 {
+		t.Fatalf("deleted = %d, want 1", n)
+	}
+	var left []string
+	testutil.NoErr(t, db.Model(&models.RefreshToken{}).Order("token").Pluck("token", &left).Error)
+	if len(left) != 2 || left[0] != "fresh" || left[1] != "rotated" {
+		t.Fatalf("tokens left = %v, want [fresh rotated]", left)
+	}
+}

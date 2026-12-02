@@ -3,11 +3,12 @@ import { refreshIfNeeded } from '#lib/api/client.ts';
 import type { GuestRow } from '#lib/utils/guestTransform.ts';
 
 export interface GuestEvent {
-	type: 'create' | 'update' | 'delete' | 'checkin' | 'checkout' | 'seat_assign';
-	guestId: string;
+	type: 'create' | 'update' | 'delete' | 'checkin' | 'checkout' | 'seat_assign' | 'tables';
+	// A 'tables' event carries no guest row: only the wedding it belongs to.
+	guestId?: string;
 	weddingId: string;
 	guest?: GuestRow;
-	timestamp: number;
+	timestamp?: number;
 }
 
 type EventHandler = (event: GuestEvent) => void;
@@ -50,6 +51,9 @@ class SSEClient {
 			watchdog = setTimeout(() => { stalled = true; controller.abort(); }, STALL_MS);
 		};
 		try {
+			// Armed before the handshake too: a proxy can accept the connection and
+			// never send headers, so fetch never settles and nothing else fires.
+			arm();
 			const response = await fetch(`/api/weddings/${weddingId}/events`, {
 				headers: { Authorization: `Bearer ${accessToken}` },
 				signal: controller.signal

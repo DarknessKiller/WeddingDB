@@ -1,12 +1,13 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import { addToast, getAuth } from '#lib/stores/index.ts';
+  import { addToast, getAuth, clearAuth } from '#lib/stores/index.ts';
+  import { apiFetch } from '#lib/api/client.ts';
   import Eye from 'lucide-svelte/icons/eye';
 import EyeOff from 'lucide-svelte/icons/eye-off';
 import KeyRound from 'lucide-svelte/icons/key-round';
   import PasswordRequirements from '#lib/components/ui/PasswordRequirements.svelte';
-  import { LIMITS, PASSWORD_PATTERN } from '#lib/utils/limits.ts';
+  import { LIMITS, PASSWORD_PATTERN, isValidPassword } from '#lib/utils/limits.ts';
 
   let forced = $derived(page.url.searchParams.get('forced') === '1');
   let currentPassword = $state('');
@@ -18,7 +19,7 @@ import KeyRound from 'lucide-svelte/icons/key-round';
   let passwordMismatch = $derived(confirmPassword.length > 0 && password !== confirmPassword);
   let canSubmit = $derived(
     (forced || currentPassword.length > 0) &&
-    password.length >= 8 &&
+    isValidPassword(password) &&
     password === confirmPassword &&
     /[a-zA-Z]/.test(password) &&
     /\d/.test(password) &&
@@ -30,15 +31,32 @@ import KeyRound from 'lucide-svelte/icons/key-round';
     if (!canSubmit) return;
     loading = true;
     try {
-      const { accessToken } = getAuth();
-      const res = await fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`
-        },
-        body: JSON.stringify({ password, ...(forced ? {} : { currentPassword }) })
-      });
+      const body = JSON.stringify({ password, ...(forced ? {} : { currentPassword }) });
+      // Forced mode holds a login token that may be 15+ minutes old: apiFetch refreshes it.
+      // A normal change keeps the raw fetch: a wrong current password is a 401 and apiFetch
+      // would resend it, counting two failures toward the login lockout.
+      const res = forced
+        ? await apiFetch('/api/auth/change-password', { method: 'POST', body })
+        : await fetch('/api/auth/change-password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuth().accessToken}` },
+            body
+          });
+      if (forced && res.status === 503) {
+        // Only the handler's own 503 means the password was saved and the revoke failed. Any
+        // other 503 (middleware fail-closed, proxy) saved nothing, so a plain retry is correct.
+        const err = await res.json().catch(() => ({} as { title?: string }));
+        if (!(typeof err.title === 'string' && err.title.startsWith('Failed to revoke'))) {
+          addToast(err.title || 'Service temporarily unavailable. Try again.', 'error');
+          return;
+        }
+        // The server saved the password but failed to revoke sessions. A retry without
+        // the current password would fail and count toward the login lockout.
+        addToast('Password was probably changed. Sign in with the new password.', 'error');
+        clearAuth();
+        goto('/login', { replaceState: true });
+        return;
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({ title: 'Failed to change password' }));
         addToast(err.title || 'Failed to change password', 'error');
@@ -79,6 +97,7 @@ import KeyRound from 'lucide-svelte/icons/key-round';
             required
             minlength="8"
             maxlength={LIMITS.password}
+            autocomplete="new-password"
             pattern={PASSWORD_PATTERN}
             class="form-input password-input"
             placeholder="Min 8 chars, letter + number + symbol"
@@ -99,6 +118,7 @@ import KeyRound from 'lucide-svelte/icons/key-round';
           required
           minlength="8"
           maxlength={LIMITS.password}
+          autocomplete="new-password"
           pattern={PASSWORD_PATTERN}
           class="form-input"
           class:input-error={passwordMismatch}

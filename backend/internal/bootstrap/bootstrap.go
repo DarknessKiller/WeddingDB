@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,7 +42,9 @@ func DatabaseURL(env config.Env) string {
 	pass := cmp.Or(os.Getenv("DB_PASSWORD"), "")
 	name := cmp.Or(os.Getenv("DB_NAME"), "weddingdb")
 	sslmode := cmp.Or(os.Getenv("DB_SSLMODE"), "disable")
-	return "postgresql://" + user + ":" + url.QueryEscape(pass) + "@" + host + ":" + port + "/" + name + "?sslmode=" + sslmode
+	u := url.URL{Scheme: "postgresql", User: url.UserPassword(user, pass), Host: net.JoinHostPort(host, port),
+		Path: "/" + name, RawQuery: url.Values{"sslmode": {sslmode}}.Encode()}
+	return u.String()
 }
 
 type App struct {
@@ -87,6 +90,7 @@ func Init(env config.Env, version string) *App {
 	tableRepo := repository.NewTableRepo(db)
 	guestRepo := repository.NewGuestRepo(db)
 	tokenRepo := repository.NewTokenRepo(db)
+	startTokenCleanup(tokenRepo)
 	layoutRepo := repository.NewLayoutRepo(db)
 
 	sseHub := services.NewSSEHub(rdb)
@@ -95,7 +99,7 @@ func Init(env config.Env, version string) *App {
 	tableService := services.NewTableService(tableRepo, sseHub, db)
 	guestService := services.NewGuestService(guestRepo, sseHub, db)
 	weddingService := services.NewWeddingService(weddingRepo)
-	layoutService := services.NewLayoutService(layoutRepo)
+	layoutService := services.NewLayoutService(layoutRepo, sseHub)
 	reportService := services.NewReportService(guestRepo, tableRepo, weddingRepo)
 
 	server := config.NewFuegoServer(env, version)
@@ -136,13 +140,17 @@ func Init(env config.Env, version string) *App {
 	sseHandler := handlers.NewSSEHandler(sseHub, authService)
 	server.Mux.HandleFunc("GET /api/weddings/{wid}/events", sseHandler.StreamHandler())
 
-	// Liveness for the compose healthcheck: a hung process or dead DB pool fails it.
+	// Liveness for the compose healthcheck: a hung process, a dead DB pool or a
+	// dead Redis (needed for auth and SSE) fails it.
 	server.Mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		sqlDB, err := db.DB()
 		if err == nil {
 			err = sqlDB.PingContext(ctx)
+		}
+		if err == nil {
+			err = rdb.Ping(ctx).Err()
 		}
 		if err != nil {
 			http.Error(w, "unhealthy", http.StatusServiceUnavailable)
@@ -157,7 +165,9 @@ func Init(env config.Env, version string) *App {
 
 	// Seed default admin if none exists
 	var count int64
-	db.Model(&models.AdminUser{}).Count(&count)
+	if err := db.Model(&models.AdminUser{}).Count(&count).Error; err != nil {
+		log.Fatalf("count admin users: %v", err)
+	}
 	if count == 0 {
 		password := os.Getenv("ADMIN_BOOTSTRAP_PASSWORD")
 		if password == "" {
@@ -197,7 +207,26 @@ const (
 	migrateAdvisoryLockID = 8421337
 	// pinyinBackfillPageSize bounds rows held in memory and updated per batch.
 	pinyinBackfillPageSize = 500
+	// tokenCleanupInterval repeats the migrate job's expired-token delete, so a
+	// deployment that never runs the job again does not grow the table forever.
+	tokenCleanupInterval = 24 * time.Hour
+	// tokenRetention keeps a week of expired tokens for debugging.
+	tokenRetention = 7 * 24 * time.Hour
 )
+
+// startTokenCleanup deletes expired refresh tokens once a day. The first run is
+// the first tick: the migrate job already did the initial cleanup.
+func startTokenCleanup(tokenRepo *repository.TokenRepo) {
+	go func() {
+		ticker := time.NewTicker(tokenCleanupInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := tokenRepo.DeleteExpired(context.Background(), time.Now().Add(-tokenRetention)); err != nil {
+				log.Printf("Warning: delete expired refresh tokens failed: %v", err)
+			}
+		}
+	}()
+}
 
 // Migrate applies schema changes and one-off data backfills. Run it as a
 // separate job before the server starts, not on every boot.
@@ -254,6 +283,7 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		&models.BanquetTable{},
 		&models.GuestRecord{},
 		&models.GuestTombstone{},
+		&models.AppliedMutation{},
 		&models.RefreshToken{},
 		&models.UserWedding{},
 		&models.HallElement{},
@@ -299,15 +329,29 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		lastID = missing[len(missing)-1].ID
 	}
 
+	// Emails are unique case-insensitively. Rows that differ only by case must be
+	// merged by hand first; fail loudly instead of letting the index build fail.
+	var dupEmails []string
+	if err := db.Raw("SELECT lower(email) FROM admin_users GROUP BY lower(email) HAVING count(*) > 1").Scan(&dupEmails).Error; err != nil {
+		return fmt.Errorf("check case-insensitive duplicate emails: %w", err)
+	}
+	if len(dupEmails) > 0 {
+		return fmt.Errorf("admin_users has emails that differ only by case, merge or rename them before migrating: %v", dupEmails)
+	}
+
 	// ponytail: GIN indexes for trigram search (ILIKE '%..%')
 	indexes := []string{
 		"CREATE EXTENSION IF NOT EXISTS pg_trgm",
 		"CREATE INDEX IF NOT EXISTS idx_guest_records_name_trgm ON guest_records USING gin (name gin_trgm_ops)",
 		"CREATE INDEX IF NOT EXISTS idx_guest_records_name_pinyin_trgm ON guest_records USING gin (name_pinyin gin_trgm_ops)",
-		"CREATE INDEX IF NOT EXISTS idx_guest_records_wedding_id ON guest_records (wedding_id, id)",
+		"CREATE INDEX IF NOT EXISTS idx_guest_records_wedding_cursor ON guest_records (wedding_id, id)",
+		// The composite cursor index covers the single-column lookup; drop the
+		// redundant one AutoMigrate used to create.
+		"DROP INDEX IF EXISTS idx_guest_records_wedding_id",
 		"CREATE INDEX IF NOT EXISTS idx_guest_records_wedding_name ON guest_records (wedding_id, name)",
 		// ponytail: FK lookup indexes
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users (email)",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_email_lower ON admin_users (lower(email))",
 		"CREATE INDEX IF NOT EXISTS idx_banquet_tables_wedding_name ON banquet_tables (wedding_id, name)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_wedding_id ON refresh_tokens (wedding_id)",
 		"CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens (expires_at)",
@@ -345,6 +389,14 @@ func spaHandler(staticDir string) http.HandlerFunc {
 			path = "index.html"
 		}
 		if strings.Contains(path, "..") || strings.HasPrefix(path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		// An unknown API path is not a client route: answering it with the SPA
+		// shell would look like a 200 success to a mistyped call.
+		// Case-insensitive: "/API/..." is still a caller mistake, not a client route.
+		lowerPath := strings.ToLower(path)
+		if lowerPath == "api" || strings.HasPrefix(lowerPath, "api/") {
 			http.NotFound(w, r)
 			return
 		}

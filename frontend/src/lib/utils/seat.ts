@@ -21,6 +21,12 @@ export function highestOccupiedSeat(
   );
 }
 
+/** Lowest capacity the server accepts: the highest occupied seat or the headcount,
+ * whichever is larger (seat-less guests on the table count toward the headcount). */
+export function capacityFloor(guests: readonly { seatNumber: number | null; pax?: number }[]): number {
+  return Math.max(highestOccupiedSeat(guests), guests.reduce((n, g) => n + (g.pax ?? 1), 0));
+}
+
 /** Clamp a capacity field value into [floor, LIMITS.tableCapacity]. */
 export function clampTableCapacity(value: number, floor: number): number {
   const v = Math.floor(Number(value));

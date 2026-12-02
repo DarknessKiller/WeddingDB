@@ -5,8 +5,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/mail"
+	"net/netip"
 	"strconv"
+	"strings"
 	"unicode"
 	"weddingdb/internal/middleware"
 	"weddingdb/internal/models"
@@ -117,23 +118,27 @@ func (h *AuthHandler) Login(c fuego.ContextWithBody[LoginRequest]) (TokenRespons
 	if err := h.authService.CheckAuthRate(c.Context(), ip); err != nil {
 		return TokenResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
-	if err := h.authService.CheckLoginIPRate(c.Context(), ip); err != nil {
-		return TokenResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
-	}
 	// Bound the address before it becomes a Redis key: an unbounded body would
-	// let one failed attempt store a megabyte-sized key.
+	// let one failed attempt store a megabyte-sized key. Checked before the
+	// account reservation so the rejection does not hold a login slot.
 	if len([]rune(body.Email)) > services.MaxEmailLen {
 		return TokenResponse{}, fuego.BadRequestError{Title: "Invalid email or password"}
+	}
+	if err := h.authService.CheckLoginIPRate(c.Context(), ip); err != nil {
+		return TokenResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
 	if err := h.authService.CheckLoginAccountRate(c.Context(), body.Email, ip); err != nil {
 		return TokenResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
+	// The account check reserved a slot; only a wrong password keeps it, and
+	// only a wrong password counts against the IP.
 	result, err := h.authService.Login(c.Context(), body.Email, body.Password)
+	if errors.Is(err, services.ErrInvalidCredentials) {
+		h.authService.RecordLoginIPFailure(c.Context(), ip)
+		return TokenResponse{}, fuego.UnauthorizedError{Title: "Invalid email or password"}
+	}
+	h.authService.ReleaseLoginAccount(c.Context(), body.Email, ip)
 	if err != nil {
-		if errors.Is(err, services.ErrInvalidCredentials) {
-			h.authService.RecordLoginFailure(c.Context(), body.Email, ip)
-			return TokenResponse{}, fuego.UnauthorizedError{Title: "Invalid email or password"}
-		}
 		return TokenResponse{}, authError(err)
 	}
 	return TokenResponse{
@@ -150,6 +155,9 @@ func (h *AuthHandler) SelectWedding(c fuego.ContextWithBody[SelectWeddingRequest
 	body, err := c.Body()
 	if err != nil {
 		return SelectWeddingResponse{}, fuego.BadRequestError{Title: "Invalid request"}
+	}
+	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
+		return SelectWeddingResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
 	weddingID, err := middleware.DecodeWIDString(body.WeddingID)
 	if err != nil {
@@ -201,6 +209,10 @@ func (h *AuthHandler) Logout(c fuego.ContextWithBody[RefreshRequest]) (any, erro
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
+	// Public entry point taking an arbitrary refresh token: shares the per-IP auth burst.
+	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
+		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
+	}
 
 	// Extract access token from Authorization header for blacklisting
 	accessToken := middleware.ExtractBearer(c.Request())
@@ -222,6 +234,10 @@ func (h *AuthHandler) ChangePassword(c fuego.ContextWithBody[ChangePasswordReque
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
+	// Before the bcrypt work below: a forced change skips the current-password proof.
+	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
+		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
+	}
 	if err := validatePassword(body.Password); err != nil {
 		return nil, err
 	}
@@ -236,35 +252,41 @@ func (h *AuthHandler) ChangePassword(c fuego.ContextWithBody[ChangePasswordReque
 		return nil, fuego.InternalServerError{Title: "Failed to load user"}
 	}
 	// A forced change follows an admin reset, so the old password is not known.
+	// Skip the proof only for a session minted under the flag: a pre-reset
+	// session racing the reset sees the DB flag but not the fpc claim.
 	// The current-password proof shares the login lockout, so a held session
 	// cannot brute-force it.
-	if !admin.ForcePasswordChange {
+	fpcClaim, _ := ctx.Value(middleware.ForcePasswordChangeKey).(bool)
+	if !admin.ForcePasswordChange || !fpcClaim {
 		ip := clientIP(c.Request())
 		if err := h.authService.CheckLoginAccountRate(ctx, admin.Email, ip); err != nil {
 			return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(admin.Password), []byte(body.CurrentPassword)); err != nil {
-			h.authService.RecordLoginFailure(ctx, admin.Email, ip)
 			return nil, fuego.UnauthorizedError{Title: "Current password is incorrect"}
 		}
+		h.authService.ReleaseLoginAccount(ctx, admin.Email, ip)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(body.Password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, fuego.InternalServerError{Title: "Failed to hash password"}
 	}
+	verified := admin.Password
 	admin.Password = string(hash)
 	admin.ForcePasswordChange = false
-	if err := h.adminRepo.Update(ctx, admin); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fuego.NotFoundError{Title: "User not found"}
+	// Write only over the hash checked above, so a concurrent admin reset wins.
+	if err := h.adminRepo.UpdateIfPassword(ctx, admin, verified); err != nil {
+		if errors.Is(err, repository.ErrPasswordChanged) {
+			return nil, fuego.HTTPError{Status: http.StatusConflict, Title: "Password changed elsewhere; retry"}
 		}
 		return nil, fuego.InternalServerError{Title: "Failed to update password"}
 	}
-	// Revoke all existing sessions so compromised tokens are invalidated
-	// Password was already changed; log but don't fail the request.
-	// ponytail: best-effort revocation — password hash is already updated
+	// Revoke all existing sessions so compromised tokens are invalidated.
+	// The password is already changed; report a failed revoke so the user retries
+	// (with the new password as current) instead of trusting a live old session.
 	if err := h.authService.RevokeUserTokens(ctx, adminID); err != nil {
-		slog.Warn("revoke tokens after password change failed", "user", adminID, "err", err)
+		slog.ErrorContext(ctx, "revoke tokens after password change failed", "user", adminID, "err", err)
+		return nil, fuego.HTTPError{Status: http.StatusServiceUnavailable, Title: "Failed to revoke user sessions; retry"}
 	}
 	return map[string]any{"message": "Password updated"}, nil
 }
@@ -274,11 +296,12 @@ func (h *AuthHandler) Register(c fuego.ContextWithBody[RegisterRequest]) (any, e
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
+	body.Email = strings.ToLower(strings.TrimSpace(body.Email))
 	if body.Email == "" || body.Password == "" || body.Name == "" {
 		return nil, fuego.BadRequestError{Title: "Name, email, and password are required"}
 	}
-	// Validate email format
-	if _, err := mail.ParseAddress(body.Email); err != nil {
+	// Bare address only: a display-name form would be stored and never match at login.
+	if !services.ValidGuestEmail(body.Email) {
 		return nil, fuego.BadRequestError{Title: "Invalid email format"}
 	}
 	if err := validatePassword(body.Password); err != nil {
@@ -295,7 +318,7 @@ func (h *AuthHandler) Register(c fuego.ContextWithBody[RegisterRequest]) (any, e
 		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
 	existing, err := h.adminRepo.FindByEmail(ctx, body.Email)
-	if err != nil {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		slog.Warn("email lookup during registration failed", "err", err)
 	}
 	if existing != nil && existing.ID != uuid.Nil {
@@ -322,11 +345,16 @@ func (h *AuthHandler) Register(c fuego.ContextWithBody[RegisterRequest]) (any, e
 }
 
 // clientIP strips the port from RemoteAddr (already XFF-normalized by
-// ProxyAwareMiddleware when behind a trusted proxy).
+// ProxyAwareMiddleware when behind a trusted proxy) and returns the rate-limit
+// key. IPv6 collapses to its /64: one subscriber owns the whole /64, so per-/128
+// keys would let it rotate addresses past every login and IP limit.
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() && !addr.Is4In6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
 	}
 	return host
 }

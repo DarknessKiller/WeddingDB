@@ -4,12 +4,15 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   import { getInitials } from '#lib/utils/index.ts';
   import type { Guest, BanquetTable } from '#lib/types/index.ts';
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
+  import { tableHeadcount } from '#lib/utils/reservation.ts';
+  import { tableName } from '#lib/utils/tableName.ts';
   import { untrack, onMount } from 'svelte';
 
   let {
     guest,
     tables = [],
     guests = [],
+    wid = '',
     currentTableName = '—',
     saving = false,
     onSave,
@@ -18,11 +21,14 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     guest: Guest;
     tables?: BanquetTable[];
     guests?: Guest[];
+    wid?: string;
     currentTableName?: string;
     saving?: boolean;
     onSave: (tableId: string, seatNum: number) => void;
     onClose: () => void;
   } = $props();
+
+  const noTables = $derived(tables.length === 0);
 
   onMount(() => registerEscape(onClose));
   let tableId = $state(untrack(() => guest.tableId != null ? String(guest.tableId) : (tables.length ? String(tables[0].id) : '')));
@@ -42,7 +48,15 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     );
   });
 
+  // Headcount counts every pax on the table, seated or not: the server caps a
+  // table by total pax, so free seat numbers alone can still be over capacity.
+  const headcount = $derived(
+    tableHeadcount(guests.filter(g => g.id !== guest.id), tableId)
+  );
+  const hasRoom = $derived(!!tableId && headcount + guest.pax <= capacity);
+
   const available = $derived.by(() => {
+    if (!hasRoom) return [];
     const free: number[] = [];
     for (let s = 1; s <= capacity; s++) {
       if (!occupiedSeats.has(s)) free.push(s);
@@ -67,7 +81,8 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   });
 
   const rangeOk = $derived.by(() => {
-    if (seatNum < 1) return false;
+    if (!Number.isInteger(seatNum) || seatNum < 1) return false;
+    if (!hasRoom) return false;
     if (seatNum + guest.pax - 1 > capacity) return false;
     for (let k = 0; k < guest.pax; k++) {
       if (occupiedSeats.has(seatNum + k)) return false;
@@ -121,35 +136,47 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         </div>
       </div>
 
-      <div class="form-grid">
-        <div class="form-field">
-          <label for="move-table" class="form-label">New Table</label>
-          <select id="move-table" bind:value={tableId} onchange={() => { pickedTable = ''; }} class="form-input">
-            {#each tables as t}
-              <option value={String(t.id)}>{t.name}</option>
-            {/each}
-          </select>
+      {#if noTables}
+        <p class="text-sm text-gray-600">
+          No tables yet. <a href="/{wid}/tables" class="text-red font-semibold hover:underline">Create a table</a> first.
+        </p>
+      {:else}
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="move-table" class="form-label">New Table</label>
+            <select id="move-table" bind:value={tableId} onchange={() => { pickedTable = ''; }} class="form-input">
+              {#each tables as t}
+                <option value={String(t.id)}>{tableName(t.id, tables, 'Unnamed table')}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="move-seat" class="form-label">Starting Seat (1–{capacity})</label>
+            <input id="move-seat" type="number" min="1" max={capacity} step="1" bind:value={seatNum}
+              oninput={() => { pickedTable = tableId; }}
+              class="form-input {!rangeOk ? 'input-error' : ''}" />
+            {#if !hasRoom}
+              <p class="text-xs text-red mt-1">No room for {guest.pax} pax: table already holds {headcount} of {capacity}</p>
+            {:else if !Number.isInteger(seatNum) || seatNum < 1}
+              <p class="text-xs text-red mt-1">Enter a whole seat number from 1 to {capacity}</p>
+            {:else if !rangeOk}
+              <p class="text-xs text-red mt-1">No room for {guest.pax} pax starting at seat {seatNum}. Free seats: {freeCount}</p>
+            {:else}
+              <p class="text-xs text-gray-500 mt-1">{guest.pax > 1 ? `Party of ${guest.pax}: seats ${seatNum}–{seatNum + guest.pax - 1}` : `Seat ${seatNum}`} · {freeCount} free</p>
+            {/if}
+          </div>
         </div>
-        <div class="form-field">
-          <label for="move-seat" class="form-label">Starting Seat (1–{capacity})</label>
-          <input id="move-seat" type="number" min="1" max={capacity} bind:value={seatNum}
-            oninput={() => { pickedTable = tableId; }}
-            class="form-input {!rangeOk ? 'input-error' : ''}" />
-          {#if !rangeOk}
-            <p class="text-xs text-red mt-1">No room for {guest.pax} pax starting at seat {seatNum}. Free seats: {freeCount}</p>
-          {:else}
-            <p class="text-xs text-gray-500 mt-1">{guest.pax > 1 ? `Party of ${guest.pax}: seats ${seatNum}–${seatNum + guest.pax - 1}` : `Seat ${seatNum}`} · {freeCount} free</p>
-          {/if}
-        </div>
-      </div>
+      {/if}
     </div>
 
-    <div class="drawer-footer flex">
-      <button onclick={save} disabled={!rangeOk || saving}
-        class="w-full py-3 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
-        <ArrowUpDown class="w-4 h-4" /> Move to Table
-      </button>
-    </div>
+    {#if !noTables}
+      <div class="drawer-footer flex">
+        <button onclick={save} disabled={!rangeOk || saving}
+          class="w-full py-3 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
+          <ArrowUpDown class="w-4 h-4" /> Move to Table
+        </button>
+      </div>
+    {/if}
   </div>
 </div>
 

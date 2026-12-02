@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+
+	"weddingdb/internal/utils"
 )
 
 // GuestEvent represents a guest mutation event for SSE broadcasting.
@@ -22,6 +25,9 @@ type GuestEvent struct {
 	WeddingID string          `json:"weddingId"`
 	Guest     *GuestEventData `json:"guest,omitempty"`
 	Timestamp int64           `json:"timestamp"`
+	// Origin is the publishing replica's hub id. A replica skips its own Redis
+	// echo because it already delivered the event to its local clients.
+	Origin string `json:"origin,omitempty"`
 }
 
 // GuestEventData is the guest payload in an SSE event.
@@ -64,6 +70,10 @@ const sseLeaseDuration = 30 * time.Second
 // its local streams for the wedding so clients reconnect and refetch a snapshot
 // that includes an event this deployment could not deliver.
 const sseResyncType = "resync"
+
+// sseTablesType is a control event, not a guest mutation: the wedding's tables
+// or layout changed, so clients refetch both. It carries no guest payload.
+const sseTablesType = "tables"
 
 // KEYS[1] holds the wedding's leases (cap 100), KEYS[2] the user's (cap 20).
 // Returns 1 on success, 0 when the wedding is full, -1 when the user is.
@@ -125,6 +135,8 @@ type SSEHub struct {
 	// marker per wedding at a time, so a broken Redis cannot turn every failed
 	// event into another blocking publish.
 	resyncInFlight sync.Map
+	// id marks this replica's own events so its subscriber can skip the echo.
+	id string
 }
 
 // ssePublishQueue bounds the ordered publish queue. A full queue drops the
@@ -140,7 +152,7 @@ type publishRequest struct {
 // NewSSEHub creates a new SSEHub and starts the Redis subscriber.
 func NewSSEHub(rdb *redis.Client) *SSEHub {
 	ctx, cancel := context.WithCancel(context.Background())
-	hub := &SSEHub{clients: make(map[uuid.UUID]map[string]*SSEClient), redis: rdb, ctx: ctx, cancel: cancel, publish: make(chan publishRequest, ssePublishQueue), ready: make(chan struct{}), stopped: make(chan struct{})}
+	hub := &SSEHub{clients: make(map[uuid.UUID]map[string]*SSEClient), redis: rdb, ctx: ctx, cancel: cancel, publish: make(chan publishRequest, ssePublishQueue), ready: make(chan struct{}), stopped: make(chan struct{}), id: uuid.NewString()}
 	// Created here, not in the goroutine, so Shutdown reads it without a race.
 	// With no pattern yet it makes no network call; subscribeRedis subscribes.
 	hub.pubsub = rdb.PSubscribe(ctx)
@@ -177,24 +189,44 @@ func (h *SSEHub) subscribeRedis() {
 			if wid == uuid.Nil {
 				continue
 			}
-			if strings.HasPrefix(msg.Payload, `{"type":"`+sseResyncType+`"`) {
-				h.reconnectWedding(wid)
-				continue
-			}
-			h.mu.RLock()
-			clients := make([]*SSEClient, 0, len(h.clients[wid]))
-			for _, client := range h.clients[wid] {
-				clients = append(clients, client)
-			}
-			h.mu.RUnlock()
-			for _, client := range clients {
-				select {
-				case client.Chan <- []byte(msg.Payload):
-				default:
-					// A dropped event leaves the snapshot stale; force reconnect/resync instead.
-					client.doneOnce.Do(func() { close(client.Done) })
+			var meta struct{ Type, Origin string }
+			if err := json.Unmarshal([]byte(msg.Payload), &meta); err == nil {
+				// This replica delivered that event to its clients directly already.
+				// An empty origin means the publisher sent no replica id (a bare or
+				// hand-built hub), so it is not provably our echo.
+				if h.id != "" && meta.Origin == h.id {
+					continue
+				}
+				if meta.Type == sseResyncType {
+					h.reconnectWedding(wid)
+					continue
 				}
 			}
+			h.fanoutLocal(wid, []byte(msg.Payload))
+		}
+	}
+}
+
+// fanoutLocal delivers one payload to this replica's clients for a wedding. A
+// resync payload closes the streams instead, so clients refetch a snapshot.
+func (h *SSEHub) fanoutLocal(weddingID uuid.UUID, payload []byte) {
+	var meta struct{ Type string }
+	if json.Unmarshal(payload, &meta) == nil && meta.Type == sseResyncType {
+		h.reconnectWedding(weddingID)
+		return
+	}
+	h.mu.RLock()
+	clients := make([]*SSEClient, 0, len(h.clients[weddingID]))
+	for _, client := range h.clients[weddingID] {
+		clients = append(clients, client)
+	}
+	h.mu.RUnlock()
+	for _, client := range clients {
+		select {
+		case client.Chan <- payload:
+		default:
+			// A dropped event leaves the snapshot stale; force reconnect/resync instead.
+			client.doneOnce.Do(func() { close(client.Done) })
 		}
 	}
 }
@@ -216,6 +248,7 @@ func (h *SSEHub) Subscribe(ctx context.Context, weddingID, userID uuid.UUID) (*S
 	}
 	client.deadline = start.Add(sseLeaseDuration)
 	if !time.Now().Before(client.deadline) {
+		h.Unsubscribe(client) // release the leases the script just took
 		return nil, fmt.Errorf("SSE lease expired during acquisition")
 	}
 	h.mu.Lock()
@@ -311,6 +344,33 @@ func (h *SSEHub) publishQueued(req publishRequest) {
 	}
 }
 
+// publishTablesChanged tells every connected client that this wedding's tables
+// or layout changed. Same ordered queue and full-queue behaviour as publishGuest.
+// A nil hub publishes nothing.
+func (h *SSEHub) publishTablesChanged(weddingID uuid.UUID) {
+	if h == nil {
+		return
+	}
+
+	event := GuestEvent{
+		Type:      sseTablesType,
+		WeddingID: utils.EncodeUUID(weddingID),
+		Timestamp: time.Now().UnixMilli(),
+	}
+
+	select {
+	case h.publish <- publishRequest{weddingID: weddingID, event: event}:
+	case <-h.ctx.Done():
+	default:
+		// Queue is full: never block the committed write. Drop the event and
+		// force a reconnect/resync so clients do not keep a stale table list.
+		slog.Error("SSE: publish queue full; dropping tables event and forcing client resync",
+			"wedding", weddingID)
+		h.reconnectWedding(weddingID)
+		go h.broadcastResync(context.Background(), weddingID)
+	}
+}
+
 // Publish sends a guest event to Redis for cross-instance broadcasting.
 func (h *SSEHub) Publish(ctx context.Context, weddingID uuid.UUID, event GuestEvent) error {
 	select {
@@ -318,6 +378,7 @@ func (h *SSEHub) Publish(ctx context.Context, weddingID uuid.UUID, event GuestEv
 	default:
 		return fmt.Errorf("SSE hub not ready")
 	}
+	event.Origin = h.id
 	data, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("marshal guest event: %w", err)
@@ -326,11 +387,12 @@ func (h *SSEHub) Publish(ctx context.Context, weddingID uuid.UUID, event GuestEv
 	if err != nil {
 		return err
 	}
-	// Our own pattern subscriber counts as a receiver. Zero means it is down or
-	// reconnecting, and go-redis drops what was published in the gap, so local
-	// clients reconnect and refetch instead of missing events silently.
+	// Deliver locally ourselves: a down or reconnecting subscriber here would
+	// otherwise drop this event for this replica's clients until they resync.
+	// The subscriber skips the echo of this publish by its origin marker.
+	h.fanoutLocal(weddingID, data)
 	if receivers == 0 {
-		h.reconnectWedding(weddingID)
+		log.Printf("SSE: no subscriber received event %s for wedding %s; local clients were delivered directly", event.Type, weddingID)
 	}
 	return nil
 }

@@ -36,20 +36,16 @@ func (h *WeddingHandler) List(c fuego.ContextNoBody) (any, error) {
 	if role == "admin" {
 		return h.weddingService.List(ctx)
 	}
-	// user: only return their own wedding from JWT
-	wid := WeddingIDFromContext(ctx)
-	if wid == nil {
+	// user: every wedding they hold a grant for, as Login returns
+	weddings, err := h.adminRepo.GetUserWeddings(ctx, AdminIDFromContext(ctx))
+	if err != nil {
+		slog.ErrorContext(ctx, "load user weddings failed", "user", AdminIDFromContext(ctx), "err", err)
+		return nil, fuego.InternalServerError{Title: "Failed to load weddings"}
+	}
+	if weddings == nil {
 		return []models.WeddingEvent{}, nil
 	}
-	w, err := h.weddingService.Get(ctx, *wid)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, fuego.NotFoundError{Title: "Wedding not found"}
-	}
-	if err != nil {
-		slog.ErrorContext(ctx, "load wedding failed", "wedding", *wid, "err", err)
-		return nil, fuego.InternalServerError{Title: "Failed to load wedding"}
-	}
-	return []models.WeddingEvent{*w}, nil
+	return weddings, nil
 }
 
 func (h *WeddingHandler) Get(c fuego.ContextNoBody) (any, error) {
@@ -74,7 +70,7 @@ func (h *WeddingHandler) Get(c fuego.ContextNoBody) (any, error) {
 func (h *WeddingHandler) Create(c fuego.ContextWithBody[WeddingRequest]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	body, err := c.Body()
 	if err != nil {
@@ -220,12 +216,20 @@ func (h *WeddingHandler) UpdateKioskSettings(c fuego.ContextWithBody[KioskSettin
 		fields["kiosk_description"] = w.KioskDescription
 	}
 	if body.KioskLogoUrl != nil {
-		w.KioskLogoUrl = sanitizeURL(*body.KioskLogoUrl)
-		fields["kiosk_logo_url"] = w.KioskLogoUrl
+		u := sanitizeURL(*body.KioskLogoUrl)
+		if u == "" && strings.TrimSpace(*body.KioskLogoUrl) != "" {
+			return nil, fuego.BadRequestError{Title: "kioskLogoUrl must be an http(s) or relative URL without quotes, parentheses, braces or semicolons"}
+		}
+		w.KioskLogoUrl = u
+		fields["kiosk_logo_url"] = u
 	}
 	if body.KioskBackgroundUrl != nil {
-		w.KioskBackgroundUrl = sanitizeURL(*body.KioskBackgroundUrl)
-		fields["kiosk_background_url"] = w.KioskBackgroundUrl
+		u := sanitizeURL(*body.KioskBackgroundUrl)
+		if u == "" && strings.TrimSpace(*body.KioskBackgroundUrl) != "" {
+			return nil, fuego.BadRequestError{Title: "kioskBackgroundUrl must be an http(s) or relative URL without quotes, parentheses, braces or semicolons"}
+		}
+		w.KioskBackgroundUrl = u
+		fields["kiosk_background_url"] = u
 	}
 	if body.KioskBackgroundBlur != nil {
 		w.KioskBackgroundBlur = max(0, min(20, *body.KioskBackgroundBlur))
@@ -304,7 +308,7 @@ func weddingUpdateError(err error) error {
 func (h *WeddingHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 	ctx := c.Context()
 	if err := requireAdmin(ctx); err != nil {
-		return nil, fuego.UnauthorizedError{Title: err.Error()}
+		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
 	id, err := DecodeID(c.PathParam("id"))
 	if err != nil {
@@ -334,8 +338,9 @@ func sanitizeURL(s string) string {
 	if !allowed {
 		return ""
 	}
-	// Block values containing CSS-breaking characters
-	if strings.ContainsAny(s, ")\"';}{") {
+	// Block values containing CSS-breaking characters. A backslash is included
+	// because URL parsing reads it as "/", so /\evil.example/x resolves off-site.
+	if strings.ContainsAny(s, ")\"';}{\\") {
 		return ""
 	}
 	return s

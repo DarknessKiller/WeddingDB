@@ -57,3 +57,12 @@ func TestProxyAware_UntrustedPeerIgnoresXFF(t *testing.T) {
 		t.Fatalf("untrusted peer must not rewrite RemoteAddr, got %q", got)
 	}
 }
+
+// Compose default: a client on a private LAN (iPhone hotspot 172.20.10.x)
+// is not a trusted hop, so its forged XFF entry must not become the client IP.
+func TestProxyAware_ComposeDefaultKeepsPrivateLANClient(t *testing.T) {
+	got := serveWithXFF(t, "127.0.0.1/32,172.30.255.1/32", "172.30.255.1:5555", "9.9.9.9, 172.20.10.3")
+	if got != "172.20.10.3:" {
+		t.Fatalf("want real LAN client 172.20.10.3:, got %q", got)
+	}
+}

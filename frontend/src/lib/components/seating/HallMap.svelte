@@ -1,13 +1,16 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
-  import { beforeNavigate, goto } from '$app/navigation';
+  import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
   import BanquetTableComponent from './BanquetTable.svelte';
   import HallElementNode from './HallElementNode.svelte';
   import EditToolbar from './EditToolbar.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
   import type { BanquetTable as BanquetTableType, HallElement, Guest } from '#lib/types/index.ts';
-  import { reorderElements, clampElementSize } from '#lib/utils/layout.ts';
-  import { highestOccupiedSeat } from '#lib/utils/seat.ts';
+  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements, shouldBlockHallNavigation } from '#lib/utils/layout.ts';
+  import { getLayout } from '#lib/api/layout.ts';
+  import { weddingId } from '#lib/stores/weddingId.ts';
+  import { get } from 'svelte/store';
+  import { capacityFloor } from '#lib/utils/seat.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
   import { addToast } from '#lib/stores/index.ts';
   import ZoomIn from 'lucide-svelte/icons/zoom-in';
@@ -42,7 +45,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     legendPosition?: 'bottom-left' | 'top-left';
     onTableClick?: (id: string) => void;
     onSeatClick?: (tableId: string, seatNum: number, guest: Guest | null) => void;
-    onSaveLayout?: (tables: BanquetTableType[], elements: HallElement[], hallWidth: number, hallHeight: number) => Promise<void>;
+    onSaveLayout?: (tables: BanquetTableType[], elements: HallElement[], hallWidth: number, hallHeight: number, knownElementIds: string[] | undefined) => Promise<void>;
     onCancelEdit?: () => void;
   } = $props();
 
@@ -174,10 +177,8 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   beforeNavigate((nav) => {
-    if (nav.shallow && nav.type === 'goto') return;
-    if (!dirty || skipGuard) return;
     const href = nav.to?.url.href;
-    if (!href) return;
+    if (!shouldBlockHallNavigation(nav, dirty, skipGuard) || !href) return;
     nav.cancel();
     pendingAction = () => {
       skipGuard = true;
@@ -188,6 +189,12 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
       }
     };
     discardOpen = true;
+  });
+
+  // A same-route goto (e.g. closing edit mode) keeps this component mounted, so
+  // the skip flag must be cleared or every later navigation skips the guard.
+  afterNavigate(() => {
+    skipGuard = false;
   });
 
   $effect(() => {
@@ -246,9 +253,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   });
 
   // Capacity floor mirrors the server rule: the highest occupied seat end
-  // (MAX(seat_num + pax - 1)), not the summed pax. Guests without a seat are ignored.
+  // (MAX(seat_num + pax - 1)) or the table headcount, whichever is larger.
   const selectedSeatedPax = $derived(
-    selectedId && isTableSelected ? highestOccupiedSeat(tableGuestsRaw[String(selectedId)] ?? []) : 0
+    selectedId && isTableSelected ? capacityFloor(tableGuestsRaw[String(selectedId)] ?? []) : 0
   );
 
   // Reload/close: beforeNavigate only sees in-app navigation.
@@ -784,7 +791,32 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   async function handleSave() {
-    await onSaveLayout?.(editTables, editElements, editHallWidth, editHallHeight);
+    let elements = editElements;
+    let width = editHallWidth;
+    let height = editHallHeight;
+    let tables = baseline ? changedTables(editTables, baseline.tables) : editTables;
+    if (baseline) {
+      try {
+        const remote = await getLayout(get(weddingId));
+        elements = rebaseElements(editElements, baseline.elements, remote.elements);
+        tables = rebaseTables(tables, baseline.tables, remote.tables);
+        // Hall size the editor left alone keeps another device's resize.
+        if (width === baseline.hallWidth) width = remote.hallWidth;
+        if (height === baseline.hallHeight) height = remote.hallHeight;
+      } catch {
+        // The PATCH replaces the whole element set, so saving an unreconciled
+        // snapshot would delete what another device added meanwhile.
+        addToast('Could not check for newer layout changes; save cancelled. Retry.', 'error');
+        return;
+      }
+    }
+    // The baseline is the layout the editor opened, so an element another device
+    // adds meanwhile stays unknown to the server's full replace. No baseline
+    // means the client knew nothing: omit the field to keep the full replace.
+    const knownElementIds = baseline
+      ? baseline.elements.map((e) => e.id).filter((id) => !id.startsWith('new-'))
+      : undefined;
+    await onSaveLayout?.(tables, elements, width, height, knownElementIds);
   }
 
   function handleCancel() {

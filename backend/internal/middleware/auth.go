@@ -19,6 +19,8 @@ const (
 	AdminIDKey   contextKey = "adminId"
 	WeddingIDKey contextKey = "weddingId"
 	RoleKey      contextKey = "role"
+	// ForcePasswordChangeKey holds the token's fpc claim, not the DB flag.
+	ForcePasswordChangeKey contextKey = "fpc"
 )
 
 func AuthMiddleware(authService *services.AuthService) func(http.Handler) http.Handler {
@@ -49,6 +51,7 @@ func AuthMiddleware(authService *services.AuthService) func(http.Handler) http.H
 			ctx := context.WithValue(r.Context(), AdminIDKey, claims.AdminID)
 			ctx = context.WithValue(ctx, WeddingIDKey, claims.WeddingID)
 			ctx = context.WithValue(ctx, RoleKey, claims.Role)
+			ctx = context.WithValue(ctx, ForcePasswordChangeKey, claims.ForcePasswordChange)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

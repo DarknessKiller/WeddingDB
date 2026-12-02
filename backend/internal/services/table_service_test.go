@@ -115,4 +115,21 @@ func TestTableDelete_PublishesUnassignedGuests(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for unassign SSE event")
 	}
+
+	// Then the tables control event, so other devices refetch the table list.
+	select {
+	case raw := <-client.Chan:
+		var ev GuestEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("parse event: %v", err)
+		}
+		if ev.Type != sseTablesType {
+			t.Fatalf("event type = %q, want %q", ev.Type, sseTablesType)
+		}
+		if ev.Guest != nil {
+			t.Fatalf("tables event must carry no guest payload, got %+v", ev.Guest)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tables SSE event")
+	}
 }

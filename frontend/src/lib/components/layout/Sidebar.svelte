@@ -6,6 +6,7 @@ import Users from 'lucide-svelte/icons/users';
 import MapPin from 'lucide-svelte/icons/map-pin';
 import Search from 'lucide-svelte/icons/search';
 import Calendar from 'lucide-svelte/icons/calendar';
+import CalendarPlus from 'lucide-svelte/icons/calendar-plus';
 import Settings from 'lucide-svelte/icons/settings';
 import Utensils from 'lucide-svelte/icons/utensils';
 import Shield from 'lucide-svelte/icons/shield';
@@ -28,6 +29,7 @@ import FileDown from 'lucide-svelte/icons/file-down';
     {
       label: 'Operations',
       items: [
+        { href: `/${wid}/reservation`, label: 'New Reservation', icon: CalendarPlus },
         { href: `/${wid}/seating`, label: 'Seating Map', icon: MapPin },
         { href: `/${wid}/search`, label: 'Check In', icon: Search },
         { href: `/${wid}/reports`, label: 'Reports', icon: FileDown },

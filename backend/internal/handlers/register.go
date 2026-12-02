@@ -101,7 +101,7 @@ func RegisterRoutes(
 	fuego.Delete(api, "/weddings/{id}", weddingHandler.Delete)
 
 	// File upload
-	fuego.Post(api, "/upload", uploadHandler.Upload)
+	fuego.Post(api, "/upload", uploadHandler.Upload, fuego.OptionMiddleware(UploadRateMiddleware(authService)))
 
 	// ── Auth + Wedding scope ──
 	scoped := fuego.Group(api, "/weddings/{wid}")

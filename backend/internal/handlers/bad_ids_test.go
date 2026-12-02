@@ -20,7 +20,7 @@ import (
 
 const adminUsersDDL = `CREATE TABLE admin_users (
 	id TEXT PRIMARY KEY, email TEXT, password TEXT, name TEXT, role TEXT,
-	force_password_change INTEGER, created_at DATETIME, updated_at DATETIME)`
+	force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`
 
 const userWeddingsDDL = `CREATE TABLE user_weddings (
 	id TEXT PRIMARY KEY, user_id TEXT, wedding_id TEXT, created_at DATETIME)`
@@ -80,7 +80,9 @@ func TestAssignWeddings_DuplicateWeddingIDGrantedOnce(t *testing.T) {
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
 	fuego.Put(s, "/api/users/{id}/weddings", h.AssignWeddings)
 
-	wid := utils.EncodeUUID(uuid.New())
+	widUUID := uuid.New()
+	wid := utils.EncodeUUID(widUUID)
+	testutil.NoErr(t, db.Create(&models.WeddingEvent{ID: widUUID, Name: "W"}).Error)
 	req := httptest.NewRequest(http.MethodPut, "/api/users/"+utils.EncodeUUID(uid)+"/weddings",
 		strings.NewReader(`{"weddings":["`+wid+`","`+wid+`"]}`))
 	req.Header.Set("Content-Type", "application/json")

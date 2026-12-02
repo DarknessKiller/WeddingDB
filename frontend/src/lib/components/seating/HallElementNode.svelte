@@ -58,7 +58,7 @@
       stroke: element.strokeColor || d.stroke,
       strokeW: d.strokeW,
       textFill: element.textColor || d.textFill,
-      fillOpacity: element.opacity > 0 ? element.opacity : 1,
+      fillOpacity: Number.isFinite(element.opacity) && element.opacity >= 0 && element.opacity <= 1 ? element.opacity : 1,
       label: element.name || d.defaultLabel,
     };
   });

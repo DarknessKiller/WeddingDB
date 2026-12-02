@@ -28,7 +28,7 @@ func bulkImportPost(t *testing.T, s *fuego.Server, wid uuid.UUID, body string) *
 // Client seat/pax errors in a bulk import are 400, not 500: the fix must route
 // BulkCreate sentinels through the same mapping Create uses.
 func TestBulkImport_ClientSeatErrorsAre400(t *testing.T) {
-	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL)
+	db := newSQLite(t, guestRecordsDDL, banquetTablesDDL, guestTombstonesDDL)
 	svc := services.NewGuestService(repository.NewGuestRepo(db), nil, db)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
 	fuego.Post(s, "/api/weddings/{wid}/guests/import", NewGuestHandler(svc).BulkImport)

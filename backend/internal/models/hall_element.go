@@ -33,10 +33,12 @@ type HallElement struct {
 	Color       string    `gorm:"size:20" json:"color"`
 	TextColor   string    `gorm:"size:20" json:"textColor"`
 	StrokeColor string    `gorm:"size:20" json:"strokeColor"`
-	Opacity     float64   `gorm:"not null;default:1" json:"opacity"`
-	ZIndex      int       `gorm:"not null;default:0" json:"zIndex"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	// No column default: GORM omits a zero value on Create, so a default:1
+	// would turn a stored opacity 0 back into 1 on the next layout save.
+	Opacity   float64   `gorm:"not null" json:"opacity"`
+	ZIndex    int       `gorm:"not null;default:0" json:"zIndex"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 func (e HallElement) MarshalJSON() ([]byte, error) {

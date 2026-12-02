@@ -1,11 +1,14 @@
 <script lang="ts">
   let { password = '' } = $props();
 
+  // Mirrors handlers.validatePassword: any byte outside ! to ~ is rejected, and
+  // a space counts as no symbol at all (unicode.IsPunct/IsSymbol on the server).
   const rules = [
     { label: '8+ characters', test: (p: string) => p.length >= 8 },
+    { label: 'ASCII only, no spaces', test: (p: string) => /^[!-~]*$/.test(p) },
     { label: 'One letter', test: (p: string) => /[a-zA-Z]/.test(p) },
     { label: 'One number', test: (p: string) => /\d/.test(p) },
-    { label: 'One symbol', test: (p: string) => /[^a-zA-Z0-9]/.test(p) },
+    { label: 'One symbol', test: (p: string) => /[^a-zA-Z0-9\s]/.test(p) },
   ];
 
   let passed = $derived(rules.filter(r => r.test(password)).length);

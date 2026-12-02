@@ -8,7 +8,8 @@ export const drawerStartEditing = writable(false);
 export const drawerCreateMode = writable(false);
 
 // Wedding table list, loaded once by the layout for the drawer and pages.
-export const weddingTables = writable<{ wid: string; tables: BanquetTable[] }>({ wid: '', tables: [] });
+// `failed` marks a list that never loaded, so an empty list is not read as "no tables".
+export const weddingTables = writable<{ wid: string; tables: BanquetTable[]; failed?: boolean }>({ wid: '', tables: [] });
 
 // Toast notifications
 export interface Toast {
@@ -23,7 +24,7 @@ export function addToast(message: string, type: Toast['type'] = 'info') {
   toasts.update(t => [...t, { id, message, type }]);
   setTimeout(() => {
     toasts.update(t => t.filter(toast => toast.id !== id));
-  }, 3500);
+  }, type === 'error' ? 8000 : 3500);
 }
 
 // Sidebar state

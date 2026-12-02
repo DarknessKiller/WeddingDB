@@ -6,7 +6,7 @@ import EyeOff from 'lucide-svelte/icons/eye-off';
 import UserPlus from 'lucide-svelte/icons/user-plus';
 import Mail from 'lucide-svelte/icons/mail';
   import PasswordRequirements from '#lib/components/ui/PasswordRequirements.svelte';
-  import { LIMITS, PASSWORD_PATTERN } from '#lib/utils/limits.ts';
+  import { LIMITS, PASSWORD_PATTERN, isValidPassword } from '#lib/utils/limits.ts';
 
   let name = $state('');
   let email = $state('');
@@ -20,7 +20,7 @@ import Mail from 'lucide-svelte/icons/mail';
   let canSubmit = $derived(
     name.length > 0 &&
     email.length > 0 &&
-    password.length >= 8 &&
+    isValidPassword(password) &&
     password === confirmPassword &&
     /[a-zA-Z]/.test(password) &&
     /\d/.test(password) &&
@@ -73,7 +73,7 @@ import Mail from 'lucide-svelte/icons/mail';
 
       <div class="form-field">
         <label for="email" class="form-label">Email</label>
-        <input id="email" type="email" bind:value={email} required maxlength={LIMITS.email} class="form-input" placeholder="you@example.com" />
+        <input id="email" type="email" bind:value={email} required maxlength={LIMITS.email} autocomplete="username" class="form-input" placeholder="you@example.com" />
       </div>
 
       <div class="form-field">
@@ -86,6 +86,7 @@ import Mail from 'lucide-svelte/icons/mail';
             required
             minlength="8"
             maxlength={LIMITS.password}
+            autocomplete="new-password"
             pattern={PASSWORD_PATTERN}
             class="form-input password-input"
             placeholder="Min 8 characters"
@@ -106,6 +107,7 @@ import Mail from 'lucide-svelte/icons/mail';
           required
           minlength="8"
           maxlength={LIMITS.password}
+          autocomplete="new-password"
           pattern={PASSWORD_PATTERN}
           class="form-input"
           class:input-error={passwordMismatch}
