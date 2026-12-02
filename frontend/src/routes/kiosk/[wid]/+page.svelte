@@ -31,15 +31,43 @@ import X from 'lucide-svelte/icons/x';
   let layoutLoading = $state(true);
   let layoutError = $state(false);
   let layoutLoaded = $state(false);
+  // Latest layout load: an aborted or replaced one must not report an error or
+  // clear the loading state of the load that took its place.
+  let layoutRequest = 0;
+  // A poll must not replace a layout fetch still running: the 15s poll equals
+  // the fetch timeout, so on a slow link the layout would never settle.
+  let layoutInFlight = false;
+  // A load skipped because one was in flight: rerun once the current one settles,
+  // so a guest pick that needs the layout is not dropped.
+  let layoutStale = false;
   async function loadLayout() {
+    if (layoutInFlight) {
+      layoutStale = true;
+      return; // skip while a fetch is still in flight
+    }
+    layoutInFlight = true;
+    const req = ++layoutRequest;
+    const signal = pageAbort.signal;
     // Polls must not flip the loaded layout back to loading.
     if (!layoutLoaded) layoutLoading = true;
     try {
-      const l = await getPublicLayout(page.params.wid ?? '', { signal: pageAbort.signal });
+      const l = await getPublicLayout(page.params.wid ?? '', { signal });
+      if (signal.aborted || req !== layoutRequest) return;
       tables = l.tables; elements = l.elements; hallWidth = l.hallWidth; hallHeight = l.hallHeight;
       layoutLoaded = true; layoutError = false;
-    } catch { layoutError = true; }
-    finally { layoutLoading = false; }
+    } catch {
+      if (signal.aborted || req !== layoutRequest) return;
+      layoutError = true;
+    }
+    finally {
+      if (req === layoutRequest) layoutInFlight = false;
+      if (!signal.aborted && req === layoutRequest) layoutLoading = false;
+      // Not after onDestroy aborted the page: that would fetch post-unmount.
+      if (req === layoutRequest && layoutStale && !signal.aborted) {
+        layoutStale = false;
+        loadLayout();
+      }
+    }
   }
   function retry() {
     guestsError = false; layoutError = false; // show the loading state instead of a dead-looking error
@@ -48,7 +76,9 @@ import X from 'lucide-svelte/icons/x';
     pageAbort.abort();
     pageAbort = new AbortController();
     guestsRequest++; // retire the in-flight load's finally block
+    layoutRequest++; // retire the in-flight layout load's finally block
     guestsInFlight = false;
+    layoutInFlight = false;
     loadGuests(pageAbort.signal); loadLayout(); loadKioskConfig();
   }
   let query = $state('');
@@ -105,7 +135,7 @@ import X from 'lucide-svelte/icons/x';
         removeKioskCache(wid);
         return;
       }
-      showingCachedGuests = guestsLoaded;
+      showingCachedGuests = guestsLoaded || showingCachedGuests;
       // Only a network failure may fall back to cache. A 403 (rights removed),
       // 404 or 410 is a server refusal, not offline: showing cached names would
       // keep rendering a wedding the server just denied.
@@ -142,9 +172,20 @@ import X from 'lucide-svelte/icons/x';
   // without a reload.
   async function loadKioskConfig() {
     const wid = page.params.wid ?? '';
-    const data = await fetch(`/api/public/weddings/${wid}/kiosk`, { signal: withTimeout(15_000, pageAbort.signal) })
-      .then(r => r.ok ? r.json() : null)
+    const res = await fetch(`/api/public/weddings/${wid}/kiosk`, { signal: withTimeout(15_000, pageAbort.signal) })
       .catch(() => null);
+    // A refusal clears the guest list, so drop this wedding's branding too.
+    if (res && [403, 404, 410].includes(res.status)) {
+      kioskDescription = DEFAULT_DESCRIPTION;
+      kioskLogoUrl = '';
+      kioskBackgroundUrl = '';
+      weddingName = '';
+      weddingDate = '';
+      venueName = '';
+      venueAddress = '';
+      return;
+    }
+    const data = res?.ok ? await res.json().catch(() => null) : null;
     if (!data) return;
     // Apply the server value even when it's an empty string — only
     // undefined (field absent) means "keep the default".
@@ -178,7 +219,8 @@ import X from 'lucide-svelte/icons/x';
   }
 
   // Kiosk customization
-  let kioskDescription = $state('Enter your name to find your table and seat');
+  const DEFAULT_DESCRIPTION = 'Enter your name to find your table and seat';
+  let kioskDescription = $state(DEFAULT_DESCRIPTION);
   let kioskLogoUrl = $state('');
   let kioskBackgroundUrl = $state('');
   let kioskBackgroundSize = $state('cover');

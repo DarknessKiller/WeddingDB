@@ -44,7 +44,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   let createPasswordMismatch = $derived(formConfirmPassword.length > 0 && formPassword !== formConfirmPassword);
   let canCreate = $derived(
-    formName.length > 0 &&
+    formName.trim().length > 0 &&
     formEmail.length > 0 &&
     guestEmailSchema.safeParse(formEmail).success &&
     isValidPassword(formPassword) &&
@@ -68,12 +68,12 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   $effect(() => {
     if (!showCreate) return;
-    return registerEscape(() => showCreate = false);
+    return registerEscape(() => { if (!saving) showCreate = false; });
   });
 
   $effect(() => {
     if (!assignTarget) return;
-    return registerEscape(() => assignTarget = null);
+    return registerEscape(() => { if (!assignSaving) assignTarget = null; });
   });
 
   // Reset password modal
@@ -84,7 +84,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   $effect(() => {
     if (!resetTarget) return;
-    return registerEscape(() => resetTarget = null);
+    return registerEscape(() => { if (!resetSaving) resetTarget = null; });
   });
 
   let resetPasswordMismatch = $derived(resetConfirmPassword.length > 0 && resetPassword_ !== resetConfirmPassword);
@@ -100,18 +100,24 @@ import LogOut from 'lucide-svelte/icons/log-out';
     await loadData();
   });
 
+  // Latest reload: an older response must not overwrite a newer list (a user
+  // just created would vanish) or clear the newer reload's loading flag.
+  let loadReq = 0;
   async function loadData() {
+    const req = ++loadReq;
     loading = true;
     try {
       const [a, w] = await Promise.all([listUsers(), listWeddings()]);
+      if (req !== loadReq) return;
       admins = a;
       weddings = w;
       loadError = '';
     } catch (e: any) {
+      if (req !== loadReq) return;
       loadError = e.message ?? 'Failed to load data';
       addToast(loadError, 'error');
     } finally {
-      loading = false;
+      if (req === loadReq) loading = false;
     }
   }
 
@@ -123,7 +129,8 @@ import LogOut from 'lucide-svelte/icons/log-out';
       addToast('User created', 'success');
       showCreate = false;
       formName = ''; formEmail = ''; formPassword = ''; formConfirmPassword = ''; formRole = 'user';
-      await loadData();
+      // Not awaited: a reopened Add User modal must not wait on the reload.
+      loadData();
     } catch (e: any) {
       addToast(e.message ?? 'Failed to create user', 'error');
     } finally {
@@ -203,12 +210,13 @@ import LogOut from 'lucide-svelte/icons/log-out';
   }
 
   async function handleAssign() {
-    if (!assignTarget || !canSaveAssign) return;
+    const target = assignTarget;
+    if (!target || !canSaveAssign) return;
     assignSaving = true;
     try {
-      await assignWeddings(assignTarget.id, assignWeddingIds);
+      await assignWeddings(target.id, assignWeddingIds);
       addToast('Weddings updated', 'success');
-      assignTarget = null;
+      if (assignTarget === target) assignTarget = null;
     } catch (e: any) {
       addToast(e.message ?? 'Failed to assign weddings', 'error');
     } finally {
@@ -223,11 +231,12 @@ import LogOut from 'lucide-svelte/icons/log-out';
   }
 
   async function handleReset() {
-    if (!resetTarget || !canReset) return;
+    const target = resetTarget;
+    if (!target || !canReset) return;
     resetSaving = true;
     try {
-      await resetPassword(resetTarget.id, resetPassword_);
-      addToast(`Password updated for ${resetTarget.name}`, 'success');
+      await resetPassword(target.id, resetPassword_);
+      addToast(`Password updated for ${target.name}`, 'success');
       resetTarget = null;
     } catch (e: any) {
       addToast(e.message ?? 'Failed to reset password', 'error');
@@ -389,11 +398,11 @@ import LogOut from 'lucide-svelte/icons/log-out';
 <!-- Create User Modal -->
 {#if showCreate}
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
-    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => showCreate = false} role="presentation"></div>
+    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => { if (!saving) showCreate = false; }} role="presentation"></div>
     <div use:trapFocus role="dialog" aria-modal="true" aria-label="Add user" tabindex="-1" class="relative bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
       <div class="flex items-center justify-between p-5 border-b border-gray-100">
         <h3 class="font-bold text-gray-900">Add User</h3>
-        <button onclick={() => showCreate = false} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors">
+        <button onclick={() => showCreate = false} disabled={saving} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors disabled:opacity-50">
           <X class="w-4 h-4 text-gray-500" />
         </button>
       </div>
@@ -433,7 +442,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
           class="flex-1 py-2.5 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors disabled:opacity-50">
           {saving ? 'Creating...' : 'Create User'}
         </button>
-        <button onclick={() => showCreate = false} class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors">
+        <button onclick={() => showCreate = false} disabled={saving} class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50">
           Cancel
         </button>
       </div>
@@ -444,11 +453,11 @@ import LogOut from 'lucide-svelte/icons/log-out';
 <!-- Assign Weddings Modal -->
 {#if assignTarget}
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
-    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => assignTarget = null} role="presentation"></div>
+    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => { if (!assignSaving) assignTarget = null; }} role="presentation"></div>
     <div use:trapFocus role="dialog" aria-modal="true" aria-label="Assign weddings" tabindex="-1" class="relative bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden">
       <div class="flex items-center justify-between p-5 border-b border-gray-100">
         <h3 class="font-bold text-gray-900">Assign Weddings</h3>
-        <button onclick={() => assignTarget = null} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors">
+        <button onclick={() => assignTarget = null} disabled={assignSaving} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors disabled:opacity-50">
           <X class="w-4 h-4 text-gray-500" />
         </button>
       </div>
@@ -482,7 +491,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
           class="flex-1 py-2.5 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors disabled:opacity-50">
           {assignSaving ? 'Saving...' : 'Save'}
         </button>
-        <button onclick={() => assignTarget = null} class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors">
+        <button onclick={() => assignTarget = null} disabled={assignSaving} class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50">
           Cancel
         </button>
       </div>
@@ -493,11 +502,11 @@ import LogOut from 'lucide-svelte/icons/log-out';
 <!-- Reset Password Modal -->
 {#if resetTarget}
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
-    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => resetTarget = null} role="presentation"></div>
+    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => { if (!resetSaving) resetTarget = null; }} role="presentation"></div>
     <div use:trapFocus role="dialog" aria-modal="true" aria-label="Reset password" tabindex="-1" class="relative bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
       <div class="flex items-center justify-between p-5 border-b border-gray-100">
         <h3 class="font-bold text-gray-900">Reset Password</h3>
-        <button onclick={() => resetTarget = null} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors">
+        <button onclick={() => resetTarget = null} disabled={resetSaving} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors disabled:opacity-50">
           <X class="w-4 h-4 text-gray-500" />
         </button>
       </div>
@@ -525,7 +534,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
           class="flex-1 py-2.5 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors disabled:opacity-50">
           {resetSaving ? 'Updating...' : 'Update Password'}
         </button>
-        <button onclick={() => resetTarget = null} class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors">
+        <button onclick={() => resetTarget = null} disabled={resetSaving} class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50">
           Cancel
         </button>
       </div>

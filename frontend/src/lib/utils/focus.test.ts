@@ -9,8 +9,8 @@ vi.stubGlobal('window', {
 	removeEventListener: (_t: string, fn: (e: KeyboardEvent) => void) => void listeners.delete(fn)
 });
 
-function pressEscape() {
-	const e = { key: 'Escape', stopImmediatePropagation: vi.fn() } as unknown as KeyboardEvent;
+function pressEscape(extra: { isComposing?: boolean; keyCode?: number } = {}) {
+	const e = { key: 'Escape', stopImmediatePropagation: vi.fn(), ...extra } as unknown as KeyboardEvent;
 	for (const fn of [...listeners]) fn(e);
 	return e;
 }
@@ -34,6 +34,19 @@ describe('registerEscape', () => {
 
 		releaseUnder();
 		expect(listeners.size).toBe(0);
+	});
+
+	it('ignores Escape that cancels an IME composition', () => {
+		const handler = vi.fn();
+		const release = registerEscape(handler);
+
+		pressEscape({ isComposing: true });
+		pressEscape({ keyCode: 229 });
+		expect(handler).not.toHaveBeenCalled();
+
+		pressEscape();
+		expect(handler).toHaveBeenCalledTimes(1);
+		release();
 	});
 
 	it('swallows the key so page-level Escape handlers stay quiet', () => {

@@ -130,6 +130,31 @@ describe('lost response retry', () => {
 		expect(JSON.parse(store.get('offline_queue_w1')!)[0].guestId).toBe(sent.id);
 	});
 
+	it.each([
+		['create', (m: typeof import('./guests')) => m.createGuest('w1', { name: 'A', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [] })],
+		['update', (m: typeof import('./guests')) => m.updateGuest('w1', 'g1', { name: 'B' })],
+		['delete', (m: typeof import('./guests')) => m.deleteGuest('w1', 'g1')],
+		['checkin', (m: typeof import('./guests')) => m.checkInGuest('w1', 'g1')],
+		['checkout', (m: typeof import('./guests')) => m.checkOutGuest('w1', 'g1')],
+		// Seat writes replay as an 'update' mutation.
+		['update', (m: typeof import('./guests')) => m.assignSeat('w1', 'g1', 't1', 1)],
+		['update', (m: typeof import('./guests')) => m.unassignSeat('w1', 'g1')]
+	])('%s carries the queued replay id on the online write', async (op, call) => {
+		vi.stubGlobal('navigator', { onLine: true });
+		const mod = await import('./guests');
+		const { apiFetch } = await import('#lib/api/client.ts');
+		vi.mocked(apiFetch).mockRejectedValue(new TypeError('Failed to fetch'));
+
+		await call(mod);
+
+		// The server records this id with the write, so the queued replay is a no-op.
+		const headers = vi.mocked(apiFetch).mock.calls.at(-1)![1]!.headers as Record<string, string>;
+		const queued = JSON.parse(store.get('offline_queue_w1')!)[0];
+		expect(queued.op).toBe(op);
+		expect(headers['X-Mutation-Id']).toMatch(/^[A-Za-z0-9_-]{22}$/);
+		expect(headers['X-Mutation-Id']).toBe(queued.mutationId);
+	});
+
 	it('queues a failed online check-in with the time stamped before the attempt', async () => {
 		vi.stubGlobal('navigator', { onLine: true });
 		vi.useFakeTimers({ now: new Date('2030-01-01T00:00:00Z') });

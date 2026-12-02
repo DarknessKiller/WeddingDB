@@ -199,3 +199,47 @@ func TestMergeGuestWrite_OlderWinnerAdvancesUpdatedAt(t *testing.T) {
 		t.Fatal("delete newer than every column write must win despite the bumped updatedAt")
 	}
 }
+
+// An online stamp beats a stored group time from the future by more than a tie:
+// clients read a tie as a replay and drop the row.
+func TestStampGroups_BeatsFutureGroupTime(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	g := &models.GuestRecord{FieldTimes: models.FieldTimes{groupCheckedInAt: future}}
+	now := time.Now()
+
+	if got, want := stampGroups(g, []string{groupCheckedInAt}, now, true), future.Add(time.Millisecond); !got.Equal(want) {
+		t.Fatalf("online stamp = %v, want %v", got, want)
+	}
+	if got := stampGroups(g, []string{groupCheckedInAt}, now, false); !got.Equal(now) {
+		t.Fatalf("sync stamp = %v, want the client time %v", got, now)
+	}
+}
+
+// updated_at must move forward by at least 1ms at millisecond precision, even
+// when the write stamp is not already ahead of it.
+func TestBumpUpdatedAt_MovesStrictlyForward(t *testing.T) {
+	prev := time.Now().Add(time.Hour)
+	g := &models.GuestRecord{UpdatedAt: prev}
+
+	bumpUpdatedAt(g, prev, prev)
+
+	if want := prev.Truncate(time.Millisecond).Add(time.Millisecond); !g.UpdatedAt.Equal(want) {
+		t.Fatalf("updated_at = %v, want %v", g.UpdatedAt, want)
+	}
+}
+
+// A sub-millisecond advance reads as a tie on the client, so the bump must
+// clear the millisecond floor instead of trusting the microsecond value.
+func TestBumpUpdatedAt_SubMillisecondAdvanceClearsMillisecondFloor(t *testing.T) {
+	// A replica ahead of us stored this row; our write lands in the same
+	// millisecond as the stored time, so the client would see a tie.
+	prev := time.Now().Add(time.Hour).Truncate(time.Millisecond).Add(200 * time.Microsecond)
+	next := prev.Add(500 * time.Microsecond)
+	g := &models.GuestRecord{UpdatedAt: prev}
+
+	bumpUpdatedAt(g, prev, next)
+
+	if want := prev.Truncate(time.Millisecond).Add(time.Millisecond); !g.UpdatedAt.Equal(want) {
+		t.Fatalf("updated_at = %v, want %v", g.UpdatedAt, want)
+	}
+}

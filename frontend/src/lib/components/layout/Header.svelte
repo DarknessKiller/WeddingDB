@@ -47,7 +47,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
   // (registerEscape stops it in the capture phase).
   onMount(() => {
     const onKeydown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !$sidebarCollapsed) $sidebarCollapsed = true;
+      if (e.key === 'Escape' && !$sidebarCollapsed && window.innerWidth < 1024) $sidebarCollapsed = true;
     };
     window.addEventListener('keydown', onKeydown);
     return () => window.removeEventListener('keydown', onKeydown);

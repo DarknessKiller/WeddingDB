@@ -91,6 +91,99 @@ export interface CsvGuestRow {
 	seat?: number;
 }
 
+// Ids are minted per file read, so pressing Import again after a lost response skips the rows
+// the server already wrote. Picking the same file again after a failed import must reuse
+// those ids: new ids would import the rows an earlier chunk wrote twice. Reuse is per row, on
+// the parsed fields (the id ignored), so fixing one bad row keeps every other row's id and a
+// row that moved keeps it too. Identical rows pair up one-to-one in order.
+// shortcut: the attempts this reuses ids from live in page memory only, so a reload loses them,
+// and the half-match threshold in pickImportAttempt is a heuristic: a heavily edited retry of
+// the same file mints new ids for its changed rows.
+const rowFields = (row: object) => JSON.stringify(Object.entries(row).filter(([key]) => key !== 'id'));
+
+export function reuseImportIds<R extends object, T extends { id?: string }>(rows: R[], previous: T[], mint: () => string): (R & { id: string })[] {
+	const spare = new Map<string, string[]>();
+	for (const row of previous) {
+		if (!row.id) continue;
+		const key = rowFields(row);
+		spare.set(key, [...(spare.get(key) ?? []), row.id]);
+	}
+	// Accepted limit: a row edited after an earlier chunk already wrote it gets a new id, so the
+	// old version stays and the edited one is added.
+	return rows.map((row) => ({ ...row, id: spare.get(rowFields(row))?.shift() ?? mint() }));
+}
+
+// Which unfinished import a freshly picked file is a retry of: the attempt with the most rows
+// whose fields match it, ties going to the newest. Null unless at least half of the new rows
+// match, so an unrelated file does not take another attempt's ids (a guest with identical CSV
+// fields would be dropped as already imported).
+export function pickImportAttempt<T extends { id?: string }>(rows: object[], attempts: T[][]): T[] | null {
+	let best: T[] | null = null;
+	let bestMatches = 0;
+	for (const attempt of [...attempts].reverse()) {
+		const spare = new Map<string, number>();
+		for (const row of attempt) spare.set(rowFields(row), (spare.get(rowFields(row)) ?? 0) + 1);
+		let matches = 0;
+		for (const row of rows) {
+			const key = rowFields(row);
+			const left = spare.get(key) ?? 0;
+			if (left > 0) {
+				spare.set(key, left - 1);
+				matches++;
+			}
+		}
+		// Newest wins a tie: attempts are visited newest first, so only a strict win replaces.
+		if (matches > bestMatches) {
+			best = attempt;
+			bestMatches = matches;
+		}
+	}
+	return bestMatches * 2 >= rows.length ? best : null;
+}
+
+// An import that was sent but did not finish: the rows with their client ids, per wedding.
+// written holds the ids a chunk of it confirmed, so a retry drops them even after the user
+// deleted those guests: the server will not create them again.
+export interface ImportAttempt<T extends { id?: string }> {
+	wid: string;
+	rows: T[];
+	written?: string[];
+}
+
+// Add one attempt to the list. A re-picked retry of the same file builds a new array with the
+// same ids, and each retry must not add a copy that evicts another file's attempt: an entry is
+// replaced when it is the same array or, for the same wedding, when every id it wrote is in the
+// new rows. An older attempt with rows these lack stays, so its ids are not lost, and another
+// wedding's entry never matches.
+export function pushImportAttempt<T extends { id?: string }>(list: ImportAttempt<T>[], wid: string, rows: T[], cap: number): ImportAttempt<T>[] {
+	const ids = new Set(rows.map((r) => r.id));
+	const replaced = list.filter((a) => a.rows === rows || (a.wid === wid && a.rows.every((r) => ids.has(r.id))));
+	// Ids the replaced entry already wrote stay written: a later retry must not count them.
+	const written = replaced.flatMap((a) => a.written ?? []);
+	return [...list.filter((a) => !replaced.includes(a)), { wid, rows, written }].slice(-cap);
+}
+
+// A retried import re-sends the whole preview, but the server already holds the rows an
+// earlier chunk wrote: they carry their client ids. Drop them before resolving, or their pax
+// and seats count twice and the remaining rows on a shared table lose their seat.
+export function dropImportedRows<T extends { id?: string }>(rows: T[], existing: Iterable<string>): T[] {
+	const ids = new Set(existing);
+	return rows.filter((r) => !r.id || !ids.has(r.id));
+}
+
+// The ids this wedding's unfinished imports confirmed written. The server skips an id it
+// already wrote, deleted or not, so a retry must not count those rows again.
+export function writtenImportIds(attempts: ImportAttempt<{ id?: string }>[], wid: string): string[] {
+	return attempts.filter((a) => a.wid === wid).flatMap((a) => a.written ?? []);
+}
+
+// Record the ids of a chunk the server confirmed written on this wedding's attempt. The
+// attempt is matched by the preview array it was pushed with.
+export function recordImportWritten<T extends { id?: string }>(attempts: ImportAttempt<T>[], wid: string, rows: T[], chunk: T[]): ImportAttempt<T>[] {
+	const ids = chunk.map((r) => r.id).filter((id) => id !== undefined);
+	return attempts.map((a) => (a.wid === wid && a.rows === rows ? { ...a, written: [...(a.written ?? []), ...ids] } : a));
+}
+
 // resolveImportTables matches a CSV table name to a known table and drops the
 // seat when the table did not resolve: the API rejects a seat without a table.
 // A seat range past the table's capacity is dropped too: the API rejects the

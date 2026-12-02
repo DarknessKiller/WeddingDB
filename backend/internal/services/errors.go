@@ -38,6 +38,20 @@ var (
 	// ErrGuestIDTaken is returned when a client-chosen guest ID already
 	// belongs to another wedding.
 	ErrGuestIDTaken = errors.New("guest ID already in use")
+
+	// errTextInvalid is what every text validator returns for such a value; the
+	// handlers map it to a 400.
+	errTextInvalid = errors.New("text must be valid UTF-8 without NUL bytes")
+
+	// errSyncCreateNameRequired fails a malformed create inside the transaction,
+	// after the existence check, so a retried create for a stored guest still merges.
+	errSyncCreateNameRequired = errors.New("name is required")
+
+	// errSyncCreateDeleted marks a create of an id this wedding tombstoned.
+	errSyncCreateDeleted = errors.New("guest was deleted")
+
+	// errTooManyAttempts is returned by the per-IP and per-account login caps.
+	errTooManyAttempts = errors.New("too many attempts, please try again later")
 )
 
 // ErrTokenRejected wraps every reason a presented access or refresh token is

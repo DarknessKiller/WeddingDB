@@ -61,6 +61,15 @@ class SSEClient {
 			// An expired token would fail every retry: refresh it and reconnect
 			// now, not after the backoff the 401 left behind.
 			if (response.status === 401) {
+				// The token was replaced while this handshake was in flight: that 401 is
+				// stale, and rotating again would blacklist the token now in use.
+				const { accessToken: now } = getAuth();
+				if (now && now !== accessToken) {
+					this.tokenGap = true;
+					this.reconnectDelay = 1000;
+					this.connect(this.wid);
+					return;
+				}
 				const refreshed = await refreshIfNeeded();
 				// disconnect() during the refresh: reconnecting would orphan a stream for the old wedding.
 				if (controller.signal.aborted) return;
@@ -131,11 +140,13 @@ class SSEClient {
 
 	private scheduleReconnect() {
 		if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+		// Jitter: a server that closes every stream at once must not get every
+		// client back in the same instant.
 		this.reconnectTimeout = setTimeout(() => {
 			this.reconnectTimeout = null;
 			this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
 			this.connect(this.wid);
-		}, this.reconnectDelay);
+		}, this.reconnectDelay * (0.5 + Math.random()));
 	}
 }
 

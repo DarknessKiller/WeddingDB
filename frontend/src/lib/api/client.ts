@@ -13,19 +13,39 @@ let refreshPromise: Promise<boolean> | null = null;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 // withTimeout caps a request at ms, still honouring the caller's abort signal.
-// shortcut: without AbortSignal.any (Safari < 17.4) the caller's signal wins and the cap is dropped; fine until old kiosk tablets are retired.
 export function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
 	if (!signal) return AbortSignal.timeout(ms);
-	return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : signal;
+	if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, AbortSignal.timeout(ms)]);
+	// No AbortSignal.any (Safari < 17.4): combine both by hand. Dropping the cap
+	// instead would let one stalled fetch hang a poll forever.
+	const ctrl = new AbortController();
+	let timer: ReturnType<typeof setTimeout>;
+	const onAbort = () => {
+		clearTimeout(timer);
+		signal.removeEventListener('abort', onAbort);
+		ctrl.abort(signal.reason);
+	};
+	timer = setTimeout(() => {
+		signal.removeEventListener('abort', onAbort);
+		ctrl.abort(new DOMException('timeout', 'TimeoutError'));
+	}, ms);
+	if (signal.aborted) onAbort();
+	else signal.addEventListener('abort', onAbort, { once: true });
+	return ctrl.signal;
 }
 
 // Chrome/Firefox say "Failed to fetch"/"NetworkError"; Safari says "Load failed".
 // A failed request is a fallback-to-cache case; a 4xx is not.
 export function isNetworkError(e: unknown): boolean {
-	if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
 	const name = (e as { name?: string } | null)?.name;
+	// Only fetch itself throws these; nothing builds one from a response.
 	if (name === 'TimeoutError' || name === 'AbortError') return true;
-	return e instanceof TypeError && /failed to fetch|networkerror|load failed/i.test((e as Error).message || '');
+	if (e instanceof TypeError && /failed to fetch|networkerror|load failed/i.test((e as Error).message || '')) return true;
+	// `navigator.onLine` is a hint, not proof. A plain Error carries the server's own
+	// text because guests.ts built it from a received Response, so a stale offline
+	// flag must not turn that rejection into a queued edit.
+	if (e instanceof Error && name === 'Error') return false;
+	return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
 // The guest cache may seed the list only on a network failure, and only on the first load:
@@ -93,32 +113,28 @@ export async function refreshIfNeeded(): Promise<boolean> {
 export async function apiFetch(path: string, opts: RequestInit = {}): Promise<Response> {
 	const { accessToken } = getAuth();
 	const isDelete = opts.method === 'DELETE';
-	let res = await fetch(`${BASE}${path}`, {
+	const send = (token: string | null | undefined) => fetch(`${BASE}${path}`, {
 		...opts,
 		signal: opts.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		headers: {
 			...(!isDelete ? { 'Content-Type': 'application/json' } : {}),
 			...opts.headers,
-			...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+			...(token ? { Authorization: `Bearer ${token}` } : {})
 		}
 	});
-
-	if (res.status === 401) {
-		// Unreachable refresh throws the network error, so callers queue the edit.
-		const refreshed = await refreshShared();
-		if (refreshed) {
-			const { accessToken: newToken } = getAuth();
-			res = await fetch(`${BASE}${path}`, {
-				...opts,
-				signal: opts.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-				headers: {
-					...(!isDelete ? { 'Content-Type': 'application/json' } : {}),
-					...opts.headers,
-					Authorization: `Bearer ${newToken}`
-				}
-			});
-		}
+	let res = await send(accessToken);
+	if (res.status !== 401) return res;
+	// Another request already refreshed while this one was in flight: the 401 is for
+	// the token it replaced. Retry with the current one instead of rotating again,
+	// which blacklists the access token every other request is using now.
+	const { accessToken: now } = getAuth();
+	if (now && now !== accessToken) {
+		res = await send(now);
+		if (res.status !== 401) return res;
 	}
+	// Unreachable refresh throws the network error, so callers queue the edit.
+	const refreshed = await refreshShared();
+	if (refreshed) res = await send(getAuth().accessToken);
 	return res;
 }
 
@@ -129,28 +145,22 @@ export async function uploadFile(file: File): Promise<{ url: string; filename: s
 	const { accessToken } = getAuth();
 	const formData = new FormData();
 	formData.append('file', file);
-	let res = await fetch('/api/upload', {
+	const send = (token: string | null | undefined) => fetch('/api/upload', {
 		method: 'POST',
 		signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
 		headers: {
-			Authorization: `Bearer ${accessToken}`
+			...(token ? { Authorization: `Bearer ${token}` } : {})
 		},
 		body: formData
 	});
+	let res = await send(accessToken);
 
 	if (res.status === 401) {
-		const refreshed = await refreshIfNeeded();
-		if (refreshed) {
-			const { accessToken: newToken } = getAuth();
-			res = await fetch('/api/upload', {
-				method: 'POST',
-				signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
-				headers: {
-					Authorization: `Bearer ${newToken}`
-				},
-				body: formData
-			});
-		}
+		// Same stale-401 rule as apiFetch: someone else already rotated the token.
+		const { accessToken: now } = getAuth();
+		if (now && now !== accessToken) res = await send(now);
+		// That token was rejected too: refresh and resend once, as usual.
+		if (res.status === 401 && (await refreshIfNeeded())) res = await send(getAuth().accessToken);
 	}
 
 	if (!res.ok) {

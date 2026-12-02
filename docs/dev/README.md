@@ -152,7 +152,7 @@ Store backups off-host and rehearse restores before relying on them.
 
 ### Pruning orphaned uploads
 
-A failed index append or a crash can leave files in `./uploads` that no `.hash-index` line names, and nothing reclaims them. `cmd/prune-uploads` lists or deletes them; run it from `backend` with the app stopped:
+A crash between saving a file and appending its index line can leave files in `./uploads` that no `.hash-index` line names, and nothing reclaims them. `cmd/prune-uploads` lists or deletes them; run it from `backend` with the app stopped:
 
 ```sh
 cd backend

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { csvToGuests, parseCsv, resolveImportTables, unquoteField } from './csv';
+import { csvToGuests, dropImportedRows, parseCsv, pickImportAttempt, pushImportAttempt, recordImportWritten, resolveImportTables, reuseImportIds, unquoteField, writtenImportIds, type ImportAttempt } from './csv';
 
 describe('parseCsv', () => {
 	it('throws on an unterminated quote instead of swallowing the rest of the file', () => {
@@ -199,5 +199,194 @@ describe('csvToGuests dietary and table resolution', () => {
 		expect(rows[0]).toMatchObject({ tableId: undefined, seat: undefined });
 		expect(rows[1]).toMatchObject({ tableId: 't1', seat: 9 });
 		expect(unresolved).toBe(1);
+	});
+});
+
+// A retry after a partly failed chunked import: the server already holds the rows an
+// earlier chunk wrote, under the same client ids the preview carries again.
+describe('dropImportedRows', () => {
+	const tables = [{ id: 't1', name: 't1', capacity: 10 }];
+	// Chunk 1 landed: two 3-pax parties fill seats 1-6 of t1.
+	type Row = { id?: string; table: string; seat?: number; pax?: number };
+	const retry: Row[] = [
+		{ id: 'g1', table: 'T1', seat: 1, pax: 3 },
+		{ id: 'g2', table: 'T1', seat: 4, pax: 3 },
+		{ id: 'g3', table: 'T1', seat: 7, pax: 2 }
+	];
+
+	it('drops the rows the server already holds, keeping one without an id', () => {
+		expect(dropImportedRows([...retry, { table: 'T1' }], ['g1', 'g2']).map((r) => r.id)).toEqual(['g3', undefined]);
+	});
+
+	it('keeps the remaining rows seated when a retry re-sends rows an earlier chunk wrote', () => {
+		// What the retry resolved to before the fix: the written rows count twice.
+		const before = resolveImportTables(retry, tables, { t1: 6 }, { t1: [1, 2, 3, 4, 5, 6] });
+		expect(before.rows.at(-1)?.seat).toBeUndefined();
+		const { rows, unresolved } = resolveImportTables(dropImportedRows(retry, ['g1', 'g2']), tables, { t1: 6 }, { t1: [1, 2, 3, 4, 5, 6] });
+		expect(unresolved).toBe(0);
+		expect(rows).toEqual([{ id: 'g3', table: 'T1', seat: 7, pax: 2, tableId: 't1' }]);
+	});
+
+	it('drops a row an earlier chunk wrote that the user then deleted', () => {
+		// Chunk 1 wrote g1 and g2; the user deleted both, so the guest list is empty.
+		const attempts = recordImportWritten([{ wid: 'w', rows: retry }], 'w', retry, retry.slice(0, 2));
+		const pending = dropImportedRows(retry, writtenImportIds(attempts, 'w'));
+		expect(pending.map((r) => r.id)).toEqual(['g3']);
+		// The deleted rows no longer hold its seats: g3 keeps seat 7.
+		const { rows, unresolved } = resolveImportTables(pending, tables, { t1: 6 }, { t1: [1, 2, 3, 4, 5, 6] });
+		expect(unresolved).toBe(0);
+		expect(rows).toEqual([{ id: 'g3', table: 'T1', seat: 7, pax: 2, tableId: 't1' }]);
+	});
+
+	it('records written ids on this wedding\'s attempt only', () => {
+		// Both weddings hold the same rows array, so only the wid check tells them apart.
+		const attempts = recordImportWritten([{ wid: 'other', rows: retry, written: ['x1'] }, { wid: 'w', rows: retry }], 'w', retry, retry.slice(0, 1));
+		expect(writtenImportIds(attempts, 'w')).toEqual(['g1']);
+		expect(writtenImportIds(attempts, 'other')).toEqual(['x1']);
+	});
+});
+
+// Picking the same file again after a failed import: the client ids must survive, or the rows
+// an earlier chunk wrote are imported twice.
+describe('reuseImportIds', () => {
+	const rows = [{ name: 'Ada', pax: 2 }, { name: 'Bo', email: 'bo@x.com' }];
+
+	it('reuses the ids minted for the same file picked again', () => {
+		let n = 0;
+		const first = reuseImportIds(rows, [], () => `g${++n}`);
+		expect(first.map((r) => r.id)).toEqual(['g1', 'g2']);
+		const again = reuseImportIds(rows.map((r) => ({ ...r })), first, () => `g${++n}`);
+		expect(again.map((r) => r.id)).toEqual(['g1', 'g2']);
+		expect(n).toBe(2);
+	});
+
+	it('keeps every other id when one bad row is fixed', () => {
+		let n = 0;
+		const file = [{ name: 'Ada', pax: 2 }, { name: 'Bo' }, { name: 'Cy' }];
+		const first = reuseImportIds(file, [], () => `g${++n}`);
+		expect(first.map((r) => r.id)).toEqual(['g1', 'g2', 'g3']);
+		const fixed = reuseImportIds([file[0], file[1], { name: 'Cy', pax: 4 }], first, () => `g${++n}`);
+		expect(fixed.map((r) => r.id)).toEqual(['g1', 'g2', 'g4']);
+	});
+
+	it('maps identical rows one-to-one in order', () => {
+		let n = 0;
+		const twins = [{ name: 'Ada' }, { name: 'Ada' }];
+		const first = reuseImportIds(twins, [], () => `g${++n}`);
+		expect(first.map((r) => r.id)).toEqual(['g1', 'g2']);
+		expect(reuseImportIds(twins, first, () => `g${++n}`).map((r) => r.id)).toEqual(['g1', 'g2']);
+		const oneMore = reuseImportIds([...twins, { name: 'Ada' }], first, () => `g${++n}`);
+		expect(oneMore.map((r) => r.id)).toEqual(['g1', 'g2', 'g3']);
+	});
+
+	it('keeps the id of a row moved to a new position', () => {
+		let n = 0;
+		const first = reuseImportIds(rows, [], () => `g${++n}`);
+		expect(reuseImportIds([rows[1], rows[0]], first, () => `g${++n}`).map((r) => r.id)).toEqual(['g2', 'g1']);
+	});
+
+	it('mints ids for rows the file adds', () => {
+		let n = 0;
+		const first = reuseImportIds(rows, [], () => `g${++n}`);
+		expect(reuseImportIds([...rows, { name: 'Cy' }], first, () => `g${++n}`).map((r) => r.id)).toEqual(['g1', 'g2', 'g3']);
+	});
+
+	it('mints ids when nothing was read before, so a wedding switch cannot reuse them', () => {
+		let n = 0;
+		expect(reuseImportIds(rows, [], () => `n${++n}`).map((r) => r.id)).toEqual(['n1', 'n2']);
+	});
+});
+
+// Which unfinished attempt a freshly picked file retries: importing another file in between must
+// not cost the earlier file its client ids.
+describe('pickImportAttempt', () => {
+	const fileA = [{ name: 'Ada' }, { name: 'Bo' }, { name: 'Cy' }];
+	const fileB = [{ name: 'Zed' }, { name: 'Yan' }];
+
+	it('reuses the ids of the same file after another file was imported in between', () => {
+		let n = 0;
+		const a = reuseImportIds(fileA, [], () => `a${++n}`);
+		const b = reuseImportIds(fileB, pickImportAttempt(fileB, [a]) ?? [], () => `b${++n}`);
+		expect(b.map((r) => r.id)).toEqual(['b4', 'b5']);
+		const again = reuseImportIds(fileA, pickImportAttempt(fileA, [a, b]) ?? [], () => `n${++n}`);
+		expect(again.map((r) => r.id)).toEqual(['a1', 'a2', 'a3']);
+	});
+
+	it('reuses nothing from an unrelated file that shares one identical row', () => {
+		let n = 0;
+		const a = reuseImportIds(fileA, [], () => `a${++n}`);
+		const other = [{ name: 'Ada' }, { name: 'Zed' }, { name: 'Yan' }, { name: 'Xan' }];
+		expect(pickImportAttempt(other, [a])).toBeNull();
+		expect(reuseImportIds(other, [], () => `n${++n}`).map((r) => r.id)).toEqual(['n4', 'n5', 'n6', 'n7']);
+	});
+
+	it('picks the attempt a retry with one edited row came from', () => {
+		let n = 0;
+		const a = reuseImportIds(fileA, [], () => `a${++n}`);
+		const edited = [fileA[0], fileA[1], { name: 'Cy', pax: 4 }];
+		const chosen = pickImportAttempt(edited, [a]);
+		expect(chosen).toBe(a);
+		expect(reuseImportIds(edited, chosen ?? [], () => `n${++n}`).map((r) => r.id)).toEqual(['a1', 'a2', 'n4']);
+	});
+
+	it('picks the better-matching attempt of two unfinished ones', () => {
+		let n = 0;
+		const a = reuseImportIds(fileA, [], () => `a${++n}`);
+		const b = reuseImportIds(fileB, [], () => `b${++n}`);
+		expect(pickImportAttempt(fileA, [a, b])).toBe(a);
+		expect(pickImportAttempt(fileB, [a, b])).toBe(b);
+	});
+
+	it('prefers the newest attempt when two match equally', () => {
+		const older = [{ name: 'Ada', id: 'o1' }];
+		const newer = [{ name: 'Ada', id: 'o2' }];
+		expect(pickImportAttempt([{ name: 'Ada' }], [older, newer])).toBe(newer);
+	});
+});
+
+// The attempts list must survive retries of another file: a re-pick rebuilds the preview array
+// with the same ids, so an array-identity rule would add a copy each time and evict it.
+describe('pushImportAttempt', () => {
+	type Row = { id: string; name: string };
+
+	it('keeps another file after a failed import is re-picked five times', () => {
+		const x: Row[] = [{ id: 'x1', name: 'Ada' }];
+		let list = pushImportAttempt([], 'w', x, 5);
+		for (let i = 0; i < 5; i++) {
+			list = pushImportAttempt(list, 'w', [{ id: 'y1', name: 'Bo' }], 5);
+			expect(list.some((a) => a.rows === x)).toBe(true);
+		}
+		expect(list).toHaveLength(2);
+	});
+
+	it('replaces the entry of a re-picked file instead of adding a copy', () => {
+		const list = pushImportAttempt(pushImportAttempt([], 'w', [{ id: 'a1', name: 'Ada' }], 5), 'w', [{ id: 'a1', name: 'Ada' }], 5);
+		expect(list).toHaveLength(1);
+	});
+
+	it('keeps an older attempt whose rows the new preview lacks', () => {
+		const older: Row[] = [{ id: 'a1', name: 'Ada' }, { id: 'a2', name: 'Bo' }];
+		const retry: Row[] = [{ id: 'a1', name: 'Ada' }];
+		expect(pushImportAttempt(pushImportAttempt([], 'w', older, 5), 'w', retry, 5).map((a) => a.rows)).toEqual([older, retry]);
+	});
+
+	it('never drops another wedding entry that shares ids', () => {
+		const list = pushImportAttempt(pushImportAttempt([], 'other', [{ id: 'a1', name: 'Ada' }], 5), 'w', [{ id: 'a1', name: 'Ada' }], 5);
+		expect(list).toHaveLength(2);
+	});
+
+	it('still drops the oldest entry past the cap', () => {
+		let list: ImportAttempt<Row>[] = [];
+		for (let i = 0; i < 6; i++) list = pushImportAttempt(list, 'w', [{ id: `g${i}`, name: 'Ada' }], 5);
+		expect(list.map((a) => a.rows[0].id)).toEqual(['g1', 'g2', 'g3', 'g4', 'g5']);
+	});
+
+	it('carries the written ids of the entry it replaces', () => {
+		const first: Row[] = [{ id: 'g1', name: 'Ada' }, { id: 'g2', name: 'Bo' }];
+		const reimported = first.map((r) => ({ ...r }));
+		const seeded = recordImportWritten(pushImportAttempt<Row>([], 'w', first, 5), 'w', first, first);
+		const list = pushImportAttempt(seeded, 'w', reimported, 5);
+		expect(list).toHaveLength(1);
+		expect(writtenImportIds(list, 'w')).toEqual(['g1', 'g2']);
 	});
 });

@@ -119,6 +119,36 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(seeded.map((m) => m.mutationId));
 	});
 
+	it('rejects instead of silently dropping a batch the locked merge cannot fit', async () => {
+		const map = new Map<string, string>();
+		let injected = false;
+		vi.stubGlobal('localStorage', {
+			get length() { return map.size; },
+			key: (i: number) => [...map.keys()][i] ?? null,
+			getItem: (k: string) => map.get(k) ?? null,
+			removeItem: (k: string) => void map.delete(k),
+			setItem: (k: string, v: string) => {
+				map.set(k, String(v));
+				if (k === 'offline_queue_w1' && !injected) {
+					injected = true;
+					// Another tab kept one of our two edits and filled the rest of the queue
+					// to the cap before the locked merge.
+					map.set(k, JSON.stringify([mutation(1), ...Array.from({ length: 499 }, (_, i) => mutation(1000 + i))]));
+				}
+			}
+		});
+		vi.stubGlobal('navigator', { locks: { request: (_k: string, cb: () => void) => Promise.resolve(cb()) } });
+		const { enqueueBatch, getQueue } = await import('./queue');
+
+		await expect(enqueueBatch('w1', [mutation(1), mutation(2)])).rejects.toThrow(/Offline queue full/);
+
+		// All-or-nothing: the caller keeps its own state, so nothing of the batch may sync later.
+		const left = getQueue('w1').map((m) => m.mutationId);
+		expect(left).not.toContain('m1');
+		expect(left).not.toContain('m2');
+		expect(left).toHaveLength(499);
+	});
+
 	it('sends the queue in chunks of 100', async () => {
 		const { enqueue, getQueue, syncQueue } = await import('./queue');
 		for (let i = 0; i < 250; i++) enqueue('w1', mutation(i));
@@ -263,6 +293,20 @@ describe('offline queue storage', () => {
 		for (let i = 0; i < localStorage.length; i++) expect(localStorage.getItem(localStorage.key(i)!)).not.toContain('bob@x.io');
 	});
 
+	it('keeps an edit queued while the discard confirm is open', async () => {
+		const { enqueue, getQueue, claimQueues } = await import('./queue');
+		await claimQueues('id-a', 'alice@x.io', () => true);
+		enqueue('w1', mutation(1));
+		apiFetch.mockResolvedValue(ok([{ status: 'failed', reason: 'forbidden' }]));
+
+		// Another tab queues m2 while the dialog is up, then the user confirms.
+		const ask = vi.fn(() => { enqueue('w1', mutation(2)); return true; });
+		await claimQueues('id-b', 'bob@x.io', ask);
+
+		expect(ask).toHaveBeenCalledWith(1, 'a***@x.io');
+		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m2']);
+	});
+
 	it('clears the previous account cached guest lists when the owner changes', async () => {
 		const { claimQueues } = await import('./queue');
 		await claimQueues('id-a', 'alice@x.io', () => true);
@@ -351,6 +395,71 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m2']);
 	});
 
+	it('drops a guest\'s later edits when the server refuses its create for good', async () => {
+		const { addToast } = await import('#lib/stores/index.ts');
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', { ...mutation(1), op: 'create', payload: { name: 'A' } });
+		enqueue('w1', { ...mutation(2), op: 'checkin' });
+		enqueue('w1', { ...mutation(3), payload: { name: 'B' } });
+		enqueue('w1', { ...mutation(4), guestId: 'g2', payload: { name: 'C' } });
+		apiFetch.mockResolvedValue(ok([
+			{ status: 'failed', reason: 'seat 3 is taken', retryable: false },
+			// The server reports these as retryable "not found": kept, they retry forever.
+			{ status: 'failed', reason: 'guest not found' },
+			{ status: 'failed', reason: 'guest not found' },
+			{ status: 'applied' }
+		]));
+
+		// Without the create there is no such guest: its later edits could never apply,
+		// so they leave in the same write instead of failing on every drain.
+		const before = vi.mocked(addToast).mock.calls.length;
+		const summary = await syncQueue('w1');
+		const said = vi.mocked(addToast).mock.calls.slice(before).map(([msg]) => String(msg));
+
+		expect(summary).toEqual({ applied: 1, skipped: 0, dropped: 3 });
+		expect(getQueue('w1')).toEqual([]);
+		expect(said).toEqual(['3 offline edits discarded: seat 3 is taken']);
+		// Nothing is queued any more, so no "still queued" warning for the siblings.
+		expect(said.some((msg) => msg.startsWith('Offline edits still queued'))).toBe(false);
+	});
+
+	it('counts a create\'s sibling once when the server already applied it in the same chunk', async () => {
+		const { addToast } = await import('#lib/stores/index.ts');
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		// Offline create then delete of the same guest: the create is refused for good and
+		// the delete lands on the server's tombstone.
+		enqueue('w1', { ...mutation(1), op: 'create', payload: { name: 'A' } });
+		enqueue('w1', { ...mutation(2), op: 'delete' });
+		apiFetch.mockResolvedValue(ok([
+			{ status: 'failed', reason: 'guest not found', retryable: false },
+			{ status: 'applied' }
+		]));
+
+		const before = vi.mocked(addToast).mock.calls.length;
+		const summary = await syncQueue('w1');
+		const said = vi.mocked(addToast).mock.calls.slice(before).map(([msg]) => String(msg));
+
+		expect(summary).toEqual({ applied: 1, skipped: 0, dropped: 1 });
+		expect(getQueue('w1')).toEqual([]);
+		expect(said).toEqual(['1 offline edit discarded: guest not found']);
+	});
+
+	it('drops a create\'s later edits when the chunk holding the create is rejected', async () => {
+		const { addToast } = await import('#lib/stores/index.ts');
+		const { enqueue, getQueue, syncQueue } = await import('./queue');
+		enqueue('w1', { ...mutation(0), op: 'create', payload: { name: 'A' } });
+		for (let i = 1; i <= 99; i++) enqueue('w1', { ...mutation(i), guestId: `g${i}` });
+		// Same guest as the create, pushed past the chunk boundary.
+		enqueue('w1', { ...mutation(100), op: 'checkin' });
+		apiFetch.mockResolvedValue({ ok: false, status: 400, text: async () => 'malformed' } as Response);
+
+		await syncQueue('w1');
+
+		expect(getQueue('w1')).toEqual([]);
+		expect(apiFetch).toHaveBeenCalledTimes(1);
+		expect(addToast).toHaveBeenCalledWith('101 offline edits discarded: malformed', 'error');
+	});
+
 	it('a losing delete restores the guest from serverRecord and leaves the queue', async () => {
 		const { applyGuestResponse } = await import('#lib/stores/guestEvents.ts');
 		const { enqueue, getQueue, syncQueue } = await import('./queue');
@@ -406,6 +515,18 @@ describe('offline queue storage', () => {
 		expect(first.length).toBeGreaterThan(0);
 		expect(first.length).toBeLessThan(100);
 		expect(new TextEncoder().encode(JSON.stringify({ mutations: first })).length).toBeLessThan(1024 * 1024);
+	});
+
+	it('nextByteChunk splits import rows by bytes and always returns one row', async () => {
+		const { nextByteChunk } = await import('./queue');
+		const rows = Array.from({ length: 50 }, (_, i) => ({ id: `i${i}`, name: 'A', notes: '\u5bb4'.repeat(20000) }));
+		const first = nextByteChunk(rows, 0);
+		expect(first.length).toBeGreaterThan(0);
+		expect(first.length).toBeLessThan(rows.length);
+		expect(new TextEncoder().encode(JSON.stringify(first)).length).toBeLessThan(900_000);
+		// A row over the cap alone still goes out, so the loop cannot spin.
+		const huge = [{ notes: 'x'.repeat(901_000) }];
+		expect(nextByteChunk(huge, 0)).toHaveLength(1);
 	});
 
 	it('413 keeps the chunk instead of discarding it', async () => {

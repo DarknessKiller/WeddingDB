@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"weddingdb/internal/models"
+	"weddingdb/internal/testutil"
+
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -53,6 +56,29 @@ func TestSearchByWeddingMatchesNamesOnly(t *testing.T) {
 				t.Errorf("SQL must not match contact fields: %q", capture.sql)
 			}
 		})
+	}
+}
+
+func TestGuestRepo_UpdateDetectsMissingRow(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE guest_records (
+		id TEXT PRIMARY KEY, wedding_id TEXT NOT NULL, name TEXT NOT NULL,
+		name_pinyin TEXT, email TEXT, pax INTEGER NOT NULL DEFAULT 1,
+		table_id TEXT, seat_num INTEGER, rsvp TEXT, checked_in_at DATETIME,
+		notes TEXT, dietary TEXT, is_vip INTEGER, angbao_amt INTEGER,
+		gift_item TEXT, field_times TEXT, created_at DATETIME, updated_at DATETIME)`).Error)
+
+	repo := NewGuestRepo(db)
+	g := &models.GuestRecord{ID: uuid.New(), WeddingID: uuid.New(), Name: "Alice", Pax: 1, RSVP: "pending"}
+	testutil.NoErr(t, repo.Create(t.Context(), g))
+
+	g.Name = "Bob"
+	testutil.NoErr(t, repo.Update(t.Context(), g))
+
+	testutil.NoErr(t, db.Where("id = ?", g.ID).Delete(&models.GuestRecord{}).Error)
+	if err := repo.Update(t.Context(), g); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("update deleted guest err = %v, want gorm.ErrRecordNotFound", err)
 	}
 }
 

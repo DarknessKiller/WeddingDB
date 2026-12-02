@@ -97,6 +97,26 @@ func TestAdminCreate_UnknownWeddingIs400(t *testing.T) {
 	}
 }
 
+// A blank or whitespace name is rejected like Register does, not stored as "".
+func TestAdminCreate_BlankNameIs400(t *testing.T) {
+	db := newSQLite(t, adminUsersDDL, userWeddingsDDL, weddingEventsDDL)
+	h := NewAdminHandler(repository.NewAdminRepo(db), nil)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Post(s, "/admin/users", h.Create)
+
+	for _, name := range []string{"", "   "} {
+		body := `{"email":"blank@example.com","password":"NewPassw0rd!","name":"` + name + `"}`
+		if rec := adminCreateRequest(t, s, body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("name %q: status = %d, want 400, body %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	var count int64
+	testutil.NoErr(t, db.Model(&models.AdminUser{}).Count(&count).Error)
+	if count != 0 {
+		t.Fatalf("blank name wrote %d user rows, want 0", count)
+	}
+}
+
 func serveAssignWeddings(t *testing.T, s *fuego.Server, h *AdminHandler, callerID, targetID uuid.UUID, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPut, "/admin/users/"+targetID.String()+"/weddings", strings.NewReader(body))

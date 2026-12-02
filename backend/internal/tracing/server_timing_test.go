@@ -11,10 +11,14 @@ func TestServerTimingHeaderBeforeFirstWrite(t *testing.T) {
 	for name, handler := range map[string]http.Handler{
 		"explicit status": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusCreated)
-			io.WriteString(w, "ok") //nolint:errcheck
+			if _, err := io.WriteString(w, "ok"); err != nil {
+				t.Errorf("write body: %v", err)
+			}
 		}),
 		"implicit status": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			io.WriteString(w, "ok") //nolint:errcheck
+			if _, err := io.WriteString(w, "ok"); err != nil {
+				t.Errorf("write body: %v", err)
+			}
 		}),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -25,7 +29,11 @@ func TestServerTimingHeaderBeforeFirstWrite(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GET: %v", err)
 			}
-			defer resp.Body.Close() //nolint:errcheck // test cleanup
+			defer func() {
+				if err := resp.Body.Close(); err != nil {
+					t.Errorf("close body: %v", err)
+				}
+			}()
 			if got := resp.Header.Get("Server-Timing"); got == "" {
 				t.Fatal("Server-Timing header missing from client response")
 			}

@@ -58,7 +58,7 @@ Files: `backend/**/*.go`.
 
 Files: `backend/internal/{handlers,services,repository,models,utils}`.
 
-- Layering: handler → service → repository.
+- Layering: a handler calls a service, and a service calls a repository.
   - A handler decodes the request, validates input, calls services, and maps
     results or errors to `fuego` errors.
   - A service owns business rules and orchestration across repositories.
@@ -72,14 +72,19 @@ Files: `backend/internal/{handlers,services,repository,models,utils}`.
 - SSE events are published through `SSEHub.publishGuest`, which queues them so one
   wedding's events leave in publish order. Never publish from a goroutine per
   event: out-of-order delivery makes a deleted guest reappear.
+- One replica's Redis subscriber re-subscribes on its own after a dropped
+  connection, and events published during that gap are lost. `SSEHub.subscribeRedis`
+  reads `ChannelWithSubscriptions` and closes every local stream on a
+  re-subscribe, so each client reconnects and refetches a snapshot. Test:
+  `TestSSEHub_ResubscribeClosesLocalStreams`.
 - Package-level vars hold sentinel errors and constant tables only. No mutable state.
 - Thread `c.Context()` from the handler through services and repositories.
   `context.Background()` belongs in bootstrap and detached workers.
 - `internal/utils` stays pure: no db, no http, no shared state. Model methods
   stay pure too: JSON marshaling and derivation.
-- Lock order: a write that touches guests or tables locks the wedding row first,
-  then the table row (`lockWedding`, `lockTable` in `services`). Another order
-  can deadlock against guest writes.
+- Lock order: a write that touches guests or tables locks the wedding row first
+  (`repository.LockWedding`), then the table row (`lockTable` in `services`).
+  Another order can deadlock against guest writes.
 - The wedding row lock sets `SET LOCAL lock_timeout = '5s'` (`repository.LockWedding`),
   so a waiter fails fast instead of holding a pool connection. The global error
   handler maps Postgres `55P03` to HTTP 503 "Busy saving another change, please
@@ -173,7 +178,7 @@ Files: `backend/internal/config/{config,server}.go`,
 
 ### Verify
 
-Run the Go verify block above. Also run the focused security regressions with
+Run the Go verify block above. Then run the focused security regressions with
 `TEST_DATABASE_URL` pointing to a dedicated PostgreSQL test database so the CSV
 integration test executes rather than skips:
 
@@ -208,7 +213,7 @@ Files: `frontend/src/lib/api/*.ts`, `frontend/src/routes/[wid]/**/+page.svelte`.
   (`updatedAt` comparison in `guestEvents.ts`). The server's per-column rule picked
   the winner; a late event must not undo it.
 - Dialogs use `role="dialog"`, `aria-modal="true"`, an accessible label, Escape to
-  close, `use:trapFocus`, and a labeled close button. A clickable row also has a
+  close, `use:trapFocus`, and a labeled close button. A clickable row has a
   real button inside it for keyboard users.
 - Escape closes only the topmost dialog: register it with `registerEscape`
   (`frontend/src/lib/utils/focus.ts`) in `onMount` or an `$effect`, never with a
@@ -278,7 +283,8 @@ Design record: [ADR 001](docs/adr/001-offline-sync.md) and
 - Sync posts at most 100 mutations and at most 900 KB of UTF-8 JSON per request
   (`nextChunk` in `queue.ts`), so a batch stays under the 1 MiB body limit. The
   handler enforces the count (`maxSyncMutations`) and answers HTTP 400 above it.
-  A 4xx drops the chunk, except 401, 403, 413 and 429, which keep it queued.
+  A 4xx drops the chunk, except 401, 403, 408, 413, 425 and 429, which keep it
+  queued. 408 and 425 are transient: dropping them would lose the edits.
 - A mutation carries `clientUpdatedAt` and `baseUpdatedAt`.
 - Sync runs on `online`, visibility change, mount, and manual retry. The queue
   drains before the guest list is reseeded.
@@ -307,12 +313,18 @@ device wrote last.
 - Column groups: `name`, `email`, `pax`, `tableId`+`seatNum`, `rsvp`,
   `checkedInAt`, `notes`, `dietary`, `isVip`, `angbaoAmt`, `giftItem`.
   `tableId` and `seatNum` share one time; every other column has its own.
-- Online writes stamp server time. Offline writes stamp `clientUpdatedAt`, clamped
+- Online writes stamp server time, raised to 1ms after any stored group time
+  it does not exceed, so a replica whose clock is behind cannot make the write
+  lose and a tie never happens (invariant 5 reads one as a replay). The row's
+  `updated_at` moves forward by at least 1ms at millisecond precision. Offline
+  writes stamp `clientUpdatedAt`, clamped
   when in the future (invariant 6), and a missing timestamp fails.
 - A create stamps every group with its operation time.
 - Online and offline writes call one merge function. Create-existing-id and the
   online put both take the guest row lock and merge the carried groups.
 - Delete is row-level: it applies only when newer than every column write on the row.
+- Online delete stamps its tombstone at server time, raised to 1ms after the
+  newest stored group time, so a queued create replay can never predate it.
 - Seat overlap and the guest cap are checked on the merged result, not on each
   mutation alone.
 - Status `skipped` means no column won. It returns `serverRecord`, and the client
@@ -334,7 +346,11 @@ list does not cover is a question for the owner, not a bug to fix.
    time rule as any edit. A check-in on a guest already checked in keeps
    `checkedInAt`, `rsvp` and `notes` as stored; only `angbaoAmt` and `giftItem`
    merge. With no column won it is `skipped` with reason "already checked in".
-   Tests: `TestSync_ArrivalAndUndoFollowTime`,
+   A check-in note is appended to the stored notes as a `notes` write under
+   invariant 1. When another device wrote `notes` after the check-in time, or
+   the joined notes would pass the notes cap, the note is dropped. The check-in
+   still reports `applied` because `checkedInAt` won. This is accepted: the
+   response does not list the columns a mutation lost. Tests: `TestSync_ArrivalAndUndoFollowTime`,
    `TestSync_UndoBeatsUnrelatedNewerEdit`,
    `TestSyncCheckOut_PostgresLosesToCheckInCommittedWhileWaiting`,
    `TestSync_CheckInReplayWhileCheckedInIsSkipped`.
@@ -353,15 +369,28 @@ list does not cover is a question for the owner, not a bug to fix.
    or to 1ms after `baseUpdatedAt` cut to ms when sent, so a replay gets the same
    time. The client cuts `baseUpdatedAt` to ms, so the next ms is the first
    instant that beats the write it saw. A clamped create has no base: its retry
-   reuses the stored `created_at` and writes nothing, and any tombstone on its
-   id wins. A clamped update, check-in or check-out without a base takes the
-   guest's `created_at` too; such a check-in writes its note on that tie. A seen
+   reuses the stored `created_at` and writes nothing, and a tombstone this
+   wedding owns on its id wins. A clamped update, check-in or check-out without
+   a base takes the guest's `created_at` too; such a check-in writes its note on
+   that tie. A seen
    mutation id is answered from `applied_mutations` before the write, so a tie
    carrying an id writes its note; only a legacy client without one guesses
    from the notes suffix. A slow clock with a base is raised to the same
-   1ms-after-base instant, capped at server time. The clamp sets only the
-   merge time: a check-in stores its arrival as `clientUpdatedAt` capped at
-   server time. A missing time fails. Tests: `TestSync_FutureClockClamped`,
+   1ms-after-base instant. A clamped or raised time passes server time only when
+   the base is not past the stored row's `updated_at`, a time the client could
+   have seen. A larger base caps at server time. A base within the stored time
+   caps at 1ms past the newest write time stored for that guest, or at server
+   time, whichever is later. That cap reads server time, so when it lands below
+   the base instant the replay time is not the same on every attempt. Stability
+   there relies on the mutation id, and a legacy client without one can
+   overwrite a newer edit on retry. A replica whose clock runs ahead stores
+   times past this server's clock, and an edit made against one of those must
+   still win here. A client sending a base past every stored time cannot push
+   stored times past server time. A sync create for an id this wedding
+   tombstoned is `skipped` with reason "deleted", whatever the times, same as
+   online `Create`. The clamp sets only the merge time: a check-in stores its
+   arrival as `clientUpdatedAt` capped at server time. A missing time fails.
+   Tests: `TestSync_FutureClockClamped`,
    `TestSync_FutureClockCheckInStoresArrivalNotBase`,
    `TestSync_FutureClockReplayIsNoOp`, `TestSync_FutureClockClampBeatsMsCutBase`,
    `TestSync_FutureClockCreateRetryKeepsLaterEdit`,
@@ -369,6 +398,11 @@ list does not cover is a question for the owner, not a bug to fix.
    `TestSync_FutureClockBaselessEditRetryKeepsLaterEdit`,
    `TestSync_FutureClockBaselessCheckInKeepsNote`,
    `TestSync_FutureClockTiedCheckInKeepsNote`, `TestSync_SlowClockEditBeatsSeenBase`,
+   `TestSync_SlowClockEditBeatsFutureStoredTime`,
+   `TestSync_FastClockEditBeatsFutureStoredTime`,
+   `TestSync_SlowClockRaiseCappedAtStoredTime`,
+   `TestSync_FutureBaseDoesNotMoveStoredTimesPastNow`,
+   `TestSync_CreateAfterOwnTombstoneIsSkipped`,
    `TestSync_ZeroClientTimeFails`.
 7. **Offline validates like online.** A field the online API refuses fails the
    mutation without retry. Test: `TestSync_UpdateValidatesLikeOnline`,
@@ -392,11 +426,12 @@ list does not cover is a question for the owner, not a bug to fix.
 
 ### Data flow
 
-- Enqueue (offline): UI action → `guests.ts` wrapper → fetch throws or
-  `navigator.onLine` is false → `queue.ts enqueue(wid, {op, guestId,
-  clientUpdatedAt, baseUpdatedAt, payload})` → optimistic patch and a toast
-  "queued offline (N)".
-- Sync (reconnect): `queue.syncQueue(wid)` → `POST /api/weddings/{wid}/guests/sync`.
+- Enqueue (offline): a UI action calls its `guests.ts` wrapper. When the fetch
+  throws or `navigator.onLine` is false, the wrapper calls `queue.ts enqueue(wid,
+  {op, guestId, clientUpdatedAt, baseUpdatedAt, payload})`, patches the store
+  optimistically, and shows the toast "queued offline (N)".
+- Sync (reconnect): `queue.syncQueue(wid)` posts the queue to
+  `POST /api/weddings/{wid}/guests/sync`.
   `applied` drops the mutation and keeps the optimistic state until SSE confirms.
   `skipped` reverts the guest to `serverRecord`, drops it, and toasts. `failed`
   keeps it queued, unless the server marked it `retryable: false`: that one is
@@ -415,6 +450,11 @@ list does not cover is a question for the owner, not a bug to fix.
 - A failed kiosk load falls back to `kiosk_cache_{wid}`. The UI labels it as a cache result.
 - Attendance status and RSVP are staff-only. Public responses never include
   `rsvp`, `checkedInAt`, `notes`, or `email`. Test: `TestPublicGuestJSONOmitsPrivateFields`.
+- The public kiosk API takes the same wedding id as staff URLs and has no
+  per-wedding opt-in. Anyone with the wedding id can list guest names, pax, the
+  VIP flag, the table, and the seat when `showSeatNumbers` is on. This is the
+  accepted design. Do not share staff URLs publicly. If the exposure becomes a
+  problem, add a per-wedding kiosk opt-in or a separate kiosk slug.
 - `namePinyin` is hidden on the admin model and sent as `pinyin` in guest JSON.
 
 ### Edge cases

@@ -10,6 +10,8 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/go-fuego/fuego"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"weddingdb/internal/middleware"
 )
 
 // maxBodyBytes is the JSON and form body limit; uploads keep their own
@@ -23,6 +25,10 @@ func NewFuegoServer(env Env, version string) *fuego.Server {
 		// middleware checks, so a huge text/plain or octet-stream POST cannot
 		// exhaust memory before auth or rate limiting runs.
 		fuego.WithMaxBodySize(maxBodyBytes),
+		// Global middlewares wrap the whole handler, so preflights and raw Mux
+		// routes (SSE, report, /uploads) get CORS headers too; fuego.Use only
+		// wraps registered routes, and no OPTIONS route is registered.
+		fuego.WithGlobalMiddlewares(middleware.CORSMiddleware),
 		fuego.WithEngineOptions(
 			fuego.WithErrorHandler(func(ctx context.Context, err error) error {
 				if _, ok := errors.AsType[*http.MaxBytesError](err); ok {

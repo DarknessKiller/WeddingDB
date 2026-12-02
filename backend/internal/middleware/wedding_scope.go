@@ -8,9 +8,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// DecodeWIDString parses a UUID from a base64 URL-safe string or a plain UUID string.
-var DecodeWIDString = utils.DecodeUUID
-
 func WeddingScopeMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		role, _ := r.Context().Value(RoleKey).(string)
@@ -23,7 +20,7 @@ func WeddingScopeMiddleware(next http.Handler) http.Handler {
 			http.Error(w, `{"error":"No wedding scope"}`, http.StatusForbidden)
 			return
 		}
-		urlWid, err := DecodeWIDString(r.PathValue("wid"))
+		urlWid, err := utils.DecodeUUID(r.PathValue("wid"))
 		if err != nil {
 			http.Error(w, `{"error":"Invalid wedding ID"}`, http.StatusBadRequest)
 			return

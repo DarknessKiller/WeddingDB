@@ -112,7 +112,6 @@ func Init(env config.Env, version string) *App {
 	if tracingEnabled {
 		fuego.Use(server, tracing.Middleware)
 	}
-	fuego.Use(server, middleware.CORSMiddleware)
 
 	// Serve uploaded files (block directory listing)
 	server.Mux.HandleFunc("GET /uploads/{file}", func(w http.ResponseWriter, r *http.Request) {
@@ -291,6 +290,22 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		return fmt.Errorf("automigrate: %w", err)
 	}
 
+	// guest_tombstones is keyed (guest_id, wedding_id) so each wedding keeps its
+	// own tombstone. AutoMigrate cannot change an existing primary key, so a
+	// database created before that still has the single-column one.
+	// The app must be restarted right after this: an instance still running the
+	// old code deletes with ON CONFLICT (guest_id) and gets 42P10 until it is
+	// replaced. Nothing is lost, the delete transaction rolls back.
+	// docker-compose.yml starts `app` only after `migrate` completed
+	// (depends_on: service_completed_successfully), so `docker compose up` covers
+	// it; a running old container needs `docker compose up -d --force-recreate app`.
+	// Rollback: ALTER TABLE guest_tombstones DROP CONSTRAINT guest_tombstones_pkey,
+	// ADD PRIMARY KEY (guest_id). That only works while no guest_id appears under
+	// two weddings.
+	if err := keyGuestTombstonesByWedding(db); err != nil {
+		return err
+	}
+
 	// Phone numbers are no longer collected. Drop the legacy column so old
 	// databases match the model; fresh databases skip this.
 	if db.Migrator().HasColumn(&models.GuestRecord{}, "phone") {
@@ -372,6 +387,34 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		if err := db.Migrator().DropColumn(&models.HallElement{}, "label"); err != nil {
 			return fmt.Errorf("drop legacy hall_elements.label: %w", err)
 		}
+	}
+	return nil
+}
+
+// keyGuestTombstonesByWedding replaces a single-column guest_tombstones primary
+// key with (guest_id, wedding_id). Existing rows are already unique on guest_id,
+// so the new key holds without touching data. Postgres-only: sqlite tests build
+// the table from the model.
+func keyGuestTombstonesByWedding(db *gorm.DB) error {
+	if db.Name() != "postgres" {
+		return nil
+	}
+	if !db.Migrator().HasTable(&models.GuestTombstone{}) {
+		return nil
+	}
+	// quote_ident gives Postgres's own identifier quoting for the constraint.
+	var quoted, def string
+	if err := db.Raw(`SELECT quote_ident(c.conname), pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		WHERE c.conrelid = 'guest_tombstones'::regclass AND c.contype = 'p'`).Row().Scan(&quoted, &def); err != nil {
+		return fmt.Errorf("read guest_tombstones primary key: %w", err)
+	}
+	if def == "PRIMARY KEY (guest_id, wedding_id)" {
+		return nil
+	}
+	stmt := fmt.Sprintf("ALTER TABLE guest_tombstones DROP CONSTRAINT %s, ADD PRIMARY KEY (guest_id, wedding_id)", quoted)
+	if err := db.Exec(stmt).Error; err != nil {
+		return fmt.Errorf("re-key guest_tombstones: %w", err)
 	}
 	return nil
 }

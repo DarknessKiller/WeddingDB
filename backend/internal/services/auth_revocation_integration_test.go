@@ -14,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -100,7 +101,7 @@ func newIntegrationAuthService(t *testing.T, secret string) (*AuthService, *mini
 	tokenRepo := repository.NewTokenRepo(db)
 	adminRepo := repository.NewAdminRepo(db)
 	weddingRepo := repository.NewWeddingRepo(db)
-	svc := &AuthService{secret: []byte(secret), redisClient: rdb, tokenRepo: tokenRepo, adminRepo: adminRepo, weddingRepo: weddingRepo}
+	svc := NewAuthService(adminRepo, weddingRepo, tokenRepo, secret, rdb)
 	return svc, mr, db
 }
 
@@ -652,9 +653,9 @@ func TestLogin_RevokeDuringPasswordCheckLeavesTokensStale(t *testing.T) {
 	adminID := uuid.New()
 	seedAdmin(t, db, adminID, "user")
 
-	orig := compareHash
-	t.Cleanup(func() { compareHash = orig })
-	compareHash = func([]byte, []byte) error {
+	orig := svc.compareHash
+	t.Cleanup(func() { svc.compareHash = orig })
+	svc.compareHash = func([]byte, []byte) error {
 		if err := svc.RevokeUserTokens(context.Background(), adminID); err != nil {
 			t.Fatalf("revoke: %v", err)
 		}
@@ -690,5 +691,66 @@ func TestRefresh_TokenVersionAheadOfRedisAccepted(t *testing.T) {
 	testutil.NoErr(t, mr.Set("user:"+adminID.String()+":tv", "4"))
 	if _, err := svc.Refresh(t.Context(), "tv-behind", ""); err == nil {
 		t.Fatal("row behind the live version was accepted")
+	}
+}
+
+// A Redis snapshot older than the durable copy must not mint tokens Postgres
+// already rejects: the mint path raises the cache before signing, so the token
+// a login hands out validates.
+func TestLogin_StaleRedisSnapshotMintsAtDurableVersion(t *testing.T) {
+	svc, mr, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	adminID := uuid.New()
+	hash, err := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Create(&models.AdminUser{
+		ID: adminID, Email: "mint@test.com", Password: string(hash), Role: "user",
+	}).Error)
+	// Redis kept the pre-revoke version 2; Postgres already revoked at 3.
+	testutil.NoErr(t, mr.Set("user:"+adminID.String()+":tv", "2"))
+	testutil.NoErr(t, db.Model(&models.AdminUser{}).Where("id = ?", adminID).Update("token_version", 3).Error)
+
+	res, err := svc.Login(ctx, "mint@test.com", "pw")
+	testutil.NoErr(t, err)
+	if _, err := svc.ValidateToken(ctx, res.AccessToken); err != nil {
+		t.Fatalf("token minted from a stale snapshot does not validate: %v", err)
+	}
+	if cached, err := mr.Get("user:" + adminID.String() + ":tv"); err != nil || cached != "3" {
+		t.Fatalf("cached tv = %q, %v; want \"3\"", cached, err)
+	}
+}
+
+// A NUL byte in a refresh token reaches Postgres as SQLSTATE 22021, which would
+// read as an outage: the token is invalid, so every path must reject it before
+// touching the database (the closed database proves nothing was queried).
+func TestRefreshTokenText_InvalidIsRejected(t *testing.T) {
+	svc, _, db := newIntegrationAuthService(t, "test-secret")
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, sqlDB.Close())
+	bad := "tok\x00en"
+
+	if _, err := svc.Refresh(ctx, bad, ""); !errors.Is(err, ErrTokenRejected) {
+		t.Fatalf("Refresh err = %v, want ErrTokenRejected", err)
+	}
+	if _, err := svc.SelectWedding(ctx, uuid.New(), bad, uuid.New()); !errors.Is(err, ErrTokenRejected) {
+		t.Fatalf("SelectWedding err = %v, want ErrTokenRejected", err)
+	}
+	// Logout of an unknown token stays a success, and it must still blacklist
+	// the access token that came with it.
+	jti := uuid.New().String()
+	tok := signTestToken(t, "test-secret", AccessClaims{
+		AdminID: uuid.New(),
+		Role:    "user",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        jti,
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+		},
+	})
+	testutil.NoErr(t, svc.Logout(ctx, bad, tok))
+	if blacklisted, err := svc.IsTokenBlacklisted(ctx, jti); err != nil || !blacklisted {
+		t.Fatalf("access token not blacklisted: %v, %v", blacklisted, err)
 	}
 }

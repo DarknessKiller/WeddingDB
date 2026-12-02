@@ -220,8 +220,8 @@
         x={pos.x}
         y={pos.y}
         bind:this={seatRefs[i]}
-        onclick={(e: any) => { e.cancelBubble = true; onSeatClick?.(i + 1, guest ?? null); }}
-        ontap={(e: any) => { e.cancelBubble = true; onSeatClick?.(i + 1, guest ?? null); }}
+        onclick={(e: any) => { if (!onSeatClick) return; e.cancelBubble = true; onSeatClick(i + 1, guest ?? null); }}
+        ontap={(e: any) => { if (!onSeatClick) return; e.cancelBubble = true; onSeatClick(i + 1, guest ?? null); }}
       >
         <!-- Hit area -->
         <Circle radius={SEAT_RADIUS + 4} fill="transparent" />

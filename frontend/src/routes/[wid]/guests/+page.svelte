@@ -5,13 +5,13 @@
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import { selectedGuest, isDrawerOpen, drawerStartEditing, drawerCreateMode, addToast, showSeatNumbers, weddingTables } from '#lib/stores/index.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
-  import { guestList, guestMap, guestLoadState, refreshGuests } from '#lib/stores/guestEvents.ts';
+  import { guestList, guestMap, guestLoadState, keepQueuedRows, refreshGuests } from '#lib/stores/guestEvents.ts';
   import { goto } from '$app/navigation';
   import { deleteGuest as apiDeleteGuest, queueDeleteGuests, updateGuest, assignSeat, unassignSeat, bulkImportGuests, fetchAllGuests, genId } from '#lib/api/guests.ts';
-  import { syncQueue } from '#lib/offline/queue.ts';
+  import { syncQueue, getQueue, QUEUE_CAP, nextByteChunk } from '#lib/offline/queue.ts';
   import type { GuestImportData } from '#lib/api/guests.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
-  import { parseCsv, csvToGuests, resolveImportTables, type CsvGuestRow } from '#lib/utils/csv.ts';
+  import { parseCsv, csvToGuests, dropImportedRows, pickImportAttempt, pushImportAttempt, recordImportWritten, reuseImportIds, resolveImportTables, writtenImportIds, type CsvGuestRow, type ImportAttempt } from '#lib/utils/csv.ts';
   import { downloadBlob } from '#lib/utils/download.ts';
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
   import { listTables } from '#lib/api/tables.ts';
@@ -24,7 +24,6 @@
   import { toGuest } from '#lib/utils/guestTransform.ts';
   import { tableName } from '#lib/utils/tableName.ts';
   import { tableHeadcount } from '#lib/utils/reservation.ts';
-  import { getQueue } from '#lib/offline/queue.ts';
   import Search from 'lucide-svelte/icons/search';
 import Download from 'lucide-svelte/icons/download';
 import Upload from 'lucide-svelte/icons/upload';
@@ -91,6 +90,20 @@ import Users from 'lucide-svelte/icons/users';
   let importing = $state(false);
   // Declared before the weddingId subscription below: its callback runs at once.
   let importReadId = 0;
+  // Latest import run: an earlier run's cleanup must not clear the busy flag of
+  // the one that replaced it (a success resets `importing` so the modal can be
+  // reopened, and the reopened import reuses the same flag).
+  let importRun = 0;
+  // Previews an import was sent with but did not finish, newest last. Their client ids must
+  // survive closing the modal, a bad pick and an unrelated import in between, or the rows an
+  // earlier chunk wrote import twice. Cleared only per finished attempt and on a wedding switch.
+  let unfinishedImports: ImportAttempt<GuestImportData>[] = [];
+  const UNFINISHED_IMPORT_CAP = 5;
+
+  // The unfinished import attempts of one wedding, oldest first.
+  function unfinished(w: string): GuestImportData[][] {
+    return unfinishedImports.filter((a) => a.wid === w).map((a) => a.rows);
+  }
 
   let wid = $state('');
 
@@ -100,10 +113,22 @@ import Users from 'lucide-svelte/icons/users';
       selectedIds = new Set();
       // Another wedding's parsed preview rows must not stay importable.
       importReadId++;
+      // The old import must not touch the flag of one started here.
+      importRun++;
+      importing = false;
+      // Another wedding's unfinished imports must not hand this one their ids.
+      unfinishedImports = [];
       importPreview = [];
       importFile = null;
       importError = '';
       showImportModal = false;
+      // A delete confirmed after this switch would target the old wedding's guest.
+      showDeleteConfirm = false;
+      deleteTarget = null;
+      // The move drawer holds the old wedding's guest: saving it would write
+      // that guest id into the new wedding.
+      showMoveModal = false;
+      moveGuest = null;
     }
     wid = v;
   });
@@ -275,44 +300,50 @@ import Users from 'lucide-svelte/icons/users';
     } catch (e: any) {
       addToast(e.message ?? 'Delete failed', 'error');
     }
-    contextMenu = null;
   }
 
   function requestDelete(guest: Guest) {
+    // Focus the trigger first: the menu item that opened this goes away in the same
+    // flush, and restoring focus to a removed element lands on <body> after Cancel.
+    menuReturnFocus?.focus();
     contextMenu = null;
     deleteTarget = guest;
     showDeleteConfirm = true;
   }
 
   async function confirmDelete() {
-    if (!deleteTarget) return;
+    const target = deleteTarget;
+    if (!target) return;
     showDeleteConfirm = false;
-    await deleteGuest(deleteTarget);
-    deleteTarget = null;
+    await deleteGuest(target);
+    // A dialog reopened for the same guest while this ran must keep its target.
+    if (!showDeleteConfirm) deleteTarget = null;
   }
 
   async function unassignGuest(guest: Guest) {
+    menuReturnFocus?.focus();
     contextMenu = null;
     unassignTarget = guest;
     showUnassignConfirm = true;
   }
 
   async function confirmUnassign() {
-    if (!unassignTarget) return;
+    const target = unassignTarget;
+    if (!target) return;
     showUnassignConfirm = false;
     // The dialog stays open across a wedding switch: the call belongs to the old one.
     const forWid = wid;
     try {
-      const status = await unassignSeat(forWid, unassignTarget.id);
+      const status = await unassignSeat(forWid, target.id);
       if (forWid !== wid) return;
       // A queued unassign is not on the server yet: do not claim it was applied.
-      if (status === 'queued') addToast(`${unassignTarget.name} unassign queued offline; not unassigned yet`, 'info');
-      else addToast(`${unassignTarget.name} unassigned from table`, 'success');
+      if (status === 'queued') addToast(`${target.name} unassign queued offline; not unassigned yet`, 'info');
+      else addToast(`${target.name} unassigned from table`, 'success');
     } catch (e: any) {
       if (forWid !== wid) return;
       addToast(e.message ?? 'Unassign failed', 'error');
     }
-    unassignTarget = null;
+    if (!showUnassignConfirm) unassignTarget = null;
   }
 
   function getMenuStyle(x: number, y: number): string {
@@ -325,6 +356,7 @@ import Users from 'lucide-svelte/icons/users';
 
   async function openMoveTable(guest: Guest) {
     const forWid = wid;
+    menuReturnFocus?.focus();
     moveGuest = guest;
     contextMenu = null;
     try {
@@ -356,7 +388,8 @@ import Users from 'lucide-svelte/icons/users';
       if (forWid !== wid) return;
       if (result === 'queued') addToast(`${guest.name} queued offline; not applied yet`, 'info');
       else addToast(`${guest.name} moved to table`, 'success');
-      showMoveModal = false;
+      // A drawer reopened for another guest meanwhile must stay open.
+      if (moveGuest === guest) showMoveModal = false;
     } catch (e: any) {
       addToast(e.message ?? 'Move failed', 'error');
     } finally {
@@ -387,6 +420,8 @@ import Users from 'lucide-svelte/icons/users';
     if (!file) return;
     importFile = file;
     importError = '';
+    // Ids to reuse come from the unfinished import this file retries (pickImportAttempt
+    // below), so closing the modal or importing another file in between keeps them.
     // A failed read must not leave the previous file's rows importable.
     importPreview = [];
     const readId = ++importReadId;
@@ -402,8 +437,11 @@ import Users from 'lucide-svelte/icons/users';
         }
         importError = dropped > 0 ? `${dropped} row(s) skipped: missing name or a value over the field limit.` : '';
         // IDs are minted once per file, so pressing Import again after a lost
-        // response skips the rows the server already wrote.
-        importPreview = guests.map(g => ({ ...g, id: genId() }));
+        // response skips the rows the server already wrote. A row picked again keeps
+        // its id; only a row with no unused match gets a new one.
+        // importPreview is empty here (cleared on pick), so only an unfinished attempt can match.
+        const previous = pickImportAttempt(guests, unfinished(wid)) ?? [];
+        importPreview = reuseImportIds(guests, previous, genId);
       } catch (err) {
         importError = `Failed to parse CSV file${err instanceof Error ? `: ${err.message}` : ''}.`;
       }
@@ -421,6 +459,13 @@ import Users from 'lucide-svelte/icons/users';
     if (importPreview.length === 0) return;
     // A wid switch mid-import must not import this preview into another wedding.
     const forWid = wid;
+    // Which opening of the modal this import belongs to: a later open must not
+    // be closed by this import's success.
+    const readId = importReadId;
+    // Snapshot: the file input stays usable, and a file picked while the requests
+    // below are in flight must not change what this import sends.
+    const preview = importPreview;
+    const run = ++importRun;
     importing = true;
     try {
       // Resolve against a fresh list: the layout's cached tables can be empty or
@@ -437,8 +482,11 @@ import Users from 'lucide-svelte/icons/users';
       // The store can be empty because its own load failed; the server would then
       // reject the whole import. Fetch an unshared fresh list for the headcount.
       let headcountGuests = allGuests;
+      // Client ids the server already holds, so a retry does not resolve them again.
+      let storedIds: string[] = [];
       try {
         const freshRows = (await fetchAllGuests(forWid, { shared: false })).map(toGuest);
+        storedIds = freshRows.map((g) => g.id);
         // A queued edit can be ahead of the server (unassign, delete, move). Keep
         // both the server row and the optimistic row for a queued guest: seats and
         // headcount may overcount, which leaves a CSV row unseated instead of
@@ -459,11 +507,16 @@ import Users from 'lucide-svelte/icons/users';
         for (let i = 0; i < g.pax; i++) seats.add(g.seatNumber + i);
         existingSeats[g.tableId] = seats;
       }
-      const { rows: resolved, unresolved } = resolveImportTables(importPreview, currentTables, existingPax, existingSeats);
+      // A retry re-sends rows an earlier chunk already wrote: the server skips their ids, but
+      // resolving them again counts their pax and seats twice. That holds for a row the user
+      // deleted since, which the guest list no longer carries.
+      const pending = dropImportedRows(preview, [...storedIds, ...writtenImportIds(unfinishedImports, forWid)]);
+      const alreadyImported = preview.length - pending.length;
+      const { rows: resolved, unresolved } = resolveImportTables(pending, currentTables, existingPax, existingSeats);
       if (unresolved > 0) {
         addToast(`${unresolved} row(s) kept unseated: table name missing or not found, seat already taken, or table capacity exceeded`, 'error');
       }
-      const result = await bulkImportGuests(forWid, resolved.map(g => ({
+      const rows = resolved.map(g => ({
         id: g.id,
         name: g.name,
         email: g.email,
@@ -474,12 +527,49 @@ import Users from 'lucide-svelte/icons/users';
         dietary: g.dietary,
         tableId: g.tableId,
         seatNum: g.seat,
-      })));
-      if (forWid !== wid) return;
-      addToast(`Imported ${result.imported} guest(s)${result.imported === 0 ? ' (already-present rows skipped)' : ''}`, 'success');
-      showImportModal = false;
-      importPreview = [];
-      importFile = null;
+      }));
+      // The server caps a request body at 1 MiB, so a large CSV goes up in
+      // byte-bounded chunks. Rows keep their client ids, so a retry is idempotent.
+      // Kept until this import completes: a partly written file must be reused with
+      // the same ids even after the modal is closed. A re-pick rebuilds the preview array, so
+      // pushImportAttempt replaces an entry by its ids rather than letting retries fill the list.
+      unfinishedImports = pushImportAttempt(unfinishedImports, forWid, preview, UNFINISHED_IMPORT_CAP);
+      let imported = 0;
+      for (let start = 0; start < rows.length; ) {
+        const chunk = nextByteChunk(rows, start);
+        try {
+          imported += (await bulkImportGuests(forWid, chunk)).imported;
+          // The server holds these ids now, so a later retry must not count them.
+          // shortcut: a chunk that commits but loses its response is not recorded; if the user then
+          // deletes those guests, a retry recounts their seats (data stays safe). Fix if seen in use.
+          unfinishedImports = recordImportWritten(unfinishedImports, forWid, preview, chunk);
+        } catch (e) {
+          if (imported > 0) {
+            throw new Error(`Imported ${imported} of ${rows.length} guest(s) before the import failed; retry is safe, the rows carry ids`);
+          }
+          throw e;
+        }
+        if (forWid !== wid || run !== importRun) return;
+        start += chunk.length;
+      }
+      if (forWid !== wid || run !== importRun) return;
+      const notes: string[] = [];
+      if (alreadyImported > 0) notes.push(`${alreadyImported} already imported`);
+      else if (imported === 0) notes.push('already-present rows skipped');
+      addToast(`Imported ${imported} guest(s)${notes.map((n) => `, ${n}`).join('')}`, 'success');
+      // Fully imported: every attempt that wrote any of these ids is done too. A leftover one
+      // would hand these ids to a later import, and the server skips them as already written.
+      const done = new Set(preview.map((r) => r.id));
+      unfinishedImports = unfinishedImports.filter((a) => !a.rows.some((r) => done.has(r.id)));
+      // The modal may have been reopened (importReadId bumped) while this ran.
+      if (importReadId === readId) {
+        showImportModal = false;
+        // The modal is closed: nothing is left to block, and the reseed below
+        // must not leave a reopened modal frozen behind its busy flags.
+        if (run === importRun) importing = false;
+        importPreview = [];
+        importFile = null;
+      }
       // Do not wait for the SSE echo: reseed so tables and seating update even
       // when the stream is down. Queued edits must survive, as in the layout.
       try {
@@ -494,14 +584,14 @@ import Users from 'lucide-svelte/icons/users';
             return;
           }
         }
-        await refreshGuests(async () => (await fetchAllGuests(forWid)).map(toGuest), forWid);
+        await refreshGuests(async () => keepQueuedRows((await fetchAllGuests(forWid)).map(toGuest), getQueue(forWid)), forWid);
       } catch {
         addToast('Imported guests; the list refreshes after queued edits sync', 'error');
       }
     } catch (e: any) {
       addToast(isNetworkError(e) ? 'Import timed out or the connection dropped; safe to retry — the rows carry ids' : e.message || 'Import failed', 'error');
     } finally {
-      importing = false;
+      if (run === importRun) importing = false;
     }
   }
 
@@ -512,17 +602,18 @@ import Users from 'lucide-svelte/icons/users';
   let bulkMoveTableId = $state('');
   let bulkMoveSeatStart = $state(1);
   let bulkMoveSaving = $state(false);
+  let bulkDeleting = $state(false);
 
   // Only the topmost dialog handles Escape: the move drawer and menu register
   // their own, these two are inline modals.
   $effect(() => {
     if (!showBulkMoveModal) return;
-    return registerEscape(() => showBulkMoveModal = false);
+    return registerEscape(() => { if (!bulkMoveSaving) showBulkMoveModal = false; });
   });
 
   $effect(() => {
     if (!showImportModal) return;
-    return registerEscape(() => showImportModal = false);
+    return registerEscape(() => { if (!importing) showImportModal = false; });
   });
 
   function requestBulkDelete() {
@@ -531,8 +622,14 @@ import Users from 'lucide-svelte/icons/users';
   }
 
   async function confirmBulkDelete() {
+    if (bulkDeleting) return;
     showBulkDeleteConfirm = false;
-    await bulkDelete();
+    bulkDeleting = true;
+    try {
+      await bulkDelete();
+    } finally {
+      bulkDeleting = false;
+    }
   }
 
   async function bulkDelete() {
@@ -636,6 +733,13 @@ import Users from 'lucide-svelte/icons/users';
       return;
     }
     const seatsNeeded = moving.reduce((sum, g) => sum + g.pax, 0);
+    // Offline each guest queues a move, and one already in the target table queues
+    // two. Refuse before the loop: a full queue throws mid-loop, where the rollback
+    // cannot queue either and half the batch stays moved.
+    if (getQueue(forWid).length + 2 * moving.length > QUEUE_CAP) {
+      addToast(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before moving ${moving.length} guests`, 'error');
+      return;
+    }
     // The server caps a table by total pax (seated or not), so seat numbers alone
     // understate it: reject here instead of failing mid-loop after partial moves.
     const headcount = tableHeadcount(allGuests.filter(g => !selectedIds.has(g.id)), bulkMoveTableId);
@@ -739,8 +843,8 @@ import Users from 'lucide-svelte/icons/users';
   {#if selectedIds.size > 0}
     <div class="mb-4 px-4 py-3 bg-red-50 border border-red-100 rounded-xl flex items-center gap-3 text-sm">
       <span class="font-semibold text-red">{selectedIds.size} selected</span>
-      <button onclick={openBulkMove} class="px-3 py-1.5 bg-white/90 border border-black/[0.06] rounded-lg text-xs font-medium hover:bg-gray-50">Move Table</button>
-      <button onclick={requestBulkDelete} class="px-3 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-medium text-red hover:bg-red-50">Delete</button>
+      <button onclick={openBulkMove} disabled={bulkDeleting} class="px-3 py-1.5 bg-white/90 border border-black/[0.06] rounded-lg text-xs font-medium hover:bg-gray-50 disabled:opacity-50">Move Table</button>
+      <button onclick={requestBulkDelete} disabled={bulkDeleting} class="px-3 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-medium text-red hover:bg-red-50 disabled:opacity-50">Delete</button>
     </div>
   {/if}
 
@@ -787,7 +891,7 @@ import Users from 'lucide-svelte/icons/users';
             <tr class="bg-gray-50 border-b border-gray-200">
               <th class="pl-5 pr-3 py-3 text-left">
                 <label class="w-11 h-11 -my-2 flex items-center justify-center cursor-pointer">
-                  <input type="checkbox" aria-label="Select all guests" checked={allVisibleSelected} onchange={toggleSelectAll} class="rounded w-6 h-6" />
+                  <input type="checkbox" aria-label="Select all guests" checked={allVisibleSelected} onchange={toggleSelectAll} disabled={bulkDeleting} class="rounded w-6 h-6" />
                 </label>
               </th>
               {#each columns as col}
@@ -815,7 +919,7 @@ import Users from 'lucide-svelte/icons/users';
               >
                 <td class="pl-5 pr-3 py-3.5" onclick={(e) => e.stopPropagation()}>
                   <label class="w-11 h-11 -my-2 flex items-center justify-center cursor-pointer">
-                    <input type="checkbox" aria-label="Select {guest.name}" checked={selectedIds.has(guest.id)} onchange={() => toggleSelect(guest.id)} class="rounded w-6 h-6" />
+                    <input type="checkbox" aria-label="Select {guest.name}" checked={selectedIds.has(guest.id)} onchange={() => toggleSelect(guest.id)} disabled={bulkDeleting} class="rounded w-6 h-6" />
                   </label>
                 </td>
                 <td class="px-4 py-3.5">
@@ -866,7 +970,7 @@ import Users from 'lucide-svelte/icons/users';
 {#if showBulkMoveModal}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="fixed inset-0 z-[700] flex items-center justify-center bg-black/30 backdrop-blur-md" onclick={() => showBulkMoveModal = false}>
+  <div class="fixed inset-0 z-[700] flex items-center justify-center bg-black/30 backdrop-blur-md" onclick={() => { if (!bulkMoveSaving) showBulkMoveModal = false; }}>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div use:trapFocus role="dialog" aria-modal="true" aria-label="Move {selectedIds.size} guests" tabindex="-1" class="bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-md p-6" onclick={(e) => e.stopPropagation()}>
@@ -902,7 +1006,7 @@ import Users from 'lucide-svelte/icons/users';
         {/if}
       </div>
       <div class="flex justify-end gap-2">
-        <button onclick={() => showBulkMoveModal = false} class="px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 rounded-lg">Cancel</button>
+        <button onclick={() => showBulkMoveModal = false} disabled={bulkMoveSaving} class="px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 rounded-lg disabled:opacity-50">Cancel</button>
         {#if tables.length > 0}
           <button onclick={confirmBulkMove} disabled={!bulkMoveTableId || bulkMoveSaving}
             class="px-4 py-2 text-sm font-medium text-white bg-red rounded-lg hover:bg-red-light disabled:opacity-50 transition-colors">
@@ -926,7 +1030,7 @@ import Users from 'lucide-svelte/icons/users';
     class="fixed z-[600] bg-white/95 backdrop-blur-xl border border-black/[0.06] rounded-xl shadow-xl py-1.5 min-w-[180px]"
     style={getMenuStyle(contextMenu.x, contextMenu.y)} onclick={(e) => e.stopPropagation()}
     onkeydown={menuKeydown}>
-    <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => { $drawerStartEditing = true; openGuest(contextMenu!.guest); contextMenu = null; }}>
+    <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => { menuReturnFocus?.focus(); $drawerStartEditing = true; openGuest(contextMenu!.guest); contextMenu = null; }}>
       <Pencil class="w-4 h-4" /> Edit
     </button>
     <button type="button" role="menuitem" class="w-full flex items-center gap-2.5 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50" onclick={() => openMoveTable(contextMenu!.guest)}>
@@ -963,11 +1067,11 @@ import Users from 'lucide-svelte/icons/users';
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => showImportModal = false} role="presentation"></div>
+    <div class="absolute inset-0 bg-black/30 backdrop-blur-md" onclick={() => { if (!importing) showImportModal = false; }} role="presentation"></div>
     <div use:trapFocus role="dialog" aria-modal="true" aria-label="Import guests from CSV" tabindex="-1" class="relative bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
       <div class="flex items-center justify-between p-5 border-b border-gray-100">
         <h3 class="font-bold text-gray-900">Import Guests from CSV</h3>
-        <button onclick={() => showImportModal = false} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors">
+        <button onclick={() => showImportModal = false} disabled={importing} aria-label="Close" class="w-11 h-11 rounded-lg flex items-center justify-center hover:bg-gray-100 transition-colors disabled:opacity-50">
           <X class="w-4 h-4 text-gray-500" />
         </button>
       </div>
@@ -975,8 +1079,8 @@ import Users from 'lucide-svelte/icons/users';
         <p class="text-sm text-gray-600">Upload a CSV file with columns: <strong>name</strong> (required), email, pax, rsvp, vip, notes, dietary, table, seat</p>
 
         <div class="border-2 border-dashed border-gray-200 rounded-xl p-6 text-center hover:border-red/50 transition-colors">
-          <input type="file" accept=".csv" onchange={handleImportFile} class="sr-only peer" id="csv-input" />
-          <label for="csv-input" class="block cursor-pointer rounded-lg peer-focus-visible:ring-2 peer-focus-visible:ring-red">
+          <input type="file" accept=".csv" onchange={handleImportFile} disabled={importing} class="sr-only peer" id="csv-input" />
+          <label for="csv-input" class="block rounded-lg peer-focus-visible:ring-2 peer-focus-visible:ring-red {importing ? 'pointer-events-none opacity-50' : 'cursor-pointer'}">
             <FileText class="w-8 h-8 text-gray-500 mx-auto mb-2" />
             {#if importFile}
               <p class="text-sm font-semibold text-gray-900">{importFile.name}</p>
@@ -1038,8 +1142,8 @@ import Users from 'lucide-svelte/icons/users';
             <Upload class="w-4 h-4" /> Import {importPreview.length} Guests
           {/if}
         </button>
-        <button onclick={() => showImportModal = false}
-          class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors">
+        <button onclick={() => showImportModal = false} disabled={importing}
+          class="px-5 py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50">
           Cancel
         </button>
       </div>

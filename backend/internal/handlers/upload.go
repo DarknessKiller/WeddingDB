@@ -61,14 +61,12 @@ const (
 	lockRetryDelay    = 25 * time.Millisecond
 )
 
-// statfs is syscall.Statfs behind a variable so tests can force a full disk
-// without filling one.
-var statfs = syscall.Statfs
-
-type UploadHandler struct{}
+type UploadHandler struct {
+	statfs func(string, *syscall.Statfs_t) error
+}
 
 func NewUploadHandler() *UploadHandler {
-	return &UploadHandler{}
+	return &UploadHandler{statfs: syscall.Statfs}
 }
 
 // closeLogged closes c and logs a failure the caller cannot act on.
@@ -197,7 +195,7 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 	// inodes; either truncates the write. Statfs failure is not fatal: best
 	// effort only.
 	var st syscall.Statfs_t
-	if err := statfs(uploadDir, &st); err != nil {
+	if err := h.statfs(uploadDir, &st); err != nil {
 		slog.Warn("upload storage check failed", "err", err)
 	} else if st.Bavail*uint64(st.Bsize) < minUploadFreeBytes || (st.Files > 0 && st.Ffree == 0) {
 		return nil, fuego.HTTPError{Status: http.StatusInsufficientStorage, Title: "Upload storage is full"}
@@ -263,19 +261,20 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 
 	// Append hash to index file, under the lock taken before the lookup.
 	f, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		// Index write failure is non-critical: the file is already saved.
-		slog.Warn("upload index append unavailable", "err", err)
-	} else {
-		if _, err := fmt.Fprintf(f, "%s %s\n", hash, filename); err != nil {
-			slog.Warn("write upload index failed", "err", err)
-		}
-		// The file is already fsynced: an unsynced index line would make
-		// prune-uploads treat a live file as an orphan after 24h.
-		if err := f.Sync(); err != nil {
-			slog.Warn("sync upload index failed", "err", err)
+	if err == nil {
+		if _, err = fmt.Fprintf(f, "%s %s\n", hash, filename); err == nil {
+			// The file is already fsynced: an unsynced index line would make
+			// prune-uploads treat a live file as an orphan after 24h.
+			err = f.Sync()
 		}
 		closeLogged(f)
+	}
+	if err != nil {
+		// An unindexed file is pruned after 24h while the client still uses its
+		// URL, so the upload fails and the file goes with it.
+		slog.Warn("write upload index failed", "err", err)
+		removeLogged(filePath)
+		return nil, fuego.InternalServerError{Title: "Failed to save file"}
 	}
 
 	c.SetStatus(201)

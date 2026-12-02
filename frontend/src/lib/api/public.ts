@@ -24,7 +24,7 @@ export async function publicListGuests(opts: { signal?: AbortSignal; wid?: strin
 	const all: Guest[] = [];
 	let cursor: string | undefined;
 	do {
-		const res = await fetch(`/api/public/weddings/${wid}/guests?limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {
+		const res = await fetch(`/api/public/weddings/${wid}/guests?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {
 			// A hung request would block every later kiosk poll; cap it.
 			signal: withTimeout(15_000, opts.signal)
 		});

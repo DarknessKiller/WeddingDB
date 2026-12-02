@@ -33,7 +33,7 @@ function setQueue(wid: string, q: QueuedMutation[]) {
 	}
 }
 
-const QUEUE_CAP = 500;
+export const QUEUE_CAP = 500;
 
 // A create that keeps failing (seat taken, table full) is fixed by a later edit
 // only if the edit reaches the create itself: folded in, the next drain sends the
@@ -110,12 +110,9 @@ export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<v
 		}
 	}
 	const full = () => new Error(`Offline queue full (${QUEUE_CAP} edits): reconnect to sync before making more changes`);
-	const write = (batch: QueuedMutation[], refuse: boolean) => {
+	const write = (batch: QueuedMutation[]) => {
 		const q = getQueue(wid);
-		if (q.length + batch.length > QUEUE_CAP) {
-			if (refuse) throw full();
-			return;
-		}
+		if (q.length + batch.length > QUEUE_CAP) throw full();
 		for (const m of batch) {
 			foldIntoCreate(q, m);
 			q.push(m);
@@ -124,9 +121,12 @@ export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<v
 		notifyChanged();
 	};
 	// Persist synchronously first, as enqueue does: a reload right after keeps them.
-	write(ms, true);
+	write(ms);
 	// Then merge again under the lock, serialized across tabs.
 	if (typeof navigator !== 'undefined' && navigator.locks) {
+		// A locked overflow must reach the caller like the unlocked one: returning
+		// silently would lose edits the caller already counted as queued.
+		let overflow: Error | null = null;
 		return navigator.locks.request(qkey(wid), () => {
 			const q = getQueue(wid);
 			// The unlocked write above is already in storage for this tab; only a
@@ -134,8 +134,18 @@ export async function enqueueBatch(wid: string, ms: QueuedMutation[]): Promise<v
 			// unchanged queue would fire a second notifyChanged for nothing.
 			const rest = ms.filter((m) => !q.some((x) => x.mutationId === m.mutationId));
 			if (!rest.length) return;
-			write(rest, false);
-		}).catch(() => {});
+			try { write(rest); } catch (e) {
+				overflow = e as Error;
+				// All-or-nothing: the caller treats the batch as refused and skips its
+				// optimistic patch, so the part only this tab queued must not sync later.
+				try {
+					const ids = new Set(ms.map((m) => m.mutationId));
+					setQueue(wid, getQueue(wid).filter((x) => !ids.has(x.mutationId)));
+					notifyChanged();
+				} catch { /* storage full: the overflow still reaches the caller */ }
+			}
+		}).catch(() => {})
+			.then(() => { if (overflow) throw overflow; });
 	}
 }
 
@@ -207,16 +217,21 @@ const SYNC_CHUNK = 100;
 const SYNC_CHUNK_BYTES = 900_000;
 const utf8 = new TextEncoder();
 
-/** Mutations from `start`, up to SYNC_CHUNK of them and SYNC_CHUNK_BYTES; always at least one. */
-export function nextChunk(q: QueuedMutation[], start: number): QueuedMutation[] {
+/** Items from `start` under the body cap, at most `max` of them; always at least one. */
+export function nextByteChunk<T>(items: T[], start: number, max = Infinity): T[] {
 	let end = start;
 	let bytes = 0;
-	while (end < q.length && end - start < SYNC_CHUNK) {
-		bytes += utf8.encode(JSON.stringify(q[end])).length + 1;
+	while (end < items.length && end - start < max) {
+		bytes += utf8.encode(JSON.stringify(items[end])).length + 1;
 		if (bytes > SYNC_CHUNK_BYTES && end > start) break;
 		end++;
 	}
-	return q.slice(start, end);
+	return items.slice(start, end);
+}
+
+/** Mutations from `start`, up to SYNC_CHUNK of them and SYNC_CHUNK_BYTES; always at least one. */
+export function nextChunk(q: QueuedMutation[], start: number): QueuedMutation[] {
+	return nextByteChunk(q, start, SYNC_CHUNK);
 }
 
 export type SyncSummary = { applied: number; skipped: number; dropped: number };
@@ -255,13 +270,36 @@ export function syncQueue(wid: string): Promise<SyncSummary> {
 	return run;
 }
 
+// A dropped create takes every later edit to that guest with it: the server has no
+// such row, so each one answers "not found" without a retryable flag (so it counts
+// as retryable) on every drain, pinning the queue at a count that never reaches 0.
+function guestSiblings(wid: string, droppedIds: string[]): string[] {
+	const s = new Set(droppedIds);
+	const q = getQueue(wid);
+	const gone = new Set(q.filter((m) => m.op === 'create' && s.has(m.mutationId)).map((m) => m.guestId));
+	return gone.size ? q.filter((m) => gone.has(m.guestId)).map((m) => m.mutationId) : [];
+}
+
 async function drainQueue(wid: string): Promise<SyncSummary> {
 	const q = getQueue(wid);
 	let applied = 0, skipped = 0, dropped = 0;
 	let retryReason = '';
+	// Mutations this drain already dropped: the queue snapshot above still holds them.
+	const gone = new Set<string>();
+	// The ids to dequeue for this batch, plus the guest siblings of any dropped create;
+	// `extra` is how many siblings that added, so the summary and toast count them.
+	// A sibling the server already reported on (`done`) is dequeued, not counted twice.
+	const withDropped = (ids: string[], done: string[] = []) => {
+		const lost = guestSiblings(wid, ids).filter((id) => !gone.has(id) && !ids.includes(id) && !done.includes(id));
+		for (const id of lost) gone.add(id);
+		dropped += lost.length;
+		return { ids: [...ids, ...lost], extra: lost.length };
+	};
 	for (let start = 0; start < q.length; ) {
-		const chunk = nextChunk(q, start);
-		start += chunk.length;
+		const raw = nextChunk(q, start);
+		start += raw.length;
+		const chunk = raw.filter((m) => !gone.has(m.mutationId));
+		if (!chunk.length) continue;
 		const res = await apiFetch(`/api/weddings/${wid}/guests/sync`, {
 			method: 'POST',
 			body: JSON.stringify({ mutations: chunk })
@@ -275,15 +313,20 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 			// 413 is our chunking, not the edits: keep them for the next drain.
 			// 408 and 425 are transient: the same edits can succeed on a retry.
 			if (res.status >= 400 && res.status < 500 && ![401, 403, 408, 413, 425, 429].includes(res.status)) {
-				await dequeueByIds(wid, chunk.map((m) => m.mutationId));
-				addToast(`${chunk.length} offline edit${chunk.length === 1 ? '' : 's'} discarded: ${rejectionReason(t)}`, 'error');
+				const d = withDropped(chunk.map((m) => m.mutationId));
+				await dequeueByIds(wid, d.ids);
+				const n = chunk.length + d.extra;
+				addToast(`${n} offline edit${n === 1 ? '' : 's'} discarded: ${rejectionReason(t)}`, 'error');
 				continue;
 			}
 			throw new Error(`sync failed ${res.status} ${t}`);
 		}
 		const data = await res.json() as { results: { guestId: string; status: string; serverRecord?: GuestResponse; reason?: string; retryable?: boolean }[] };
 		const doneIds: string[] = [];
+		const droppedIds: string[] = [];
 		const droppedReasons: string[] = [];
+		const retryIds: string[] = [];
+		let chunkRetry = '';
 		for (let i = 0; i < chunk.length && i < data.results.length; i++) {
 			const r = data.results[i];
 			if (r.status === 'applied') { applied++; doneIds.push(chunk[i].mutationId); }
@@ -295,18 +338,25 @@ async function drainQueue(wid: string): Promise<SyncSummary> {
 			} else if (r.status === 'failed' && r.retryable === false) {
 				// Validation or business rejection: re-sending it can never succeed,
 				// so it must leave the queue for the rest to drain.
-				dropped++; doneIds.push(chunk[i].mutationId);
+				dropped++; doneIds.push(chunk[i].mutationId); droppedIds.push(chunk[i].mutationId);
 				if (r.reason) droppedReasons.push(r.reason);
 			} else if (r.status === 'failed') {
-				retryReason ||= r.reason || 'the server refused it for now';
+				retryIds.push(chunk[i].mutationId);
+				chunkRetry ||= r.reason || 'the server refused it for now';
 			}
 		}
 		// Fewer results than edits means the server never reported on the rest:
 		// say so instead of leaving the queue quietly stalled.
 		if (data.results.length < chunk.length) retryReason ||= 'server returned fewer results than edits';
-		await dequeueByIds(wid, doneIds);
-		if (droppedReasons.length) {
-			addToast(`${droppedReasons.length} offline edit${droppedReasons.length === 1 ? '' : 's'} discarded: ${droppedReasons[0]}`, 'error');
+		const d = withDropped(droppedIds, doneIds);
+		await dequeueByIds(wid, [...doneIds, ...d.ids]);
+		// A sibling that left with its dropped create is not still queued: no warning for it.
+		const queuedNow = new Set(d.ids);
+		if (retryIds.some((id) => !queuedNow.has(id))) retryReason ||= chunkRetry;
+		// A create with no reason still takes its siblings: count them, or they vanish silently.
+		const discarded = droppedIds.length + d.extra;
+		if (discarded) {
+			addToast(`${discarded} offline edit${discarded === 1 ? '' : 's'} discarded: ${droppedReasons[0] ?? 'rejected by the server'}`, 'error');
 		}
 	}
 	if (skipped) addToast(`${skipped} offline edit${skipped === 1 ? '' : 's'} reverted: newer changes won`, 'info');
@@ -343,7 +393,10 @@ export async function claimQueues(
 			try { await syncQueue(wid); } catch {}
 		}
 		const left = queuedWeddings();
-		const count = left.reduce((n, wid) => n + getQueue(wid).length, 0);
+		// The exact mutations offered for discard: an edit another tab queues while the
+		// dialog is open must survive it, so only these ids may go.
+		const counted = new Map(left.map((wid) => [wid, new Set(getQueue(wid).map((m) => m.mutationId))]));
+		const count = [...counted.values()].reduce((n, s) => n + s.size, 0);
 		const prevLabel = localStorage.getItem(OWNER_LABEL_KEY) || 'the previous account';
 		// The previous account's cached guest lists hold emails and angbao amounts.
 		// Caches are not edits: they go even when the discard is declined.
@@ -351,12 +404,29 @@ export async function claimQueues(
 		// Declined: keep the edits. The owner still moves to this user, so the old
 		// owner returning later clears this user's caches and is asked again.
 		if (!count || confirmDiscard(count, prevLabel)) {
-			for (const wid of left) localStorage.removeItem(qkey(wid));
+			for (const wid of left) await discardQueued(wid, counted.get(wid)!);
 			notifyChanged();
 		}
 	}
 	localStorage.setItem(OWNER_KEY, ownerId);
 	localStorage.setItem(OWNER_LABEL_KEY, maskEmail(email));
+}
+
+/** Drop the mutations counted before the confirm, keeping any queued since. */
+// shortcut: another tab's unlocked enqueue write that read the queue before this discard can bring discarded ids back; add a discarded-id filter if that is seen.
+function discardQueued(wid: string, ids: Set<string>): void | Promise<void> {
+	const write = () => {
+		try {
+			const q = getQueue(wid).filter((m) => !ids.has(m.mutationId));
+			if (q.length) setQueue(wid, q); else localStorage.removeItem(qkey(wid));
+		} catch {}
+	};
+	// Same lock as enqueue: an unlocked remove could delete an edit another tab is
+	// writing right now.
+	if (typeof navigator !== 'undefined' && navigator.locks) {
+		return navigator.locks.request(qkey(wid), write).catch(() => {});
+	}
+	write();
 }
 
 function queuedWeddings(): string[] {

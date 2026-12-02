@@ -96,15 +96,19 @@ import MapPin from 'lucide-svelte/icons/map-pin';
     };
   }
 
+  let togglingSeats = $state(false);
   async function toggleSeatNumbers() {
-    if (!wedding) return;
+    if (!wedding || togglingSeats) return;
     const next = !$showSeatNumbers;
     setShowSeatNumbers(wedding.id, next);
+    togglingSeats = true;
     try {
       await updateKioskSettings(wedding.id, { showSeatNumbers: next }); // omitted fields stay unchanged, so unsaved form edits are not sent
     } catch (e: any) {
       setShowSeatNumbers(wedding.id, !next);
       addToast(e.message ?? 'Failed to save', 'error');
+    } finally {
+      togglingSeats = false;
     }
   }
   async function handleSave() {
@@ -125,7 +129,6 @@ import MapPin from 'lucide-svelte/icons/map-pin';
       loadedKiosk = sent;
       wedding = updated;
       weddingTitle.set(updated.name ?? '');
-      setShowSeatNumbers(updated.id, updated.showSeatNumbers ?? false);
       weddingNameEdit = updated.name;
       addToast('Kiosk settings saved', 'success');
     } catch (e: any) {
@@ -322,6 +325,7 @@ import MapPin from 'lucide-svelte/icons/map-pin';
             <p class="text-xs text-gray-500">Display individual seat numbers on the kiosk, check-in, and admin screens</p>
           </div>
           <button onclick={toggleSeatNumbers}
+            disabled={togglingSeats}
             aria-label="Toggle seat numbers"
             role="switch"
             aria-checked={$showSeatNumbers}

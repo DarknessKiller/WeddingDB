@@ -5,10 +5,10 @@ import (
 	"log"
 	"math"
 	"strconv"
-	"weddingdb/internal/middleware"
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
 	"weddingdb/internal/services"
+	"weddingdb/internal/utils"
 
 	"github.com/go-fuego/fuego"
 	"github.com/google/uuid"
@@ -94,6 +94,12 @@ func (h *LayoutHandler) Get(c fuego.ContextNoBody) (any, error) {
 	}, nil
 }
 
+// layoutTooManyElementsTitle is the one message for the stored-total cap, so the
+// frontend shows one wording.
+func layoutTooManyElementsTitle() string {
+	return "Too many elements (max " + strconv.Itoa(services.MaxLayoutElements) + ")"
+}
+
 func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error) {
 	ctx := c.Context()
 	body, err := c.Body()
@@ -109,9 +115,6 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 	}
 	if body.HallWidth > services.MaxLayoutDimension || body.HallHeight > services.MaxLayoutDimension {
 		return nil, fuego.BadRequestError{Title: "HallWidth and HallHeight must be at most " + strconv.Itoa(services.MaxLayoutDimension)}
-	}
-	if len(body.Elements) > services.MaxLayoutElements {
-		return nil, fuego.BadRequestError{Title: "Too many elements (max 200)"}
 	}
 	for _, e := range body.Elements {
 		if e.X < 0 || e.X > 100 || e.Y < 0 || e.Y > 100 {
@@ -133,7 +136,7 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 	tables := make([]models.TableUpdate, 0, len(body.Tables))
 	tableIDs := make(map[string]bool, len(body.Tables))
 	for _, t := range body.Tables {
-		id, err := middleware.DecodeWIDString(t.ID)
+		id, err := utils.DecodeUUID(t.ID)
 		if err != nil {
 			return nil, fuego.BadRequestError{Title: "Invalid table id"}
 		}
@@ -178,7 +181,7 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 			Opacity: opacity, ZIndex: e.ZIndex,
 		}
 		if e.ID != "" {
-			id, err := middleware.DecodeWIDString(e.ID)
+			id, err := utils.DecodeUUID(e.ID)
 			if err != nil {
 				return nil, fuego.BadRequestError{Title: "Invalid element id"}
 			}
@@ -198,7 +201,7 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 	if body.KnownElementIDs != nil {
 		knownElementIDs = make([]uuid.UUID, 0, len(body.KnownElementIDs))
 		for _, id := range body.KnownElementIDs {
-			known, err := middleware.DecodeWIDString(id)
+			known, err := utils.DecodeUUID(id)
 			if err != nil {
 				return nil, fuego.BadRequestError{Title: "Invalid known element id"}
 			}
@@ -211,6 +214,9 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 		}
 		if errors.Is(err, repository.ErrLayoutElementNotFound) {
 			return nil, fuego.NotFoundError{Title: "Element not found"}
+		}
+		if errors.Is(err, repository.ErrLayoutTooManyElements) {
+			return nil, fuego.BadRequestError{Title: layoutTooManyElementsTitle()}
 		}
 		if errors.Is(err, services.ErrTableNotFound) || errors.Is(err, repository.ErrLayoutTableNotFound) {
 			return nil, fuego.NotFoundError{Title: "Table not found"}

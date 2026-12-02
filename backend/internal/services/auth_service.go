@@ -38,6 +38,7 @@ type AuthService struct {
 	tokenRepo   *repository.TokenRepo
 	secret      []byte
 	redisClient *redis.Client
+	compareHash func([]byte, []byte) error
 }
 
 func NewAuthService(
@@ -53,6 +54,7 @@ func NewAuthService(
 		tokenRepo:   tokenRepo,
 		secret:      []byte(secret),
 		redisClient: redisClient,
+		compareHash: bcrypt.CompareHashAndPassword,
 	}
 }
 
@@ -66,9 +68,6 @@ type LoginResult struct {
 	ForcePasswordChange bool
 }
 
-// compareHash is bcrypt.CompareHashAndPassword; tests swap it to count calls.
-var compareHash = bcrypt.CompareHashAndPassword
-
 // dummyHash lets unknown-email logins spend the same bcrypt time as real ones.
 // It only removes the login timing signal: register still answers 409 for a
 // taken email, so account existence is not secret. Register is rate limited.
@@ -81,9 +80,16 @@ var dummyHash = sync.OnceValue(func() []byte {
 })
 
 func (s *AuthService) Login(ctx context.Context, email, password string) (*LoginResult, error) {
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would be reported as an outage. No account holds such an address, so it is
+	// a wrong credential; the dummy compare keeps the timing flat.
+	if !validText(email) {
+		s.compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
+		return nil, ErrInvalidCredentials
+	}
 	admin, err := s.adminRepo.FindByEmail(ctx, email)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
+		s.compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
@@ -91,14 +97,14 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*Login
 	}
 	// Read the version before the hash we verify: a reset that lands mid-login
 	// writes the hash before its bump, so tokens minted here are already stale.
-	tv, err := s.GetTokenVersion(ctx, admin.ID)
+	tv, err := s.mintTokenVersion(ctx, admin.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read token version: %w", err)
 	}
 	if admin, err = s.adminRepo.FindByID(ctx, admin.ID); err != nil {
 		return nil, fmt.Errorf("reload admin for login: %w", err)
 	}
-	if err := compareHash([]byte(admin.Password), []byte(password)); err != nil {
+	if err := s.compareHash([]byte(admin.Password), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
 	}
 	accessToken, err := s.signAccessToken(admin, nil, tv)
@@ -144,9 +150,14 @@ func (s *AuthService) sessionResult(ctx context.Context, admin *models.AdminUser
 
 // SelectWedding generates a new access token with the selected wedding embedded.
 func (s *AuthService) SelectWedding(ctx context.Context, adminID uuid.UUID, refreshToken string, weddingID uuid.UUID) (string, error) {
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would read as an outage instead of a bad token.
+	if !validText(refreshToken) {
+		return "", ErrTokenRejected
+	}
 	// Version first: an unassign or role change that lands after these reads
 	// bumps past tv, so the token minted below is already stale.
-	tv, err := s.GetTokenVersion(ctx, adminID)
+	tv, err := s.mintTokenVersion(ctx, adminID)
 	if errors.Is(err, ErrTokenRejected) {
 		return "", ErrAdminNotFound
 	}
@@ -194,6 +205,11 @@ const refreshGraceWindow = 60 * time.Second
 // oldAccessToken is the previous access token (from Authorization header) — its JTI is blacklisted
 // to prevent concurrent use after rotation.
 func (s *AuthService) Refresh(ctx context.Context, refreshTokenStr string, oldAccessToken string) (*LoginResult, error) {
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would read as an outage instead of a bad credential.
+	if !validText(refreshTokenStr) {
+		return nil, fmt.Errorf("invalid refresh token: %w", ErrTokenRejected)
+	}
 	// Blacklist old access token JTI first — failure here leaves no token state mutated
 	if oldAccessToken != "" {
 		if oldClaims, err := s.parseTokenClaims(oldAccessToken); err == nil && oldClaims != nil {
@@ -219,7 +235,7 @@ func (s *AuthService) Refresh(ctx context.Context, refreshTokenStr string, oldAc
 	// The row carries the version it was minted under. A Rotate that committed
 	// after a revoke bump can leave such a row behind; reject it here instead of
 	// minting a successor for a session that is already over.
-	tv, err := s.GetTokenVersion(ctx, admin.ID)
+	tv, err := s.mintTokenVersion(ctx, admin.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +312,7 @@ func (s *AuthService) resumeRotation(ctx context.Context, consumed *models.Refre
 
 	// The successor must not be older than the live version; otherwise it was minted
 	// before a revoke bump and the session is already over.
-	current, err := s.GetTokenVersion(ctx, admin.ID)
+	current, err := s.mintTokenVersion(ctx, admin.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +395,7 @@ func (s *AuthService) CheckLoginIPRate(ctx context.Context, ip string) error {
 		return nil
 	}
 	if n >= 10 {
-		return errors.New("too many attempts, please try again later")
+		return errTooManyAttempts
 	}
 	return nil
 }
@@ -440,7 +456,7 @@ func (s *AuthService) reserveAttempt(ctx context.Context, key string, limit int6
 		return nil
 	}
 	if n > limit {
-		return errors.New("too many attempts, please try again later")
+		return errTooManyAttempts
 	}
 	return nil
 }
@@ -466,6 +482,12 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string, accessTok
 				slog.Warn("blacklist access token at logout failed", "user", claims.Subject, "err", err)
 			}
 		}
+	}
+	// Postgres rejects a NUL byte or invalid UTF-8 with SQLSTATE 22021, which
+	// would read as an outage instead of a bad token. There is nothing to delete:
+	// logout of an unknown token is not an error.
+	if !validText(refreshToken) {
+		return nil
 	}
 	// Logging out with an already-consumed token is not an error, but the
 	// successor it was rotated into must die with it.
@@ -579,6 +601,23 @@ func (s *AuthService) GetTokenVersion(ctx context.Context, userID uuid.UUID) (in
 		return 0, err
 	}
 	return s.redisClient.Get(ctx, key).Int()
+}
+
+// mintTokenVersion returns the version to stamp on a newly minted token: the
+// larger of the cached version and the durable copy, raised through Redis so a
+// snapshot older than Postgres cannot mint tokens the database already rejects.
+// Only the raise is limited to mint paths: ValidateToken reads the cache plus its
+// own durable primary-key check and never writes the key.
+func (s *AuthService) mintTokenVersion(ctx context.Context, userID uuid.UUID) (int, error) {
+	if s.adminRepo == nil {
+		return s.GetTokenVersion(ctx, userID)
+	}
+	stored, err := s.adminRepo.TokenVersion(ctx, userID)
+	if err != nil {
+		return 0, lookupErr("load token version", err)
+	}
+	key := fmt.Sprintf("user:%s:tv", userID.String())
+	return raiseTVScript.Run(ctx, s.redisClient, []string{key}, stored).Int()
 }
 
 // raiseTVScript sets KEYS[1] to ARGV[1] unless it already holds more, so a

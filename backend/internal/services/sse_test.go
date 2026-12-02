@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
@@ -358,6 +359,41 @@ func TestSSEHub_PublishWithNoReceiverReconnectsClients(t *testing.T) {
 	case <-client.Done:
 		t.Fatal("client was asked to reconnect although it got the event directly")
 	default:
+	}
+}
+
+// A dropped pubsub connection re-subscribes on its own, and events published
+// during the gap are gone. The hub must close local streams on the re-subscribe
+// so each client reconnects and refetches a snapshot.
+func TestSSEHub_ResubscribeClosesLocalStreams(t *testing.T) {
+	mr := miniredis.RunT(t)
+	// The hook drops the subscriber's connection the way a network blip would,
+	// without touching the client's other connections.
+	var mu sync.Mutex
+	var pubsubPeer *server.Peer
+	mr.Server().SetPreHook(func(p *server.Peer, cmd string, args ...string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		switch cmd {
+		case "PSUBSCRIBE":
+			pubsubPeer = p
+		case "PING":
+			if p == pubsubPeer {
+				p.Close()
+			}
+		}
+		return false
+	})
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	hub := NewSSEHub(rdb)
+	t.Cleanup(func() { hub.Shutdown(context.Background()); testutil.NoErr(t, rdb.Close()) })
+
+	client := testSubscribe(t, hub, uuid.New())
+	testutil.NoErr(t, hub.pubsub.Ping(context.Background()))
+	select {
+	case <-client.Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("re-subscribe did not close local streams")
 	}
 }
 

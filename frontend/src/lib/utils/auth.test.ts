@@ -47,3 +47,27 @@ describe('validateToken session end', () => {
 		expect(get(guestList)).toEqual([]);
 	});
 });
+
+// A 401 for a token another request already replaced must not rotate again: that
+// blacklists the access token every live request is using.
+describe('validateToken stale 401', () => {
+	it('validates again with the current token instead of refreshing', async () => {
+		const { setAuth } = await import('#lib/stores/index.ts');
+		const { refreshIfNeeded } = await import('#lib/api/client.ts');
+		setAuth('old-access', 'refresh-1', 'admin', 'A');
+		const fetchMock = vi.fn()
+			.mockImplementationOnce(async () => {
+				setAuth('new-access', 'refresh-2', 'admin', 'A');
+				return { ok: false, status: 401 } as Response;
+			})
+			.mockResolvedValue({ ok: true, status: 200 } as Response);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const { validateToken } = await import('./auth.ts');
+		expect(await validateToken()).toBe(true);
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer new-access');
+		expect(refreshIfNeeded).not.toHaveBeenCalled();
+	});
+});

@@ -45,9 +45,10 @@ func newGuestSyncService(t *testing.T) (*GuestService, *gorm.DB, uuid.UUID) {
 		updated_at DATETIME
 	)`)
 	db.Exec(`CREATE TABLE guest_tombstones (
-		guest_id TEXT PRIMARY KEY,
+		guest_id TEXT NOT NULL,
 		wedding_id TEXT NOT NULL,
-		deleted_at DATETIME NOT NULL
+		deleted_at DATETIME NOT NULL,
+		PRIMARY KEY (guest_id, wedding_id)
 	)`)
 	db.Exec(`CREATE TABLE applied_mutations (
 		wedding_id TEXT NOT NULL,
@@ -1651,6 +1652,88 @@ func TestSync_SlowClockEditBeatsSeenBase(t *testing.T) {
 	}
 }
 
+// A slow-clock edit made after the device saw a server write must beat that
+// write even when the write came from a replica whose clock runs ahead of this
+// one: the raise caps at the stored time the server issued, not at now.
+func TestSync_SlowClockEditBeatsFutureStoredTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(2 * time.Minute).Truncate(time.Millisecond)
+	base := stored
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored.Add(-time.Hour), UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: stored.Add(-time.Hour), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "Seen", Pax: 1, AngbaoAmt: new(200)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("update = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.AngbaoAmt == nil || *g.AngbaoAmt != 200 {
+		t.Fatalf("angbao = %v, want 200", g.AngbaoAmt)
+	}
+}
+
+// The fast-clock twin: a device ahead of this server saw a time a faster replica
+// stored. Its clamp must still beat that stored time, not stop at server now.
+func TestSync_FastClockEditBeatsFutureStoredTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(2 * time.Minute).Truncate(time.Millisecond)
+	base := stored
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored.Add(-time.Hour), UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: stored.Add(time.Minute), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "Seen", Pax: 1, AngbaoAmt: new(200)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("update = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.AngbaoAmt == nil || *g.AngbaoAmt != 200 {
+		t.Fatalf("angbao = %v, want 200", g.AngbaoAmt)
+	}
+}
+
+// A base far beyond anything stored is still client-supplied, so the raise caps
+// at the newest stored write, not at the base.
+func TestSync_SlowClockRaiseCappedAtStoredTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	base := time.Now().Add(time.Hour)
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored, UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(),
+		ClientUpdatedAt: stored.Add(-time.Hour), BaseUpdatedAt: &base,
+		Payload: &SyncPayload{Name: "Seen", Pax: 1, AngbaoAmt: new(200)},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("update = %+v, want applied", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if got := g.FieldTimes[groupAngbaoAmt]; !got.Before(base) {
+		t.Fatalf("angbao time = %v, want capped below the client base %v", got, base)
+	}
+}
+
 // Two import rows with one client id are a bad request, not "ID in use".
 func TestBulkCreate_DuplicateIDRejected(t *testing.T) {
 	svc, _, wid := newGuestSyncService(t)
@@ -1664,8 +1747,9 @@ func TestBulkCreate_DuplicateIDRejected(t *testing.T) {
 	}
 }
 
-// A delete for an id tombstoned in another wedding must not move that
-// tombstone, or the other wedding's stale creates could bring the guest back.
+// A delete for an id tombstoned in another wedding must leave that wedding's
+// tombstone as it was: each wedding keeps its own delete time. The delete
+// records its own tombstone beside it.
 func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
 	svc, db, wid := newGuestSyncService(t)
 	ctx := context.Background()
@@ -1678,11 +1762,13 @@ func TestSync_DeleteOfForeignIDLeavesTombstone(t *testing.T) {
 	if res[0].Status != "applied" {
 		t.Fatalf("delete = %+v, want applied", res[0])
 	}
-	var ts models.GuestTombstone
-	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", gid).Error)
-	if ts.WeddingID != other {
-		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	var theirs models.GuestTombstone
+	testutil.NoErr(t, db.Take(&theirs, "guest_id = ? AND wedding_id = ?", gid, other).Error)
+	if !theirs.DeletedAt.Equal(at) {
+		t.Fatalf("other wedding's tombstone deleted_at = %v, want %v", theirs.DeletedAt, at)
 	}
+	var ours models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ours, "guest_id = ? AND wedding_id = ?", gid, wid).Error)
 }
 
 // A guest update carrying text Postgres cannot store fails without retry, or the
@@ -1726,5 +1812,294 @@ func TestMarkApplied_DuplicateIsIdempotent(t *testing.T) {
 		Where("wedding_id = ? AND mutation_id = ?", wid, "mutation-1").Count(&n).Error)
 	if n != 1 {
 		t.Fatalf("applied_mutations rows = %d, want 1", n)
+	}
+}
+
+// An online write carries the id its queued replay will use, and records it with
+// the write. The replay is then answered from applied_mutations instead of
+// landing again: a device whose clock runs ahead would otherwise re-apply the
+// write after its lead passed and revert an edit another device made meanwhile.
+func TestOnlineWrite_MutationIDMakesQueuedReplayNoOp(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	// The device's clock is an hour ahead; the queue drains after its lead passed.
+	ahead := time.Now().Add(time.Hour)
+
+	t.Run("create", func(t *testing.T) {
+		gid := uuid.New()
+		// The POST landed; only its response was lost.
+		_, err := svc.Create(ctx, &models.GuestRecord{ID: gid, WeddingID: wid, Name: "Mine", Pax: 1, RSVP: "no_response"}, "c1")
+		testutil.NoErr(t, err)
+		// Another device renames the guest before the queue drains.
+		_, err = svc.UpdatePatch(ctx, gid, wid, &GuestPatch{Name: "Theirs", Pax: 1})
+		testutil.NoErr(t, err)
+
+		res, err := svc.Sync(ctx, wid, []SyncMutation{{
+			MutationID: "c1", Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: ahead,
+			Payload: &SyncPayload{Name: "Mine", Pax: 1},
+		}})
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("replay of a landed create = %+v, want applied", res[0])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.Name != "Theirs" {
+			t.Fatalf("replay of a landed create reverted the rename: name %q, want %q", g.Name, "Theirs")
+		}
+	})
+
+	// The clock lead has passed by the time this queue drains: the replay is no
+	// longer clamped, so its pre-attempt time beats the edit another device made
+	// in between. Only the recorded id keeps it a no-op.
+	t.Run("update", func(t *testing.T) {
+		old := time.Now().Add(-2 * time.Hour)
+		// seedEdit writes a guest as another device left it: name Theirs, written
+		// 5 minutes after the online write at old. Seeded directly because the
+		// test cannot wait out the hours before the fast device's queue drains.
+		seedEdit := func(t *testing.T, name string) uuid.UUID {
+			t.Helper()
+			gid := uuid.New()
+			times := make(models.FieldTimes, len(guestGroups()))
+			for _, key := range guestGroups() {
+				times[key] = old
+			}
+			testutil.NoErr(t, db.Create(&models.GuestRecord{
+				ID: gid, WeddingID: wid, Name: name, Pax: 1, RSVP: "no_response",
+				CreatedAt: old, UpdatedAt: old.Add(5 * time.Minute), FieldTimes: times,
+			}).Error)
+			return gid
+		}
+
+		gid := seedEdit(t, "Mine")
+		// The PUT landed with its mutation id; only its response was lost.
+		_, err := svc.UpdatePatch(ctx, gid, wid, &GuestPatch{Name: "Mine", Pax: 1}, "u1")
+		testutil.NoErr(t, err)
+		// Another device renames the guest before the queue drains.
+		testutil.NoErr(t, db.Model(&models.GuestRecord{}).Where("id = ?", gid).Update("name", "Theirs").Error)
+
+		replay := []SyncMutation{{
+			MutationID: "u1", Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: old.Add(30 * time.Minute),
+			Payload: &SyncPayload{Name: "Mine", Pax: 1},
+		}}
+		res, err := svc.Sync(ctx, wid, replay)
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("replay of a landed update = %+v, want applied", res[0])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.Name != "Theirs" {
+			t.Fatalf("replay of a landed update reverted the rename: name %q, want %q", g.Name, "Theirs")
+		}
+
+		// Control: the same replay without the recorded id does revert the
+		// rename, so the assertion above is not vacuous.
+		control := seedEdit(t, "Mine")
+		testutil.NoErr(t, db.Model(&models.GuestRecord{}).Where("id = ?", control).Update("name", "Theirs").Error)
+		replay[0].MutationID, replay[0].GuestID = "", control.String()
+		res, err = svc.Sync(ctx, wid, replay)
+		testutil.NoErr(t, err)
+		g, err = svc.Get(ctx, control, wid)
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" || g.Name != "Mine" {
+			t.Fatalf("control replay = %+v, name %q; want applied and the unsaved rename", res[0], g.Name)
+		}
+	})
+
+	t.Run("checkin", func(t *testing.T) {
+		gid := uuid.New()
+		_, err := svc.Create(ctx, &models.GuestRecord{ID: gid, WeddingID: wid, Name: "Mine", Pax: 1, RSVP: "no_response"})
+		testutil.NoErr(t, err)
+		// The check-in landed with its note; only its response was lost.
+		_, err = svc.CheckIn(ctx, gid, wid, "brought hamper", "k1")
+		testutil.NoErr(t, err)
+		before, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+
+		res, err := svc.Sync(ctx, wid, []SyncMutation{{
+			MutationID: "k1", Op: SyncOpCheckIn, GuestID: gid.String(), ClientUpdatedAt: ahead,
+			Payload: &SyncPayload{Notes: "brought hamper"},
+		}})
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("replay of a landed check-in = %+v, want applied", res[0])
+		}
+		g, err := svc.Get(ctx, gid, wid)
+		testutil.NoErr(t, err)
+		if g.Notes != before.Notes || g.CheckedInAt == nil || !g.CheckedInAt.Equal(*before.CheckedInAt) {
+			t.Fatalf("replay of a landed check-in changed the row: notes %q arrival %v", g.Notes, g.CheckedInAt)
+		}
+	})
+}
+
+// A sync create that finds its guest already stored merges at the row's
+// created_at: the create already happened, so its payload cannot postdate the
+// edits made since, whatever the device's clock says.
+func TestSync_CreateOfStoredGuestMergesAtCreatedAt(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-10 * time.Minute)
+	// A row written through the create path: created_at, then its group times
+	// stamped a moment after.
+	times := make(models.FieldTimes, len(guestGroups()))
+	for _, key := range guestGroups() {
+		times[key] = stored.Add(time.Minute)
+	}
+	testutil.NoErr(t, db.Create(&models.GuestRecord{
+		ID: gid, WeddingID: wid, Name: "Theirs", Pax: 1,
+		CreatedAt: stored, UpdatedAt: stored.Add(time.Minute), FieldTimes: times,
+	}).Error)
+
+	// A slow device replays the create whose response it lost, five minutes
+	// after the row was written and before now, so nothing is clamped.
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		MutationID: "c2", Op: SyncOpCreate, GuestID: gid.String(), ClientUpdatedAt: stored.Add(5 * time.Minute),
+		Payload: &SyncPayload{Name: "Mine", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "skipped" {
+		t.Fatalf("replayed create = %+v, want skipped", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.Name != "Theirs" {
+		t.Fatalf("replayed create reverted the later edit: name %q, want %q", g.Name, "Theirs")
+	}
+}
+
+// A check-in or check-out that wins no group still records its id: the queued
+// replay of that same online write must not land later at a skewed time.
+func TestOnlineCheckInOut_NoWinPathRecordsMutationID(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	// Every group's write time is in the future, so both writes win nothing.
+	future := func(gid uuid.UUID) {
+		t.Helper()
+		times := make(models.FieldTimes, len(guestGroups()))
+		for _, key := range guestGroups() {
+			times[key] = time.Now().Add(time.Hour)
+		}
+		testutil.NoErr(t, db.Create(&models.GuestRecord{
+			ID: gid, WeddingID: wid, Name: "Alice", Pax: 1, RSVP: "no_response",
+			CreatedAt: time.Now(), UpdatedAt: time.Now(), FieldTimes: times,
+		}).Error)
+	}
+	applied := func(t *testing.T, mutationID string) {
+		t.Helper()
+		var n int64
+		testutil.NoErr(t, db.Model(&models.AppliedMutation{}).
+			Where("wedding_id = ? AND mutation_id = ?", wid, mutationID).Count(&n).Error)
+		if n != 1 {
+			t.Fatalf("applied_mutations rows for %s = %d, want 1", mutationID, n)
+		}
+	}
+
+	checkIn := uuid.New()
+	future(checkIn)
+	_, err := svc.CheckIn(ctx, checkIn, wid, "", "k1")
+	testutil.NoErr(t, err)
+	applied(t, "k1")
+
+	checkOut := uuid.New()
+	future(checkOut)
+	testutil.NoErr(t, svc.CheckOut(ctx, checkOut, wid, "o1"))
+	applied(t, "o1")
+}
+
+// A replayed offline create of an id tombstoned under another wedding is
+// applied here: the tombstone is that wedding's, and the id is a random UUID,
+// so it never collides with an honest client's.
+func TestSync_CreateAfterForeignTombstoneSucceeds(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid, other := uuid.New(), uuid.New()
+	tombstoneElsewhere(t, svc, other, gid)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op:              SyncOpCreate,
+		GuestID:         gid.String(),
+		ClientUpdatedAt: time.Now().UTC(),
+		Payload:         &SyncPayload{Name: "A", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "applied" {
+		t.Fatalf("create = %+v, want applied", res[0])
+	}
+	if _, err := svc.Get(ctx, gid, wid); err != nil {
+		t.Fatalf("guest missing after create: %v", err)
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", gid).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}
+
+// tombstoneElsewhere records wedding other's sync delete of an id it has no
+// guest for: the tombstone that used to block another wedding's create.
+func tombstoneElsewhere(t *testing.T, svc *GuestService, other, id uuid.UUID) {
+	t.Helper()
+	res, err := svc.Sync(t.Context(), other, []SyncMutation{{Op: SyncOpDelete, GuestID: id.String(), ClientUpdatedAt: time.Now()}})
+	testutil.NoErr(t, err)
+	if len(res) != 1 || res[0].Status != "applied" {
+		t.Fatalf("tombstone delete = %v, want one applied result", res)
+	}
+}
+
+// A sync create must match online Create: any tombstone this wedding owns on
+// the id skips the create, even when the create's time is later.
+func TestSync_CreateAfterOwnTombstoneIsSkipped(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	at := time.Now().Add(-time.Hour)
+	testutil.NoErr(t, db.Create(&models.GuestTombstone{GuestID: gid, WeddingID: wid, DeletedAt: at}).Error)
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op:              SyncOpCreate,
+		GuestID:         gid.String(),
+		ClientUpdatedAt: at.Add(time.Minute),
+		Payload:         &SyncPayload{Name: "Ghost", Pax: 1},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "skipped" || res[0].Reason != "deleted" {
+		t.Fatalf("create = %+v, want skipped/deleted", res[0])
+	}
+	if _, err := svc.Get(ctx, gid, wid); err == nil {
+		t.Fatal("create resurrected a guest the tombstone blocks")
+	}
+}
+
+// A base far in the future is a time the client could not have seen, so the
+// raise caps at now. Repeated writes cannot push the stored times ahead.
+func TestSync_FutureBaseDoesNotMoveStoredTimesPastNow(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	gid := uuid.New()
+	stored := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	base := time.Now().Add(24 * time.Hour)
+	angbao := 100
+	db.Create(&models.GuestRecord{ID: gid, WeddingID: wid, Name: "Seen", Pax: 1, AngbaoAmt: &angbao,
+		CreatedAt: stored, UpdatedAt: stored, FieldTimes: models.FieldTimes{groupAngbaoAmt: stored}})
+
+	for i := range 200 {
+		res, err := svc.Sync(ctx, wid, []SyncMutation{{
+			Op:              SyncOpUpdate,
+			GuestID:         gid.String(),
+			ClientUpdatedAt: stored.Add(-time.Hour),
+			BaseUpdatedAt:   &base,
+			Payload:         &SyncPayload{AngbaoAmt: new(200 + i), Name: "Seen", Pax: 1},
+		}})
+		testutil.NoErr(t, err)
+		if res[0].Status != "applied" {
+			t.Fatalf("write %d = %+v, want applied", i, res[0])
+		}
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if newest := newestWriteTime(g); newest.After(time.Now()) {
+		t.Fatalf("newest stored write = %v, want not past now", newest)
 	}
 }

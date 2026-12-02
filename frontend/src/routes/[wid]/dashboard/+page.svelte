@@ -3,7 +3,7 @@
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import { addToast } from '#lib/stores/index.ts';
   import { page } from '$app/state';
-  import { guestList, tablesRevision } from '#lib/stores/guestEvents.ts';
+  import { guestList, guestLoadState, tablesRevision } from '#lib/stores/guestEvents.ts';
   import Users from 'lucide-svelte/icons/users';
 import UserCheck from 'lucide-svelte/icons/user-check';
 import Clock from 'lucide-svelte/icons/clock';
@@ -35,9 +35,9 @@ import ExternalLink from 'lucide-svelte/icons/external-link';
   // SSE-backed guestList so a seating change on another device moves them.
   let occupancyRows = $derived.by(() =>
     occupancy.map(t => {
-      // Cold load or a failed guest seed leaves the store empty: trust the
-      // fetched pax instead of reading every table as empty.
-      const occupied = $guestList.length
+      // Cold load or a failed guest seed leaves the store not ready: trust the
+      // fetched pax. A ready, empty list is authoritative, not a fallback.
+      const occupied = $guestLoadState === 'ready'
         ? $guestList.filter(g => g.tableId === t.tableId).reduce((s, g) => s + g.pax, 0)
         : t.occupied;
       return { ...t, occupied, percentage: t.capacity > 0 ? Math.round((occupied / t.capacity) * 100) : 0 };

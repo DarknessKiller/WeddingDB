@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"weddingdb/internal/middleware"
+	"weddingdb/internal/utils"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -30,12 +31,12 @@ func RoleFromContext(ctx context.Context) string {
 
 // DecodeWID parses a UUID from the path param "wid", supporting base64-encoded IDs.
 func DecodeWID(c interface{ PathParam(string) string }) (uuid.UUID, error) {
-	return middleware.DecodeWIDString(c.PathParam("wid"))
+	return utils.DecodeUUID(c.PathParam("wid"))
 }
 
 // DecodeID parses a UUID from a base64-encoded string.
 func DecodeID(s string) (uuid.UUID, error) {
-	return middleware.DecodeWIDString(s)
+	return utils.DecodeUUID(s)
 }
 
 // requireAdmin returns an error if the caller is not admin.

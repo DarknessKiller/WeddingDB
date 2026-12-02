@@ -40,6 +40,7 @@ beforeEach(async () => {
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
 	delete (globalThis as any).window;
 	delete (globalThis as any).localStorage;
 });
@@ -87,6 +88,61 @@ describe('apiFetch refresh recovery', () => {
 		expect(result.status).toBe(200);
 		expect((fetchMock.mock.calls[2][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
 		expect(gotoMock).not.toHaveBeenCalled();
+	});
+
+	it('refreshes nothing when the access token already rotated while the request was in flight', async () => {
+		const { setAuth, getAuth } = await import('#lib/stores/index.ts');
+		const { apiFetch } = await import('./client');
+		fetchMock.mockImplementationOnce(async () => {
+			// Another request finished its refresh after ours was sent with old-access.
+			setAuth('new-access', 'refresh-2', 'admin', 'A');
+			return res({}, 401);
+		}).mockResolvedValueOnce(res({ data: [] }));
+
+		const result = await apiFetch('/api/guests');
+
+		expect(result.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		// A second refresh would present refresh-2 too early and get it revoked.
+		expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/auth/refresh'))).toBe(false);
+		expect((fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
+		expect(getAuth().refreshToken).toBe('refresh-2');
+	});
+
+	it('refreshes when the retry with the current token is rejected as well', async () => {
+		const { setAuth } = await import('#lib/stores/index.ts');
+		const { apiFetch } = await import('./client');
+		fetchMock
+			.mockImplementationOnce(async () => {
+				// Another request refreshed while ours was in flight, then its token died too.
+				setAuth('new-access', 'refresh-2', 'admin', 'A');
+				return res({}, 401);
+			})
+			.mockResolvedValueOnce(res({}, 401))
+			.mockResolvedValueOnce(res(REFRESH_OK))
+			.mockResolvedValueOnce(res({ data: [] }));
+
+		const result = await apiFetch('/api/guests');
+
+		expect(result.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect(fetchMock.mock.calls[2][0]).toContain('/api/auth/refresh');
+		expect((fetchMock.mock.calls[3][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
+	});
+
+	it('uploadFile retries with the current token instead of refreshing a stale 401', async () => {
+		const { setAuth } = await import('#lib/stores/index.ts');
+		const { uploadFile } = await import('./client');
+		fetchMock.mockImplementationOnce(async () => {
+			setAuth('new-access', 'refresh-2', 'admin', 'A');
+			return res({}, 401);
+		}).mockResolvedValueOnce(res({ url: '/uploads/a.jpg', filename: 'a.jpg' }));
+
+		await uploadFile(new File(['x'], 'a.jpg'));
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/auth/refresh'))).toBe(false);
+		expect((fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
 	});
 
 	it('sends a forced-change refresh elsewhere to the change-password page without retrying', async () => {
@@ -149,6 +205,18 @@ describe('apiFetch refresh recovery', () => {
 		expect(isNetworkError(new DOMException('timed out', 'TimeoutError'))).toBe(true);
 	});
 
+	it('does not call a rejection from a received response a network error while offline', async () => {
+		vi.stubGlobal('navigator', { onLine: false });
+		const { isNetworkError } = await import('./client');
+		// guests.ts builds these from a real 4xx body: the server answered, so the edit
+		// must fail visibly instead of being queued as offline.
+		expect(isNetworkError(new Error('Seat 3 is taken'))).toBe(false);
+		expect(isNetworkError(new Error('Failed to list guests: 403'))).toBe(false);
+		// A failed request still queues.
+		expect(isNetworkError(new TypeError('Failed to fetch'))).toBe(true);
+		expect(isNetworkError(new DOMException('timed out', 'TimeoutError'))).toBe(true);
+	});
+
 	it('seeds the guest cache only on a network failure the caller allowed', async () => {
 		const { useCachedFallback } = await import('./client');
 		const timeout = new DOMException('timed out', 'TimeoutError');
@@ -192,5 +260,45 @@ describe('apiFetch refresh recovery', () => {
 		expect(localStorage.getItem('offline_cache_w1')).toBeNull();
 		expect(getAuth().accessToken).toBeNull();
 		expect(localStorage.getItem('weddingdb_refresh_token')).toBeNull();
+	});
+});
+
+// Safari < 17.4 has no AbortSignal.any: the cap must still fire there.
+describe('withTimeout without AbortSignal.any', () => {
+	it('aborts after ms with a TimeoutError the cache fallback accepts', async () => {
+		vi.useFakeTimers();
+		const any = AbortSignal.any;
+		(AbortSignal as any).any = undefined;
+		try {
+			const { withTimeout, isNetworkError } = await import('./client');
+			const caller = new AbortController();
+			const signal = withTimeout(50, caller.signal);
+
+			await vi.advanceTimersByTimeAsync(60);
+			expect(signal.aborted).toBe(true);
+			expect((signal.reason as DOMException).name).toBe('TimeoutError');
+			expect(isNetworkError(signal.reason)).toBe(true);
+		} finally {
+			(AbortSignal as any).any = any;
+			vi.useRealTimers();
+		}
+	});
+
+	it('forwards the caller abort soon, and an already-aborted signal at once', async () => {
+		const any = AbortSignal.any;
+		(AbortSignal as any).any = undefined;
+		try {
+			const { withTimeout } = await import('./client');
+			const caller = new AbortController();
+			const signal = withTimeout(60_000, caller.signal);
+			caller.abort();
+			expect(signal.aborted).toBe(true);
+
+			const done = new AbortController();
+			done.abort();
+			expect(withTimeout(60_000, done.signal).aborted).toBe(true);
+		} finally {
+			(AbortSignal as any).any = any;
+		}
 	});
 });

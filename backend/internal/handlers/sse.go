@@ -9,6 +9,7 @@ import (
 
 	"weddingdb/internal/middleware"
 	"weddingdb/internal/services"
+	"weddingdb/internal/utils"
 )
 
 // SSEHandler provides raw HTTP handlers for SSE streaming.
@@ -45,7 +46,7 @@ func (h *SSEHandler) StreamHandler() http.HandlerFunc {
 
 		// Extract wedding ID from path: /api/weddings/{wid}/events
 		widStr := r.PathValue("wid")
-		wid, err := middleware.DecodeWIDString(widStr)
+		wid, err := utils.DecodeUUID(widStr)
 		if err != nil {
 			http.Error(w, "invalid wedding ID", http.StatusBadRequest)
 			return

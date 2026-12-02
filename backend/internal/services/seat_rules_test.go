@@ -331,6 +331,31 @@ func TestBulkCreate_LargeBatchResyncs(t *testing.T) {
 	}
 }
 
+// Deleting a table that seats many guests sends one resync, not one event per
+// unseated guest, which would overflow each client's 64-event buffer.
+func TestTableDelete_ManyGuestsResyncs(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	hub := testSSEHub(t)
+	tables := NewTableService(repository.NewTableRepo(db), hub, db)
+	tid := seedTable(t, svc, wid, "T1", bulkResyncThreshold+1)
+	for i := range bulkResyncThreshold + 1 {
+		seat := i + 1
+		testutil.NoErr(t, db.Create(&models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "G", Pax: 1, TableID: &tid, SeatNum: &seat}).Error)
+	}
+	client := testSubscribe(t, hub, wid)
+	t.Cleanup(func() { hub.Unsubscribe(client) })
+
+	testutil.NoErr(t, tables.Delete(t.Context(), tid, wid))
+	select {
+	case <-client.Done:
+	case <-time.After(time.Second):
+		t.Fatal("client was not asked to resync after deleting a full table")
+	}
+	if n := len(client.Chan); n != 0 {
+		t.Fatalf("client received %d per-guest events, want 0", n)
+	}
+}
+
 // A huge seatNum must not overflow seatNum+pax-1 past the capacity check.
 func TestAssignSeat_RejectsOverflowingSeatNum(t *testing.T) {
 	svc, _, wid := newGuestSyncService(t)
@@ -341,5 +366,96 @@ func TestAssignSeat_RejectsOverflowingSeatNum(t *testing.T) {
 	}
 	if err := svc.AssignSeat(context.Background(), g.ID, wid, tid, math.MaxInt); !errors.Is(err, ErrSeatRange) {
 		t.Fatalf("seat MaxInt err = %v, want ErrSeatRange", err)
+	}
+}
+
+// A seat assign is an online write, so it must not lose to a stored tableId
+// time ahead of this replica's clock (replica skew): the seat applies, the
+// group time is raised, and updated_at moves forward.
+func TestAssignSeat_BeatsFutureStoredGroupTime(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	tid := seedTable(t, svc, wid, "T1", 10)
+	future := time.Now().Add(time.Hour)
+	g := &models.GuestRecord{
+		ID: uuid.New(), WeddingID: wid, Name: "Skewed", Pax: 1,
+		FieldTimes: models.FieldTimes{groupTableID: future},
+		CreatedAt:  time.Now().Add(-time.Hour), UpdatedAt: future,
+	}
+	if err := db.Create(g).Error; err != nil {
+		t.Fatalf("seed guest: %v", err)
+	}
+
+	if err := svc.AssignSeat(context.Background(), g.ID, wid, tid, 3); err != nil {
+		t.Fatalf("assign seat: %v", err)
+	}
+
+	var got models.GuestRecord
+	if err := db.First(&got, "id = ?", g.ID).Error; err != nil {
+		t.Fatalf("reload guest: %v", err)
+	}
+	if got.TableID == nil || *got.TableID != tid || got.SeatNum == nil || *got.SeatNum != 3 {
+		t.Fatalf("seat write lost: table=%v seat=%v", got.TableID, got.SeatNum)
+	}
+	// Strictly after: a tie reads as a replay on both sides.
+	if stored := got.FieldTimes[groupTableID]; !stored.After(future) {
+		t.Fatalf("group time = %v, want it strictly after %v", stored, future)
+	}
+	if !got.UpdatedAt.After(g.UpdatedAt) {
+		t.Fatalf("updated_at = %v, want it strictly after %v", got.UpdatedAt, g.UpdatedAt)
+	}
+}
+
+// A create of an id wedding A tombstoned still lands in wedding B: ids are
+// client-random UUIDs, so A's tombstone is A's alone to honour.
+func TestCreate_AfterForeignTombstoneSucceeds(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	id, other := uuid.New(), uuid.New()
+	tombstoneElsewhere(t, svc, other, id)
+
+	if _, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "A", Pax: 1}); err != nil {
+		t.Fatalf("create after another wedding's tombstone: %v", err)
+	}
+	if _, err := svc.Get(t.Context(), id, wid); err != nil {
+		t.Fatalf("guest missing after create: %v", err)
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", id).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}
+
+// Same on the import path: another wedding's tombstone does not make the id
+// taken, so the bulk import creates the row.
+func TestBulkCreate_AfterForeignTombstoneSucceeds(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	id, other := uuid.New(), uuid.New()
+	tombstoneElsewhere(t, svc, other, id)
+
+	created, err := svc.BulkCreate(t.Context(), []models.GuestRecord{{ID: id, WeddingID: wid, Name: "A", Pax: 1}})
+	testutil.NoErr(t, err)
+	if created != 1 {
+		t.Fatalf("created = %d, want 1", created)
+	}
+	if _, err := svc.Get(t.Context(), id, wid); err != nil {
+		t.Fatalf("guest missing after import: %v", err)
+	}
+	var ts models.GuestTombstone
+	testutil.NoErr(t, db.Take(&ts, "guest_id = ?", id).Error)
+	if ts.WeddingID != other {
+		t.Fatalf("tombstone moved to wedding %s, want %s", ts.WeddingID, other)
+	}
+}
+
+// An id live in another wedding is still taken: the online create answers 409,
+// and here the service returns ErrGuestIDTaken.
+func TestCreate_IDLiveInAnotherWeddingIsGuestIDTaken(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	id, other := uuid.New(), uuid.New()
+	testutil.NoErr(t, db.Create(&models.GuestRecord{ID: id, WeddingID: other, Name: "Theirs", Pax: 1}).Error)
+
+	_, err := svc.Create(t.Context(), &models.GuestRecord{ID: id, WeddingID: wid, Name: "Mine", Pax: 1})
+	if !errors.Is(err, ErrGuestIDTaken) {
+		t.Fatalf("err = %v, want ErrGuestIDTaken", err)
 	}
 }

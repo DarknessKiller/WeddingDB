@@ -67,3 +67,27 @@ func TestBulkImport_ClientSeatErrorsAre400(t *testing.T) {
 		}
 	})
 }
+
+// A batch larger than the wedding cap is a client error before any per-row work:
+// BulkCreate's own cap check runs after an IN query over every id, which fails as
+// a 500 once the batch passes Postgres's bind-parameter limit.
+func TestBulkImport_OverCapIs400(t *testing.T) {
+	// No tables: any query would fail as a 500, so a 400 proves the handler
+	// rejected the batch before calling the service.
+	db := newSQLite(t)
+	svc := services.NewGuestService(repository.NewGuestRepo(db), nil, db)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Post(s, "/api/weddings/{wid}/guests/import", NewGuestHandler(svc).BulkImport)
+
+	rows := make([]string, services.MaxGuestsPerWedding+1)
+	for i := range rows {
+		rows[i] = `{"name":"a"}`
+	}
+	rec := bulkImportPost(t, s, uuid.New(), `{"guests":[`+strings.Join(rows, ",")+`]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), services.ErrGuestCapExceeded.Error()) {
+		t.Fatalf("body does not name the guest cap: %s", rec.Body.String())
+	}
+}

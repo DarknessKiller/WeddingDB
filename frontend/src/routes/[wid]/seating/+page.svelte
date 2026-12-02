@@ -4,7 +4,7 @@
   import { selectedGuest, isDrawerOpen, addToast, weddingTables } from '#lib/stores/index.ts';
   import { guestList, tableOccupancy, tablesRevision } from '#lib/stores/guestEvents.ts';
   import { goto } from '$app/navigation';
-  import { assignSeat, checkInGuest, checkOutGuest, ConflictError } from '#lib/api/guests.ts';
+  import { assignSeat } from '#lib/api/guests.ts';
   import { listTables } from '#lib/api/tables.ts';
   import { getLayout, saveLayout } from '#lib/api/layout.ts';
   import Badge from '#lib/components/ui/Badge.svelte';
@@ -18,12 +18,10 @@ import X from 'lucide-svelte/icons/x';
 import Search from 'lucide-svelte/icons/search';
 import AlertCircle from 'lucide-svelte/icons/alert-circle';
 import Plus from 'lucide-svelte/icons/plus';
-import UserCheck from 'lucide-svelte/icons/user-check';
 import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
 import Banknote from 'lucide-svelte/icons/banknote';
 import Gift from 'lucide-svelte/icons/gift';
 import Pencil from 'lucide-svelte/icons/pencil';
-  import CheckInModal from '#lib/components/ui/CheckInModal.svelte';
   import type { BanquetTable, Guest, RSVPStatus, TableOccupancy, HallElement } from '#lib/types/index.ts';
 
   let allTables = $state<BanquetTable[]>([]);
@@ -39,7 +37,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
   let showMobilePanel = $state(false);
   let guestSearch = $state('');
   let assigningSeat = $state<number | null>(null);
-  let showCheckinModal = $state(false);
+  let assigning = $state(false);
 
   // Swipe-to-dismiss for mobile panel
   let panelDragY = $state(0);
@@ -64,9 +62,6 @@ import Pencil from 'lucide-svelte/icons/pencil';
     if (panelDragY > 80) closePanel();
     panelDragY = 0;
   }
-  let checkinGuest = $state<Guest | null>(null);
-  let checkingIn = $state(false);
-
   // Guest rows and occupancy live in the SSE-backed stores: a local mirror went
   // stale and needed a hand-written patch on every mutation.
   let allGuests = $derived([...$guestList]);
@@ -129,9 +124,6 @@ import Pencil from 'lucide-svelte/icons/pencil';
     editMode = false;
     allTables = [];
     elements = [];
-    showCheckinModal = false;
-    checkinGuest = null;
-    checkingIn = false;
     void retry();
   });
 
@@ -201,59 +193,23 @@ import Pencil from 'lucide-svelte/icons/pencil';
   }
 
   async function assignGuestToSeat(guest: Guest, seatNum: number) {
-    if (!selectedTable) return;
+    if (!selectedTable || assigning) return;
+    assigning = true;
+    const tableId = selectedTableId;
     try {
       const result = await assignSeat(wid, guest.id, String(selectedTable.id), seatNum);
-      assigningSeat = null;
-      guestSearch = '';
+      // A newer pick while the request ran owns the panel: do not clobber it.
+      if (assigningSeat === seatNum && selectedTableId === tableId) {
+        assigningSeat = null;
+        guestSearch = '';
+      }
       // A queued seat is not assigned yet: do not claim it.
       if (result === 'queued') addToast(`${guest.name} queued offline; not applied yet`, 'info');
       else addToast(`${guest.name} assigned to seat ${seatNum}`, 'success');
     } catch (e: any) {
       addToast(e.message ?? 'Assignment failed', 'error');
-    }
-  }
-
-  function openCheckinModal(guest: Guest) {
-    if (guest.checkedIn) {
-      addToast(`${guest.name} is already checked in — update their gift from the guest list`, 'error');
-      return;
-    }
-    checkinGuest = guest;
-    showCheckinModal = true;
-  }
-
-  async function confirmCheckIn(notes: string) {
-    if (!checkinGuest) return;
-    // Capture the guest: a route change clears checkinGuest while the request runs.
-    const target = checkinGuest;
-    checkingIn = true;
-    try {
-      const status = await checkInGuest(wid, target.id, notes);
-      // Notes and the check-in flags come back through the store.
-      showCheckinModal = false;
-      if (status === 'queued') addToast(`${target.name} check-in queued offline; not checked in yet`, 'info');
-      else addToast(`${target.name} checked in`, 'success');
-    } catch (e: any) {
-      if (e instanceof ConflictError) {
-        // Another receptionist checked the guest in first.
-        showCheckinModal = false;
-        addToast(`${target.name} was already checked in by another receptionist`, 'error');
-        return;
-      }
-      addToast(e.message ?? 'Check-in failed', 'error');
     } finally {
-      checkingIn = false;
-    }
-  }
-
-  async function handleCheckOut(guest: Guest) {
-    try {
-      const status = await checkOutGuest(wid, guest.id);
-      if (status === 'queued') addToast(`${guest.name} check-out queued offline; not checked out yet`, 'info');
-      else addToast(`${guest.name} checked out`, 'success');
-    } catch (e: any) {
-      addToast(e.message ?? 'Check-out failed', 'error');
+      assigning = false;
     }
   }
 
@@ -267,7 +223,6 @@ import Pencil from 'lucide-svelte/icons/pencil';
         knownElementIds,
       });
       addToast('Layout saved', 'success');
-      editMode = false;
       // Guests bulk move and the drawer read $weddingTables: publish the saved
       // capacities or they validate against the old numbers. The save already
       // landed, so a failed reload must not report the save as failed.
@@ -276,6 +231,8 @@ import Pencil from 'lucide-svelte/icons/pencil';
       } catch {
         addToast('Layout saved; table list will refresh on the next load', 'info');
       }
+      // After the reload: leaving edit mode first shows the stale layout.
+      editMode = false;
     } catch (e: any) {
       addToast(e.message ?? 'Save failed', 'error');
     }
@@ -466,7 +423,8 @@ import Pencil from 'lucide-svelte/icons/pencil';
             {#each filteredUnassignedGuests as guest}
               <button
                 onclick={() => { if (assigningSeat !== null) assignGuestToSeat(guest, assigningSeat); }}
-                class="w-full flex items-center gap-3 p-2 rounded-lg hover:bg-gray-50 text-left transition-colors"
+                disabled={assigning}
+                class="w-full flex items-center gap-3 p-2 rounded-lg hover:bg-gray-50 text-left transition-colors disabled:opacity-50"
               >
                 <div class="w-8 h-8 rounded-full bg-red-50 text-red flex items-center justify-center text-xs font-bold">
                   {getInitials(guest.name)}
@@ -485,17 +443,6 @@ import Pencil from 'lucide-svelte/icons/pencil';
 
       <!-- Panel Footer -->
       <div class="px-5 py-4 border-t border-gray-100 bg-gray-50/50 space-y-2">
-        {#if $selectedGuest && $selectedGuest.tableId === selectedTableId}
-          {#if $selectedGuest.checkedIn}
-            <button onclick={() => $selectedGuest && handleCheckOut($selectedGuest)} class="w-full py-2.5 bg-emerald-50 text-emerald-700 rounded-xl text-sm font-semibold border border-emerald-200 hover:bg-emerald-100 transition-colors flex items-center justify-center gap-1.5">
-              <CheckCircle2 class="w-4 h-4" /> Checked In — Tap to Check Out
-            </button>
-          {:else}
-            <button onclick={() => $selectedGuest && openCheckinModal($selectedGuest)} class="w-full py-2.5 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-1.5">
-              <UserCheck class="w-4 h-4" /> Check In
-            </button>
-          {/if}
-        {/if}
         <button onclick={() => goto(`/${wid}/tables`)} class="w-full py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors">
           Manage Tables
         </button>
@@ -508,12 +455,14 @@ import Pencil from 'lucide-svelte/icons/pencil';
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="md:hidden fixed inset-x-0 bottom-0 z-40 bg-white/95 backdrop-blur-xl border-t border-black/[0.06] rounded-t-2xl shadow-2xl animate-slide-up pb-[env(safe-area-inset-bottom)]"
       style="max-height: 60vh; transform: translateY({panelDragY}px); transition: {panelDragging ? 'none' : 'transform 300ms cubic-bezier(0.2, 0.8, 0.2, 1)'}"
-      ontouchstart={onPanelTouchStart}
-      ontouchmove={onPanelTouchMove}
-      ontouchend={onPanelTouchEnd}
     >
-      <!-- Pill dismiss (acts as drag handle) -->
-      <div class="flex justify-center py-2" role="presentation">
+      <!-- Pill dismiss (acts as drag handle): only it takes the swipe, so
+           scrolling the seat grid below never drags the panel. -->
+      <div class="flex justify-center py-2" role="presentation" style="touch-action: none;"
+        ontouchstart={onPanelTouchStart}
+        ontouchmove={onPanelTouchMove}
+        ontouchend={onPanelTouchEnd}
+      >
         <div class="w-10 h-1 bg-gray-300 rounded-full"></div>
       </div>
 
@@ -531,6 +480,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
             </div>
           </div>
         </div>
+        <button onclick={closePanel} aria-label="Close panel" class="ml-auto -mr-2 min-w-11 min-h-11 flex items-center justify-center rounded-lg hover:bg-gray-100 text-gray-500 hover:text-gray-600 transition-colors">
+          <X class="w-5 h-5" />
+        </button>
       </div>
 
       <!-- Occupancy -->
@@ -595,7 +547,8 @@ import Pencil from 'lucide-svelte/icons/pencil';
             {#each filteredUnassignedGuests as guest}
               <button
                 onclick={() => assignGuestToSeat(guest, assigningSeat!)}
-                class="w-full flex items-center gap-3 p-2 min-h-11 rounded-lg hover:bg-gray-50 text-left transition-colors"
+                disabled={assigning}
+                class="w-full flex items-center gap-3 p-2 min-h-11 rounded-lg hover:bg-gray-50 text-left transition-colors disabled:opacity-50"
               >
                 <div class="w-8 h-8 rounded-full bg-red-50 text-red flex items-center justify-center text-xs font-bold">
                   {getInitials(guest.name)}
@@ -633,13 +586,3 @@ import Pencil from 'lucide-svelte/icons/pencil';
     animation: slideUp 0.25s ease-out;
   }
 </style>
-
-<!-- Check-in Modal -->
-{#if showCheckinModal && checkinGuest}
-  <CheckInModal
-    guestName={checkinGuest.name}
-    loading={checkingIn}
-    onConfirm={confirmCheckIn}
-    onClose={() => showCheckinModal = false}
-  />
-{/if}

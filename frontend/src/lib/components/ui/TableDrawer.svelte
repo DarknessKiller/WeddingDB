@@ -20,6 +20,7 @@ import Users from 'lucide-svelte/icons/users';
     seatedFloor = 0,
     saving = false,
     startEditing = false,
+    dirty = false,
     onSave,
     onClose,
   }: {
@@ -32,13 +33,13 @@ import Users from 'lucide-svelte/icons/users';
     seatedFloor?: number;
     saving?: boolean;
     startEditing?: boolean;
+    // The parent's baseline moves with server refreshes, so it decides what closing would discard.
+    dirty?: boolean;
     onSave: () => void;
     onClose: () => void;
   } = $props();
 
   let editing = $state(untrack(() => startEditing));
-  // Values the drawer opened with: what closing would discard.
-  let start = { name, capacity, isVip };
   let confirmDiscard = $state(false);
   onMount(() => registerEscape(requestClose));
   const isEdit = $derived(title === 'Edit Table');
@@ -48,9 +49,11 @@ import Users from 'lucide-svelte/icons/users';
   // keystroke: clamping mid-entry would rewrite the digits the user is typing.
   const capacityOutOfRange = $derived(capacity < floor || capacity > LIMITS.tableCapacity);
 
-  // Any user close path: edited fields ask before dropping the edits.
+  // Any user close path: edited fields ask before dropping the edits. Closing
+  // mid-save would let the old save's success close a reopened drawer.
   function requestClose() {
-    if (editing && (name !== start.name || capacity !== start.capacity || isVip !== start.isVip)) confirmDiscard = true;
+    if (saving) return;
+    if (editing && dirty) confirmDiscard = true;
     else onClose();
   }
 </script>
@@ -68,7 +71,7 @@ import Users from 'lucide-svelte/icons/users';
     <div class="drawer-header">
       <h2 id="drawer-title" class="drawer-title">{title}</h2>
       <div class="drawer-actions">
-        <button onclick={requestClose} class="drawer-icon-btn flex" aria-label="Close">
+        <button onclick={requestClose} disabled={saving} class="drawer-icon-btn flex disabled:opacity-50" aria-label="Close">
           <X class="w-5 h-5" />
         </button>
       </div>

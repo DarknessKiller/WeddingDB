@@ -34,7 +34,7 @@ func (s *LayoutService) Save(
 	incoming []models.HallElement,
 	knownElementIDs []uuid.UUID,
 ) error {
-	if err := s.layoutRepo.SaveLayout(ctx, weddingID, hallWidth, hallHeight, tables, incoming, knownElementIDs); err != nil {
+	if err := s.layoutRepo.SaveLayout(ctx, weddingID, hallWidth, hallHeight, tables, incoming, knownElementIDs, MaxLayoutElements); err != nil {
 		return err
 	}
 	// The save can rename, move, resize and add tables, so clients refetch both.

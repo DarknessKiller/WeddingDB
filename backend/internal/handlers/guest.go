@@ -17,6 +17,13 @@ import (
 
 type GuestHandler struct{ guestService *services.GuestService }
 
+// mutationIDHeader carries the id the client's offline queue replays this write
+// under. Optional, so an older client keeps working. Recording it with the
+// write makes the later sync replay a no-op: a response lost on the way back
+// would otherwise re-apply the write at a skewed client time, beating edits
+// other devices made meanwhile.
+const mutationIDHeader = "X-Mutation-Id"
+
 func NewGuestHandler(guestService *services.GuestService) *GuestHandler {
 	return &GuestHandler{guestService: guestService}
 }
@@ -148,7 +155,7 @@ func (h *GuestHandler) Create(c fuego.ContextWithBody[GuestCreateRequest]) (any,
 		guest.TableID = &tid
 		guest.SeatNum = body.SeatNum
 	}
-	created, err := h.guestService.Create(ctx, guest)
+	created, err := h.guestService.Create(ctx, guest, c.Request().Header.Get(mutationIDHeader))
 	if err != nil {
 		if errors.Is(err, services.ErrGuestIDTaken) {
 			return nil, fuego.ConflictError{Title: "Guest ID already in use"}
@@ -192,7 +199,7 @@ func (h *GuestHandler) Update(c fuego.ContextWithBody[*services.GuestPatch]) (an
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid ID"}
 	}
-	guest, err := h.guestService.UpdatePatch(ctx, id, wid, body)
+	guest, err := h.guestService.UpdatePatch(ctx, id, wid, body, c.Request().Header.Get(mutationIDHeader))
 	if err != nil {
 		if isGuestMissing(err) {
 			return nil, guestMissingError(err)
@@ -224,7 +231,7 @@ func (h *GuestHandler) Delete(c fuego.ContextWithBody[any]) (any, error) {
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid ID"}
 	}
-	if err := h.guestService.Delete(ctx, id, wid); err != nil {
+	if err := h.guestService.Delete(ctx, id, wid, c.Request().Header.Get(mutationIDHeader)); err != nil {
 		if isGuestMissing(err) {
 			return nil, guestMissingError(err)
 		}
@@ -263,7 +270,7 @@ func (h *GuestHandler) CheckIn(c fuego.ContextWithBody[CheckInRequest]) (any, er
 	if len([]rune(body.Notes)) > services.MaxCheckInNoteLen {
 		return nil, fuego.BadRequestError{Title: "Check-in notes must be at most " + strconv.Itoa(services.MaxCheckInNoteLen) + " characters"}
 	}
-	guest, err := h.guestService.CheckIn(ctx, id, wid, body.Notes)
+	guest, err := h.guestService.CheckIn(ctx, id, wid, body.Notes, c.Request().Header.Get(mutationIDHeader))
 	if err != nil {
 		if errors.Is(err, services.ErrAlreadyCheckedIn) {
 			return nil, fuego.ConflictError{Title: "Guest already checked in by another receptionist"}
@@ -293,7 +300,7 @@ func (h *GuestHandler) CheckOut(c fuego.ContextWithBody[any]) (any, error) {
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid ID"}
 	}
-	if err := h.guestService.CheckOut(ctx, id, wid); err != nil {
+	if err := h.guestService.CheckOut(ctx, id, wid, c.Request().Header.Get(mutationIDHeader)); err != nil {
 		if isGuestMissing(err) {
 			return nil, guestMissingError(err)
 		}
@@ -349,6 +356,12 @@ func (h *GuestHandler) BulkImport(c fuego.ContextWithBody[BulkImportRequest]) (a
 	wid, err := DecodeWID(c)
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid wedding ID"}
+	}
+	// Reject before any per-row work: BulkCreate's cap check runs after an IN
+	// query over every id, and a body past the bind-parameter limit fails there
+	// as a 500. The frontend chunks its imports, so a larger batch is malformed.
+	if len(body.Guests) > services.MaxGuestsPerWedding {
+		return nil, fuego.BadRequestError{Title: services.ErrGuestCapExceeded.Error()}
 	}
 	var guests []models.GuestRecord
 	for i, g := range body.Guests {
@@ -442,7 +455,7 @@ func (h *GuestHandler) AssignSeat(c fuego.ContextWithBody[AssignSeatRequest]) (a
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid table ID"}
 	}
-	if err := h.guestService.AssignSeat(ctx, guestID, wid, tableID, body.SeatNum); err != nil {
+	if err := h.guestService.AssignSeat(ctx, guestID, wid, tableID, body.SeatNum, c.Request().Header.Get(mutationIDHeader)); err != nil {
 		return nil, seatAssignmentError(err)
 	}
 	c.SetStatus(204)
@@ -482,7 +495,7 @@ func (h *GuestHandler) UnassignSeat(c fuego.ContextNoBody) (any, error) {
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid ID"}
 	}
-	if err := h.guestService.UnassignSeat(ctx, guestID, wid); err != nil {
+	if err := h.guestService.UnassignSeat(ctx, guestID, wid, c.Request().Header.Get(mutationIDHeader)); err != nil {
 		if isGuestMissing(err) {
 			return nil, guestMissingError(err)
 		}

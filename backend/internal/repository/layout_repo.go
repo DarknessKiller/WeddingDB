@@ -29,6 +29,8 @@ func elementsByWedding(db *gorm.DB, weddingID uuid.UUID) ([]models.HallElement, 
 // lock, so a concurrent save cannot reconcile against a stale list and leave
 // duplicates behind. A nil knownElementIDs is the legacy full replace; a
 // non-nil one only deletes stored elements the editor had when it opened.
+// maxElements caps the stored total the save would leave behind, not just the
+// payload: a baseline keeps elements other devices added.
 func (r *LayoutRepo) SaveLayout(
 	ctx context.Context,
 	weddingID uuid.UUID,
@@ -36,6 +38,7 @@ func (r *LayoutRepo) SaveLayout(
 	tables []models.TableUpdate,
 	incoming []models.HallElement,
 	knownElementIDs []uuid.UUID,
+	maxElements int,
 ) error {
 	var known map[uuid.UUID]bool
 	if knownElementIDs != nil {
@@ -63,6 +66,10 @@ func (r *LayoutRepo) SaveLayout(
 			return err
 		}
 		toCreate, toUpdate, toDelete := models.ReconcileElements(existing, incoming, known)
+		// A hall already over the cap must stay editable, so only growth is refused.
+		if after := len(existing) - len(toDelete) + len(toCreate); after > maxElements && after > len(existing) {
+			return ErrLayoutTooManyElements
+		}
 		if hallWidth > 0 && hallHeight > 0 {
 			if err := tx.Model(&models.WeddingEvent{}).Where("id = ?", weddingID).
 				Updates(map[string]any{"hall_width": hallWidth, "hall_height": hallHeight}).Error; err != nil {

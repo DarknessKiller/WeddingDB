@@ -30,6 +30,12 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
   } = $props();
   const uid = $props.id();
 
+  // A stored 0 must stay 0: only an unparsable value falls back to the centre.
+  function percent(v: string) {
+    const n = Number.parseInt(v, 10);
+    return Number.isNaN(n) ? 50 : n;
+  }
+
   let uploading = $state(false);
 
   async function handleFile(e: Event) {
@@ -100,20 +106,20 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
         <!-- Position -->
         <div class="grid grid-cols-2 gap-3">
           <div>
-            <label class="flex items-center justify-between text-xs font-medium text-gray-600 mb-1">
+            <label for="{uid}-posx" class="flex items-center justify-between text-xs font-medium text-gray-600 mb-1">
               <span class="flex items-center gap-1"><Move class="w-3 h-3" /> Position X</span>
               <span class="text-gray-500">{posX}</span>
             </label>
-            <input type="range" min="0" max="100" step="1" value={parseInt(posX) || 50}
+            <input id="{uid}-posx" type="range" min="0" max="100" step="1" value={percent(posX)}
               oninput={(e) => posX = `${(e.target as HTMLInputElement).value}%`}
               class="w-full h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-red" />
           </div>
           <div>
-            <label class="flex items-center justify-between text-xs font-medium text-gray-600 mb-1">
+            <label for="{uid}-posy" class="flex items-center justify-between text-xs font-medium text-gray-600 mb-1">
               <span class="flex items-center gap-1"><Move class="w-3 h-3" /> Position Y</span>
               <span class="text-gray-500">{posY}</span>
             </label>
-            <input type="range" min="0" max="100" step="1" value={parseInt(posY) || 50}
+            <input id="{uid}-posy" type="range" min="0" max="100" step="1" value={percent(posY)}
               oninput={(e) => posY = `${(e.target as HTMLInputElement).value}%`}
               class="w-full h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-red" />
           </div>
@@ -150,9 +156,9 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
     <div class="relative">
       <input
         type="url"
+        aria-label="Image URL"
         maxlength={LIMITS.url}
-        {value}
-        oninput={(e) => value = (e.target as HTMLInputElement).value}
+        onchange={(e) => value = (e.target as HTMLInputElement).value.trim()}
         placeholder="Or paste image URL..."
         class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs bg-white focus:border-red focus:ring-1 focus:ring-red/15 outline-none transition-all"
       />

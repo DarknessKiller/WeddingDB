@@ -3,8 +3,8 @@
   import { goto } from '$app/navigation';
   import { cn } from '#lib/utils/index.ts';
   import { addToast, isDrawerOpen } from '#lib/stores/index.ts';
-  import { guestList, tablesRevision } from '#lib/stores/guestEvents.ts';
-  import { groupGuestsByTable } from '#lib/utils/seat.ts';
+  import { guestList, guestLoadState, tablesRevision } from '#lib/stores/guestEvents.ts';
+  import { groupGuestsByTable, highestOccupiedSeat } from '#lib/utils/seat.ts';
   import TableDrawer from '#lib/components/ui/TableDrawer.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
   import Star from 'lucide-svelte/icons/star';
@@ -21,7 +21,7 @@ import Map from 'lucide-svelte/icons/map';
   import { isNetworkError } from '#lib/api/client.ts';
   import { defaultSlot } from '#lib/utils/layout.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
-  import { tableName } from '#lib/utils/tableName.ts';
+  import { tableName, nextTableName } from '#lib/utils/tableName.ts';
   import { page } from '$app/state';
   import type { BanquetTable, TableOccupancy, HallElement, HallLayoutData } from '#lib/types/index.ts';
 
@@ -80,6 +80,9 @@ import Map from 'lucide-svelte/icons/map';
   let formName = $state('');
   let formCapacity = $state(10);
   let formVip = $state(false);
+  // The name/isVip the drawer opened with: a save keeps the server's value for
+  // any field the user did not touch, so it cannot undo another device's edit.
+  let formBaseline = $state<{ name: string; isVip: boolean; capacity: number }>({ name: '', isVip: false, capacity: 0 });
   let saving = $state(false);
 
   const drawerOccupied = $derived(editingTable ? getOcc(editingTable.id).occupied : 0);
@@ -113,6 +116,15 @@ import Map from 'lucide-svelte/icons/map';
     if (forWid !== wid) return;
     tables = layout.tables ?? [];
     publishTables(forWid);
+    // A refresh that lands before the user types a capacity adopts the server's:
+    // otherwise the stale open-time value trips the seated floor and blocks Save.
+    if (editingTable && formCapacity === formBaseline.capacity) {
+      const fresh = tables.find(t => t.id === editingTable?.id);
+      if (fresh) {
+        formCapacity = fresh.capacity;
+        formBaseline = { ...formBaseline, capacity: fresh.capacity };
+      }
+    }
     elements = layout.elements ?? [];
     hallWidth = layout.hallWidth ?? 860;
     hallHeight = layout.hallHeight ?? 1000;
@@ -147,10 +159,31 @@ import Map from 'lucide-svelte/icons/map';
 
   let wid = $derived(page.params.wid ?? '');
 
+  // Seated pax per table from the SSE-backed guest list, so a seat move on
+  // another device updates the cards without a reload (same as the dashboard).
+  let livePax = $derived.by(() => {
+    const map: Record<string, number> = {};
+    for (const g of $guestList) if (g.tableId) map[g.tableId] = (map[g.tableId] ?? 0) + g.pax;
+    return map;
+  });
+  let liveHighestSeat = $derived.by(() => {
+    const map: Record<string, number> = {};
+    for (const [tableId, guests] of Object.entries(groupGuestsByTable($guestList))) {
+      map[tableId] = highestOccupiedSeat(guests);
+    }
+    return map;
+  });
+  // Ready, even if empty, means the store is authoritative: a stale snapshot
+  // must not leak a deleted guest or an outdated seat into the floor.
+  let guestListSeeded = $derived($guestLoadState === 'ready');
+
   function getOcc(tableId: string): { occupied: number; percentage: number; highestSeat: number } {
     const occ = occupancy[tableId];
-    if (occ) return { ...occ, highestSeat: occ.highestSeat ?? 0 };
-    return { occupied: 0, percentage: 0, highestSeat: 0 };
+    const capacity = occ?.capacity ?? 0;
+    // A cold or failed guest seed leaves the store not ready: trust the snapshot.
+    const highestSeat = guestListSeeded ? (liveHighestSeat[tableId] ?? 0) : (occ?.highestSeat ?? 0);
+    const occupied = guestListSeeded ? (livePax[tableId] ?? 0) : (occ?.occupied ?? 0);
+    return { occupied, percentage: capacity > 0 ? Math.round((occupied / capacity) * 100) : 0, highestSeat };
   }
 
   function openCreate() {
@@ -162,6 +195,7 @@ import Map from 'lucide-svelte/icons/map';
     formName = '';
     formCapacity = 10;
     formVip = false;
+    formBaseline = { name: formName, isVip: formVip, capacity: formCapacity };
     showDrawer = true;
   }
 
@@ -171,6 +205,7 @@ import Map from 'lucide-svelte/icons/map';
     formName = table.name;
     formCapacity = table.capacity;
     formVip = table.isVip;
+    formBaseline = { name: formName, isVip: formVip, capacity: formCapacity };
     showDrawer = true;
     // Best-effort floor refresh; the save reads fresh coordinates itself.
     loadData().catch(() => {});
@@ -207,13 +242,18 @@ import Map from 'lucide-svelte/icons/map';
         }
       }
       const pos = defaultSlot(tables);
+      // Untouched fields keep the refreshed server values, not the ones the
+      // drawer was opened with.
+      const name = formName !== formBaseline.name ? formName : (target?.name ?? formName);
+      const isVip = formVip !== formBaseline.isVip ? formVip : (target ? target.isVip : formVip);
+      const capacity = formCapacity !== formBaseline.capacity ? formCapacity : (target?.capacity ?? formCapacity);
       const data: TableCreateData = {
-        name: formName || `Table ${(tables ?? []).length + 1}`,
-        capacity: formCapacity,
+        name: name || nextTableName(tables),
+        capacity,
         x: target ? target.x : pos.x,
         y: target ? target.y : pos.y,
         degree: target ? target.degree : 0,
-        isVip: formVip,
+        isVip,
       };
       if (target) {
         const updated = await updateTable(forWid, target.id, data);
@@ -244,10 +284,12 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   async function confirmDelete() {
-    if (!deleteTarget) return;
+    const target = deleteTarget;
+    if (!target) return;
     showDeleteConfirm = false;
-    await handleDelete(deleteTarget);
-    deleteTarget = null;
+    await handleDelete(target);
+    // A dialog reopened for the same table while this ran must keep its target.
+    if (!showDeleteConfirm) deleteTarget = null;
   }
 
   async function handleDelete(table: BanquetTable) {
@@ -262,7 +304,6 @@ import Map from 'lucide-svelte/icons/map';
     } catch (e: any) {
       addToast(e.message ?? 'Delete failed', 'error');
     }
-    contextMenu = null;
   }
 
   function handleCtx(e: MouseEvent, table: BanquetTable) {
@@ -321,12 +362,19 @@ import Map from 'lucide-svelte/icons/map';
         elements: editElements,
         knownElementIds,
       });
-      addToast('Layout saved', 'success');
-      editMode = false;
-      await loadData();
     } catch (e: any) {
       addToast(e.message ?? 'Save failed', 'error');
+      return;
     }
+    addToast('Layout saved', 'success');
+    // The layout is already saved: a refresh failure must not read as a failed save.
+    try {
+      await loadData();
+    } catch (e: any) {
+      addToast('Layout saved; refresh failed', 'error');
+    }
+    // After the reload: leaving edit mode first shows the stale layout.
+    editMode = false;
   }
 
   function handleCancelEdit() {
@@ -346,8 +394,18 @@ import Map from 'lucide-svelte/icons/map';
     }
   }
 
+  // The route can change without remounting this page; clear the previous
+  // wedding's drawer, menu and delete target before reloading.
   $effect(() => {
-    if (wid) retry();
+    if (!wid) return;
+    editMode = false;
+    showDrawer = false;
+    editingTable = null;
+    contextMenu = null;
+    showDeleteConfirm = false;
+    deleteTarget = null;
+    formBaseline = { name: '', isVip: false, capacity: 0 };
+    retry();
   });
 </script>
 
@@ -535,6 +593,7 @@ import Map from 'lucide-svelte/icons/map';
     seatedFloor={drawerSeatedFloor}
     {saving}
     startEditing={!editingTable}
+    dirty={formName !== formBaseline.name || formCapacity !== formBaseline.capacity || formVip !== formBaseline.isVip}
     onSave={handleSave}
     onClose={closeDrawer}
   />

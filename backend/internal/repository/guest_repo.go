@@ -119,7 +119,7 @@ func (r *GuestRepo) Create(ctx context.Context, g *models.GuestRecord) error {
 
 func (r *GuestRepo) Update(ctx context.Context, g *models.GuestRecord) error {
 	g.NamePinyin = models.GenerateNamePinyin(g.Name)
-	return r.db.WithContext(ctx).Model(g).Where("id = ? AND wedding_id = ?", g.ID, g.WeddingID).Updates(map[string]interface{}{
+	res := r.db.WithContext(ctx).Model(g).Where("id = ? AND wedding_id = ?", g.ID, g.WeddingID).Updates(map[string]interface{}{
 		"name":          g.Name,
 		"name_pinyin":   g.NamePinyin,
 		"email":         g.Email,
@@ -135,18 +135,29 @@ func (r *GuestRepo) Update(ctx context.Context, g *models.GuestRecord) error {
 		"gift_item":     g.GiftItem,
 		"field_times":   g.FieldTimes,
 		"updated_at":    g.UpdatedAt,
-	}).Error
+	})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // Delete removes the guest and records a tombstone at at. Call it inside the
-// delete transaction so the row and its tombstone commit together.
+// delete transaction so the row and its tombstone commit together. Each wedding
+// keeps its own tombstone row for an id, so a delete here moves only this
+// wedding's delete time and leaves another wedding's tombstone alone.
 func (r *GuestRepo) Delete(ctx context.Context, id, weddingID uuid.UUID, at time.Time) error {
 	db := r.db.WithContext(ctx)
 	if err := db.Where("id = ? AND wedding_id = ?", id, weddingID).Delete(&models.GuestRecord{}).Error; err != nil {
 		return err
 	}
-	return db.Clauses(clause.OnConflict{UpdateAll: true}).
-		Create(&models.GuestTombstone{GuestID: id, WeddingID: weddingID, DeletedAt: at}).Error
+	return db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "wedding_id"}, {Name: "guest_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"deleted_at"}),
+	}).Create(&models.GuestTombstone{GuestID: id, WeddingID: weddingID, DeletedAt: at}).Error
 }
 
 // DeletedAt returns when the guest was deleted, or gorm.ErrRecordNotFound when

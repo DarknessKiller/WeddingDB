@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type { Guest, BanquetTable, RSVPStatus } from '#lib/types/index.ts';
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
   import { LIMITS } from '#lib/utils/limits.ts';
@@ -21,9 +22,10 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   import { guestPatch } from '#lib/utils/guestPatch.ts';
   import { guestFormErrors } from '#lib/utils/reservation.ts';
   import { tableName as tableLabel } from '#lib/utils/tableName.ts';
+  import { DIETARY_OPTIONS, dietaryId, dietaryLabel } from '#lib/utils/dietary.ts';
   import { addToast } from '#lib/stores/index.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
-  import { patchGuest } from '#lib/stores/guestEvents.ts';
+  import { guestMap } from '#lib/stores/guestEvents.ts';
   import { updateGuest, createGuest, checkInGuest, checkOutGuest, unassignSeat, getGuest, ConflictError } from '#lib/api/guests.ts';
   import { toGuest } from '#lib/utils/guestTransform.ts';
   import { get } from 'svelte/store';
@@ -33,7 +35,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   // Exit: WAAPI slide continuing from the panel's current (possibly mid-drag) transform.
   function outfade(node: HTMLElement) {
-    return { duration: drawerSlideOut(node, { dir: 'y', duration: 300 }) };
+    return drawerSlideOut(node, { dir: 'y', duration: 300 });
   }
 
   let { guest, tables = [], onClose, startEditing = false, createMode = false, showSeatNumbers = false }: { guest?: Guest; tables?: BanquetTable[]; onClose: () => void; startEditing?: boolean; createMode?: boolean; showSeatNumbers?: boolean } = $props();
@@ -46,6 +48,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   $effect(() => { editing = startEditing || createMode; });
   let saving = $state(false);
   let checkingIn = $state(false);
+  let checkingOut = $state(false);
 
   let localGuest = $state<Guest>();
   $effect(() => { localGuest = guest; });
@@ -65,6 +68,10 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   }
 
   let dragY = $state(0);
+  let panelEl = $state<HTMLElement>();
+  let editBtnEl = $state<HTMLButtonElement>();
+  let checkInBtnEl = $state<HTMLButtonElement>();
+  let checkOutBtnEl = $state<HTMLButtonElement>();
   let dragging = $state(false);
   let pendingDrag = $state(false);
   let startY = $state(0);
@@ -203,16 +210,30 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     form.rsvp = guest.rsvp;
     form.isVip = guest.isVip;
     form.notes = guest.notes;
-    form.dietary = guest.dietaryRequirements;
+    form.dietary = guest.dietaryRequirements.map(dietaryId);
     form.angbaoAmt = guest.angbaoAmount != null ? String(guest.angbaoAmount) : '';
     form.giftItem = guest.giftItem ?? '';
     formStart = { ...form };
   });
 
+  // Leaving the form unmounts the focused Save button: focus the Edit button,
+  // which remounts with !editing, so Shift+Tab stays inside the trap.
+  async function exitEditing() {
+    editing = false;
+    await tick();
+    editBtnEl?.focus();
+  }
+
+  // A disabled or unmounted focused button drops focus to <body>, outside the trap.
+  function keepFocus() {
+    if (panelEl && !panelEl.contains(document.activeElement)) panelEl.focus();
+  }
+
   async function save() {
     triedSave = true;
     if (Object.keys(guestFormErrors(form)).length) return;
     saving = true;
+    let closed = false;
     try {
       const wid = get(weddingId);
       if (createMode) {
@@ -228,11 +249,12 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
         if (status === 'queued') addToast(`${created.name} create queued offline; not saved yet`, 'info');
         else addToast(`${created.name} created`, 'success');
         onClose();
+        closed = true;
       } else {
         const patch = guestPatch(formBase ?? guest!, form);
         if (!Object.keys(patch).length) {
           // Nothing changed: no PUT and no GET, just leave edit mode.
-          editing = false;
+          await exitEditing();
           addToast('No changes', 'info');
           return;
         }
@@ -244,15 +266,18 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
             giftItem: updated.giftItem ?? '',
           });
         }
-        editing = false;
+        await exitEditing();
         if (status === 'queued') addToast('Guest update queued offline; not saved yet', 'info');
         else addToast('Guest updated', 'success');
-        await refreshGuest();
+        // A queued write's GET would show the old server row over the queued state.
+        if (status !== 'queued') await refreshGuest();
       }
     } catch (e: any) {
       addToast(e.message ?? 'Save failed', 'error');
     } finally {
       saving = false;
+      // The create path already closed the drawer: trapFocus restores its trigger.
+      if (!closed) keepFocus();
     }
   }
 
@@ -273,11 +298,9 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     const wid = get(weddingId);
     try {
       const status = await checkInGuest(wid, target.id, notes);
-      // Notes are appended by the server and echoed back over SSE (or by the
-      // offline optimisticPatch when queued) — appending here too duplicated them.
-      const checkedInAt = new Date();
-      patchGuest(target.id, { checkedIn: true, checkedInAt, rsvp: 'confirmed' });
-      localGuest = { ...target, checkedIn: true, checkedInAt, rsvp: 'confirmed' };
+      // Notes and the check-in state come from the server row or the offline
+      // patch, already written to the store with its own guards.
+      localGuest = get(guestMap).get(target.id);
       showCheckInModal = false;
       if (status === 'queued') addToast(`${target.name} check-in queued offline; not checked in yet`, 'info');
       else addToast(`${target.name} checked in`, 'success');
@@ -290,21 +313,33 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
       }
     } finally {
       checkingIn = false;
+      await tick();
+      if (checkOutBtnEl) checkOutBtnEl.focus();
+      else keepFocus();
     }
   }
 
   async function handleCheckOut() {
-    if (!guest) return;
+    if (!guest || checkingOut) return;
+    // Close is allowed mid-request and nulls the prop; keep this guest.
+    const target = guest;
     const wid = get(weddingId);
+    checkingOut = true;
     try {
-      const status = await checkOutGuest(wid, guest.id);
-      patchGuest(guest.id, { checkedIn: false, checkedInAt: undefined });
-      localGuest = { ...guest, checkedIn: false, checkedInAt: undefined };
-      if (status === 'queued') addToast(`${guest.name} check-out queued offline; not checked out yet`, 'info');
-      else addToast(`${guest.name} checked out`, 'success');
-      await refreshGuest();
+      const status = await checkOutGuest(wid, target.id);
+      // checkOutGuest patched the store unless a newer row already landed.
+      localGuest = get(guestMap).get(target.id);
+      if (status === 'queued') addToast(`${target.name} check-out queued offline; not checked out yet`, 'info');
+      else addToast(`${target.name} checked out`, 'success');
+      // A queued write's GET would show the old server row over the queued state.
+      if (status !== 'queued') await refreshGuest();
     } catch (e: any) {
       addToast(e.message ?? 'Check-out failed', 'error');
+    } finally {
+      checkingOut = false;
+      await tick();
+      if (checkInBtnEl) checkInBtnEl.focus();
+      else keepFocus();
     }
   }
 
@@ -316,13 +351,15 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   async function confirmUnassign() {
     if (!guest) return;
     showUnassignConfirm = false;
+    // The drawer can close while the request runs; keep this guest.
+    const target = guest;
     const wid = get(weddingId);
     try {
-      const status = await unassignSeat(wid, guest.id);
-      patchGuest(guest.id, { tableId: null, seatNumber: null });
-      localGuest = { ...guest, tableId: null, seatNumber: null };
-      if (status === 'queued') addToast(`${guest.name} unassign queued offline; not unassigned yet`, 'info');
-      else addToast(`${guest.name} unassigned from table`, 'success');
+      const status = await unassignSeat(wid, target.id);
+      // unassignSeat patched the store unless a newer row already landed.
+      localGuest = get(guestMap).get(target.id);
+      if (status === 'queued') addToast(`${target.name} unassign queued offline; not unassigned yet`, 'info');
+      else addToast(`${target.name} unassigned from table`, 'success');
     } catch (e: any) {
       addToast(e.message ?? 'Unassign failed', 'error');
     }
@@ -335,6 +372,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title" onclick={(e) => e.stopPropagation()}
+    bind:this={panelEl}
     use:trapFocus
     tabindex="-1"
     ontouchstart={onTouchStart}
@@ -349,10 +387,17 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
     <div class="drawer-header">
       <h2 id="drawer-title" class="drawer-title">{createMode ? 'New Guest' : editing ? 'Edit Guest' : 'Guest Details'}</h2>
       <div class="drawer-actions">
-        <button onclick={() => editing = true} class="drawer-icon-btn flex" aria-label="Edit">
-          <Pencil class="w-5 h-5" />
-        </button>
-        <button onclick={requestClose} class="drawer-icon-btn hidden sm:flex" aria-label="Close">
+        {#if !editing}
+          <button onclick={async () => {
+            editing = true;
+            // The button unmounts; focus must not fall to <body> outside the trap.
+            await tick();
+            panelEl?.querySelector<HTMLInputElement>('.drawer-body input, .drawer-body textarea, .drawer-body select')?.focus();
+          }} bind:this={editBtnEl} class="drawer-icon-btn flex" aria-label="Edit">
+            <Pencil class="w-5 h-5" />
+          </button>
+        {/if}
+        <button onclick={requestClose} class="drawer-icon-btn flex" aria-label="Close">
           <X class="w-5 h-5" />
         </button>
       </div>
@@ -399,11 +444,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
           <div class="form-field">
             <div class="form-label">Dietary</div>
             <div class="dietary-chips">
-              {#each ['Halal', 'Vegetarian', 'Vegan', 'Gluten-Free', 'Nut-Free', 'No Seafood'] as opt}
+              {#each DIETARY_OPTIONS as opt}
                 <button type="button"
-                  onclick={() => { form.dietary = form.dietary.includes(opt) ? form.dietary.filter(d => d !== opt) : [...form.dietary, opt]; }}
-                  class={cn("dietary-chip", form.dietary.includes(opt) ? "dietary-chip-active" : "")}
-                >{opt}</button>
+                  onclick={() => { form.dietary = form.dietary.includes(opt.id) ? form.dietary.filter(d => d !== opt.id) : [...form.dietary, opt.id]; }}
+                  class={cn("dietary-chip", form.dietary.includes(opt.id) ? "dietary-chip-active" : "")}
+                >{opt.label}</button>
               {/each}
             </div>
           </div>
@@ -481,7 +526,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
             </div>
             <div class="chip-group">
               {#each localGuest.dietaryRequirements as req}
-                <span class="dietary-tag">{req}</span>
+                <span class="dietary-tag">{dietaryLabel(req)}</span>
               {/each}
             </div>
           </div>
@@ -521,11 +566,11 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
         <div class="pt-1 pb-3 sm:pb-4">
           {#if localGuest.checkedIn}
-            <button onclick={handleCheckOut} class="w-full py-2.5 sm:py-3 bg-emerald-50 text-emerald-700 rounded-xl text-sm font-semibold border border-emerald-200 hover:bg-emerald-100 transition-colors flex items-center justify-center gap-2">
+            <button onclick={handleCheckOut} disabled={checkingOut} bind:this={checkOutBtnEl} class="w-full py-2.5 sm:py-3 bg-emerald-50 text-emerald-700 rounded-xl text-sm font-semibold border border-emerald-200 hover:bg-emerald-100 transition-colors flex items-center justify-center gap-2 disabled:opacity-50">
               <CheckCircle2 class="w-4 h-4" /> Checked In — Tap to Check Out
             </button>
           {:else}
-            <button onclick={() => showCheckInModal = true} class="w-full py-2.5 sm:py-3 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-2">
+            <button onclick={() => showCheckInModal = true} bind:this={checkInBtnEl} class="w-full py-2.5 sm:py-3 bg-red text-white rounded-xl text-sm font-semibold hover:bg-red-light transition-colors flex items-center justify-center gap-2">
               <UserCheck class="w-4 h-4" /> Check In
             </button>
           {/if}

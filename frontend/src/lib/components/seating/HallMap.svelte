@@ -1,12 +1,13 @@
 <script lang="ts">
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, onDestroy, tick, untrack } from 'svelte';
   import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
   import BanquetTableComponent from './BanquetTable.svelte';
   import HallElementNode from './HallElementNode.svelte';
   import EditToolbar from './EditToolbar.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
   import type { BanquetTable as BanquetTableType, HallElement, Guest } from '#lib/types/index.ts';
-  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements, shouldBlockHallNavigation } from '#lib/utils/layout.ts';
+  import { reorderElements, clampElementSize, changedTables, rebaseTables, rebaseElements, recordSentElements, shouldBlockHallNavigation } from '#lib/utils/layout.ts';
+  import type { SentElements } from '#lib/utils/layout.ts';
   import { getLayout } from '#lib/api/layout.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
   import { get } from 'svelte/store';
@@ -65,6 +66,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   let history = $state<LayoutSnapshot[]>([]);
   let historyIndex = $state(-1);
   let baseline = $state<LayoutSnapshot | null>(null);
+  // Every new-* element body a save sent in this edit session: a later save may be a retry
+  // whose earlier attempt committed, so its new-* elements can adopt the matching remote rows.
+  let sentElements = $state<SentElements | null>(null);
   let dragStart = $state<{ id: string; x: number; y: number } | null>(null);
   let dragCancelled = $state(false);
   let groupStart = $state<Record<string, { x: number; y: number }> | null>(null);
@@ -95,6 +99,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   let snapEnabled = $state(true);
   let transformerEl = $state<any>(null);
   let nodeRefs = $state<Record<string, any>>({});
+  // True while a save is in flight: the parent may leave edit mode as it lands,
+  // so every edit mutation is refused until it returns.
+  let saving = $state(false);
 
   function getTransformerNode() {
     return transformerEl?.node ?? transformerEl?.getNode?.() ?? transformerEl;
@@ -129,6 +136,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     history = [snapshot];
     historyIndex = 0;
     baseline = snapshot;
+    sentElements = null;
   }
 
   function commit() {
@@ -148,19 +156,32 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function undo() {
+    if (saving) return;
+    // A live oninput edit was never committed: land it before history moves.
+    commit();
     if (historyIndex <= 0) return;
     historyIndex--;
     restore(history[historyIndex]);
   }
 
   function redo() {
+    if (saving) return;
+    commit();
     if (historyIndex >= history.length - 1) return;
     historyIndex++;
     restore(history[historyIndex]);
   }
 
-  const canUndo = $derived(historyIndex > 0);
-  const canRedo = $derived(historyIndex < history.length - 1);
+  // Uncommitted live oninput edits are undoable: undo() commits them first.
+  const canUndo = $derived.by(() =>
+    historyIndex > 0 ||
+    (historyIndex >= 0 && JSON.stringify(currentSnapshot()) !== JSON.stringify(history[historyIndex]))
+  );
+  // Redo only when nothing uncommitted: redo() commits first and would clear it.
+  const canRedo = $derived.by(() =>
+    historyIndex < history.length - 1 &&
+    JSON.stringify(currentSnapshot()) === JSON.stringify(history[historyIndex])
+  );
   const dirty = $derived.by(() => {
     if (mode !== 'edit' || !baseline) return false;
     return JSON.stringify(currentSnapshot()) !== JSON.stringify(baseline);
@@ -197,19 +218,28 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     skipGuard = false;
   });
 
+  // Snapshot only on the transition into edit mode. A background reload changes
+  // tables/elements while editing, and re-copying them would wipe the canvas and
+  // the undo history.
+  let snapshotFor: 'view' | 'edit' = 'view';
   $effect(() => {
-    if (mode === 'edit') {
-      editTables = JSON.parse(JSON.stringify(tables));
-      editElements = JSON.parse(JSON.stringify(elements));
-      editHallWidth = hallWidth;
-      editHallHeight = hallHeight;
-      selectedIds = [];
-      resetHistory(clone({ tables, elements, hallWidth, hallHeight }));
+    const next = mode;
+    if (next === snapshotFor) return;
+    snapshotFor = next;
+    selectedIds = [];
+    if (next === 'edit') {
+      untrack(() => {
+        editTables = JSON.parse(JSON.stringify(tables));
+        editElements = JSON.parse(JSON.stringify(elements));
+        editHallWidth = hallWidth;
+        editHallHeight = hallHeight;
+        resetHistory(clone({ tables, elements, hallWidth, hallHeight }));
+      });
     } else {
-      selectedIds = [];
       history = [];
       historyIndex = -1;
       baseline = null;
+      sentElements = null;
     }
   });
 
@@ -403,6 +433,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleDragStart(id: string, e: any) {
+    if (saving) return;
     dragStart = { id, x: e.target.x(), y: e.target.y() };
     dragCancelled = false;
     // Whichever node you drag becomes the selection, so the transformer tracks it.
@@ -436,6 +467,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   // Click select: shift toggles membership, a click inside an existing
   // multi-selection keeps it so the group can be dragged.
   function selectItem(id: string, e?: any) {
+    commit();
     if (e?.evt?.shiftKey) {
       selectedIds = selectedIds.includes(id)
         ? selectedIds.filter((x) => x !== id)
@@ -455,7 +487,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   type AlignOp = 'left' | 'centerX' | 'right' | 'top' | 'middle' | 'bottom' | 'distX' | 'distY';
 
   function alignSelection(op: AlignOp) {
-    if (selectedIds.length < 2) return;
+    if (saving || selectedIds.length < 2) return;
 
     const items = selectedIds.flatMap((id) => {
       const t = editTables.find((x) => x.id === id);
@@ -577,6 +609,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleDragEnd(id: string, e: any) {
+    if (saving) return;
     if (dragCancelled) {
       dragCancelled = false;
       dragStart = null;
@@ -636,6 +669,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleTransformEnd(id: string, e: any) {
+    if (saving) return;
     const node = e.target;
     const rotation = node.rotation();
     const idx = editTables.findIndex((t) => t.id === id);
@@ -667,6 +701,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleAddElement(el: HallElement) {
+    if (saving) return;
     // Mirror of the backend's MaxLayoutElements: a save over the cap is rejected.
     if (editElements.length >= LIMITS.maxLayoutElements) {
       addToast(`A layout holds at most ${LIMITS.maxLayoutElements} elements`, 'error');
@@ -676,24 +711,25 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     commit();
   }
 
-  function handleUpdateSelected(props: Record<string, any>) {
-    if (!selectedId) return;
+  function handleUpdateSelected(props: Record<string, any>, commitHistory = true) {
+    if (saving || !selectedId) return;
     const tidx = editTables.findIndex((t) => t.id === selectedId);
     if (tidx >= 0) {
       editTables[tidx] = { ...editTables[tidx], ...props };
-      commit();
+      if (commitHistory) commit();
       void refreshTransformerAfterUpdate();
       return;
     }
     const eidx = editElements.findIndex((el) => el.id === selectedId);
     if (eidx >= 0) {
       editElements[eidx] = { ...editElements[eidx], ...props };
-      commit();
+      if (commitHistory) commit();
       void refreshTransformerAfterUpdate();
     }
   }
 
   function handleDeleteSelected(id: string) {
+    if (saving) return;
     const ids = selectedIds.includes(id) ? selectedIds : [id];
     editElements = editElements.filter((el) => !ids.includes(el.id));
     selectedIds = selectedIds.filter((sid) => !ids.includes(sid));
@@ -701,7 +737,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function handleReorder(dir: 'front' | 'back') {
-    if (!selectedId) return;
+    if (saving || !selectedId) return;
     const edge = editElements[dir === 'front' ? editElements.length - 1 : 0];
     const ordered = reorderElements(editElements, selectedId, dir);
     if (ordered === editElements) return;
@@ -718,7 +754,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   function nudgeSelected(dx: number, dy: number) {
-    if (!selectedIds.length) return;
+    if (saving || !selectedIds.length) return;
     // Snapping each member of a group separately would eat the spacing between them.
     const snap = selectedIds.length === 1 ? snapGrid : (v: number) => v;
     const clamp = (v: number) => Math.max(0, Math.min(100, snap(v)));
@@ -751,10 +787,19 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
       el.tagName === 'SELECT' || el.isContentEditable;
   }
 
+  // Keyboard selection: [ and ] walk the hall's tables and elements, so the map
+  // is usable without a pointer.
+  function cycleSelection(step: number) {
+    const ids = [...displayTables.map((t) => t.id), ...displayElements.map((el) => el.id)];
+    if (!ids.length) return;
+    const current = selectedId ? ids.indexOf(selectedId) : -1;
+    selectedIds = [ids[(current + step + ids.length) % ids.length]];
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     // A dialog or drawer owns the keyboard while open: deleting elements behind
     // it would hit something the user cannot see.
-    if (mode !== 'edit' || isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
+    if (mode !== 'edit' || saving || isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
@@ -769,6 +814,11 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     if (e.key === 'Escape') {
       if (dragStart) cancelDrag();
       else selectedIds = [];
+      return;
+    }
+    if (e.key === '[' || e.key === ']') {
+      e.preventDefault();
+      cycleSelection(e.key === '[' ? -1 : 1);
       return;
     }
     if (!selectedId) return;
@@ -791,6 +841,18 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   }
 
   async function handleSave() {
+    if (saving) return;
+    // An uncommitted live edit (oninput, no onchange) must be in history first.
+    commit();
+    saving = true;
+    try {
+      await saveNow();
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function saveNow() {
     let elements = editElements;
     let width = editHallWidth;
     let height = editHallHeight;
@@ -798,7 +860,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     if (baseline) {
       try {
         const remote = await getLayout(get(weddingId));
-        elements = rebaseElements(editElements, baseline.elements, remote.elements);
+        elements = rebaseElements(editElements, baseline.elements, remote.elements, sentElements);
         tables = rebaseTables(tables, baseline.tables, remote.tables);
         // Hall size the editor left alone keeps another device's resize.
         if (width === baseline.hallWidth) width = remote.hallWidth;
@@ -816,6 +878,9 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     const knownElementIds = baseline
       ? baseline.elements.map((e) => e.id).filter((id) => !id.startsWith('new-'))
       : undefined;
+    // Recorded from the editor, before the call: a thrown or unanswered save may still have
+    // committed, and an element adopted on this save is recorded under its new-* id.
+    sentElements = recordSentElements(sentElements, editElements);
     await onSaveLayout?.(tables, elements, width, height, knownElementIds);
   }
 
@@ -845,6 +910,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     canUndo={canUndo}
     canRedo={canRedo}
     dirty={dirty}
+    saving={saving}
     onUndo={undo}
     onRedo={redo}
     onSave={handleSave}
@@ -855,8 +921,8 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
     onAlign={alignSelection}
     onAddElement={handleAddElement}
     onUpdateSelected={handleUpdateSelected}
-    onWidthChange={(w) => { editHallWidth = w; commit(); }}
-    onHeightChange={(h) => { editHallHeight = h; commit(); }}
+    onWidthChange={(w) => { if (saving) return; editHallWidth = w; commit(); }}
+    onHeightChange={(h) => { if (saving) return; editHallHeight = h; commit(); }}
     onSnapToggle={() => snapEnabled = !snapEnabled}
     onReorder={handleReorder}
   />
@@ -864,13 +930,20 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
 
 <svelte:window onkeydown={handleKeydown}></svelte:window>
 
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -- a canvas app: the map itself takes focus for [ / ] selection -->
 <div
   bind:this={containerEl}
   class="relative flex-1 z-10 overflow-hidden select-none {dark ? 'bg-gray-950' : ''}"
   style="touch-action: none;"
   role="application"
   aria-label="Banquet hall seating map"
+  tabindex="0"
 >
+  <span class="sr-only" role="status">
+    {selectedItem
+      ? `Selected ${selectedItem.kind === 'table' ? selectedItem.name : selectedItem.type}`
+      : 'Nothing selected'}
+  </span>
   <!-- Zoom controls -->
   <div class="absolute top-3 right-3 sm:top-4 sm:right-4 z-40 flex flex-col gap-1.5" style="position: absolute !important;">
     <button onclick={() => zoomAt(zoom + 0.15, stageW / 2, stageH / 2)} class="w-8 h-8 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Zoom in">
@@ -954,7 +1027,7 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
               hallWidth={displayHallWidth}
               hallHeight={displayHallHeight}
               dark={dark}
-              mode={mode}
+              mode={saving ? 'view' : mode}
               isSelected={mode === 'edit' && selectedIds.includes(el.id)}
             onrefready={(node: any) => { nodeRefs[el.id] = node; }}
               ondragstart={(e: any) => handleDragStart(el.id, e)}
@@ -973,23 +1046,23 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
               dark={dark}
               hallWidth={displayHallWidth}
               hallHeight={displayHallHeight}
-              mode={mode}
+              mode={saving ? 'view' : mode}
               onrefready={(node: any) => {
                 nodeRefs[t.id] = node;
               }}
               onTableClick={mode === 'edit'
                 ? (e: any) => selectItem(t.id, e)
                 : () => onTableClick?.(t.id)}
-              onSeatClick={mode === 'edit'
+              onSeatClick={mode === 'edit' || !onSeatClick
                 ? undefined
-                : (seatNum, guest) => onSeatClick?.(t.id, seatNum, guest)}
+                : (seatNum, guest) => onSeatClick(t.id, seatNum, guest)}
               ondragstart={(e: any) => handleDragStart(t.id, e)}
               ondragmove={handleDragMove}
               ondragend={(e: any) => handleDragEnd(t.id, e)}
               ontransformend={(e: any) => handleTransformEnd(t.id, e)}
             />
           {/each}
-          {#if KTransformer && mode === 'edit'}
+          {#if KTransformer && mode === 'edit' && !saving}
             <KTransformer
               bind:this={transformerEl}
               rotateEnabled={true}
