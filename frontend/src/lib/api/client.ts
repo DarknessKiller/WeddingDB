@@ -75,7 +75,7 @@ async function doRefresh(): Promise<boolean> {
 		if (data.forcePasswordChange) {
 			// The change-password page is where the forced user must be: let its request resend.
 			if (typeof window !== 'undefined' && window.location.pathname === '/change-password') return true;
-			// goto, not location.href: a reload would wipe the in-memory tokens.
+			// goto, not location.href: keep the SvelteKit router in charge of the redirect.
 			void goto('/change-password?forced=1');
 			return false;
 		}
