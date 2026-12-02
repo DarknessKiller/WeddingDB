@@ -5,7 +5,7 @@
   import { weddingTitle } from '#lib/stores/weddingTitle.ts';
   import { selectedGuest, isDrawerOpen, drawerStartEditing, drawerCreateMode, addToast, showSeatNumbers, weddingTables } from '#lib/stores/index.ts';
   import { weddingId } from '#lib/stores/weddingId.ts';
-  import { guestList, guestMap, guestLoadState, refreshGuests } from '#lib/stores/guestEvents.ts';
+  import { guestList, guestMap, guestLoadState, keepQueuedRows, refreshGuests } from '#lib/stores/guestEvents.ts';
   import { goto } from '$app/navigation';
   import { deleteGuest as apiDeleteGuest, queueDeleteGuests, updateGuest, assignSeat, unassignSeat, bulkImportGuests, fetchAllGuests, genId } from '#lib/api/guests.ts';
   import { syncQueue, getQueue, QUEUE_CAP, nextByteChunk } from '#lib/offline/queue.ts';
@@ -584,7 +584,7 @@ import Users from 'lucide-svelte/icons/users';
             return;
           }
         }
-        await refreshGuests(async () => (await fetchAllGuests(forWid)).map(toGuest), forWid);
+        await refreshGuests(async () => keepQueuedRows((await fetchAllGuests(forWid)).map(toGuest), getQueue(forWid)), forWid);
       } catch {
         addToast('Imported guests; the list refreshes after queued edits sync', 'error');
       }

@@ -3,8 +3,8 @@
   import { goto } from '$app/navigation';
   import { cn } from '#lib/utils/index.ts';
   import { addToast, isDrawerOpen } from '#lib/stores/index.ts';
-  import { guestList, tablesRevision } from '#lib/stores/guestEvents.ts';
-  import { groupGuestsByTable } from '#lib/utils/seat.ts';
+  import { guestList, guestLoadState, tablesRevision } from '#lib/stores/guestEvents.ts';
+  import { groupGuestsByTable, highestOccupiedSeat } from '#lib/utils/seat.ts';
   import TableDrawer from '#lib/components/ui/TableDrawer.svelte';
   import ConfirmDialog from '#lib/components/ui/ConfirmDialog.svelte';
   import Star from 'lucide-svelte/icons/star';
@@ -166,13 +166,22 @@ import Map from 'lucide-svelte/icons/map';
     for (const g of $guestList) if (g.tableId) map[g.tableId] = (map[g.tableId] ?? 0) + g.pax;
     return map;
   });
-  let guestListSeeded = $derived($guestList.length > 0);
+  let liveHighestSeat = $derived.by(() => {
+    const map: Record<string, number> = {};
+    for (const [tableId, guests] of Object.entries(groupGuestsByTable($guestList))) {
+      map[tableId] = highestOccupiedSeat(guests);
+    }
+    return map;
+  });
+  // Ready, even if empty, means the store is authoritative: a stale snapshot
+  // must not leak a deleted guest or an outdated seat into the floor.
+  let guestListSeeded = $derived($guestLoadState === 'ready');
 
   function getOcc(tableId: string): { occupied: number; percentage: number; highestSeat: number } {
     const occ = occupancy[tableId];
-    const highestSeat = occ?.highestSeat ?? 0;
     const capacity = occ?.capacity ?? 0;
-    // A cold or failed guest seed leaves the store empty: trust the snapshot.
+    // A cold or failed guest seed leaves the store not ready: trust the snapshot.
+    const highestSeat = guestListSeeded ? (liveHighestSeat[tableId] ?? 0) : (occ?.highestSeat ?? 0);
     const occupied = guestListSeeded ? (livePax[tableId] ?? 0) : (occ?.occupied ?? 0);
     return { occupied, percentage: capacity > 0 ? Math.round((occupied / capacity) * 100) : 0, highestSeat };
   }
