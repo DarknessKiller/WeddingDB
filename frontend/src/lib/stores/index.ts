@@ -30,17 +30,43 @@ export function addToast(message: string, type: Toast['type'] = 'info') {
 // Sidebar state
 export const sidebarCollapsed = writable(false);
 
-// Auth tokens stay in memory only; backend has no cookie-backed session.
-if (typeof window !== 'undefined') {
+// Tokens live in sessionStorage: a reload keeps the session, closing the tab ends it.
+// localStorage would keep a refresh token at rest long after the browser is closed;
+// the backend has no cookie-backed session to resume one.
+const AUTH_KEY = 'weddingdb_session';
+
+type StoredAuth = { accessToken: string; refreshToken: string; role: string; name: string };
+
+function readStoredAuth(): StoredAuth | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    return JSON.parse(sessionStorage.getItem(AUTH_KEY) ?? 'null');
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAuth(auth: StoredAuth | null) {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    if (auth) sessionStorage.setItem(AUTH_KEY, JSON.stringify(auth));
+    else sessionStorage.removeItem(AUTH_KEY);
+  } catch {}
+}
+
+// Older builds persisted tokens in localStorage; drop them so the durable store holds none.
+if (typeof localStorage !== 'undefined') {
   try {
     localStorage.removeItem('weddingdb_access_token');
     localStorage.removeItem('weddingdb_refresh_token');
   } catch {}
 }
-let _accessToken: string | null = null;
-let _refreshToken: string | null = null;
-let _role: string | null = null;
-let _name: string | null = null;
+
+const stored = readStoredAuth();
+let _accessToken: string | null = stored?.accessToken ?? null;
+let _refreshToken: string | null = stored?.refreshToken ?? null;
+let _role: string | null = stored?.role ?? null;
+let _name: string | null = stored?.name ?? null;
 
 export function getAuth() {
   return { accessToken: _accessToken, refreshToken: _refreshToken, role: _role, name: _name };
@@ -51,6 +77,7 @@ export function setAuth(access: string, refresh: string, r: string, n: string) {
   _refreshToken = refresh;
   _role = r;
   _name = n;
+  writeStoredAuth({ accessToken: access, refreshToken: refresh, role: r, name: n });
 }
 
 export function clearAuth() {
@@ -58,10 +85,7 @@ export function clearAuth() {
   _refreshToken = null;
   _role = null;
   _name = null;
-  if (typeof window !== 'undefined') {
-    localStorage.removeItem('weddingdb_access_token');
-    localStorage.removeItem('weddingdb_refresh_token');
-  }
+  writeStoredAuth(null);
 }
 
 // Show seat numbers setting. Shared so every page reacts without a reload, and

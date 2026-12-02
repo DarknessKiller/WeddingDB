@@ -10,40 +10,64 @@ function memoryStorage() {
 	};
 }
 
-let storage: ReturnType<typeof memoryStorage>;
-let listeners: Record<string, ((e: StorageEvent) => void)[]>;
+let session: ReturnType<typeof memoryStorage>;
 
 beforeEach(() => {
 	vi.resetModules();
-	storage = memoryStorage();
-	storage.setItem('weddingdb_access_token', 'old-access');
-	storage.setItem('weddingdb_refresh_token', 'refresh-1');
-	Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
-	listeners = {};
-	Object.defineProperty(globalThis, 'window', {
-		value: {
-			addEventListener: (type: string, handler: (e: StorageEvent) => void) => {
-				(listeners[type] ??= []).push(handler);
-			}
-		},
-		configurable: true
-	});
+	session = memoryStorage();
+	vi.stubGlobal('sessionStorage', session);
 });
 
 afterEach(() => {
-	delete (globalThis as any).window;
-	delete (globalThis as any).localStorage;
+	vi.unstubAllGlobals();
 });
 
+// A page reload is a fresh module with an empty JS heap; the tab's sessionStorage is
+// all that is left. Without rehydration from it, every refresh logs staff out.
 describe('auth storage', () => {
-	it('does not load persisted tokens or write tokens to localStorage', async () => {
+	it('rehydrates a session after a reload', async () => {
+		const first = await import('#lib/stores/index.ts');
+		first.setAuth('access-1', 'refresh-1', 'admin', 'A');
+
+		vi.resetModules();
+		const reloaded = await import('#lib/stores/index.ts');
+		expect(reloaded.getAuth()).toMatchObject({
+			accessToken: 'access-1',
+			refreshToken: 'refresh-1',
+			role: 'admin',
+			name: 'A'
+		});
+	});
+
+	it('clears the stored session on logout', async () => {
+		const { setAuth, clearAuth, getAuth } = await import('#lib/stores/index.ts');
+		setAuth('access-1', 'refresh-1', 'admin', 'A');
+		clearAuth();
+		expect(getAuth()).toMatchObject({ accessToken: null, refreshToken: null, role: null, name: null });
+
+		vi.resetModules();
+		const reloaded = await import('#lib/stores/index.ts');
+		expect(reloaded.getAuth().refreshToken).toBeNull();
+	});
+
+	it('drops tokens older builds left in localStorage', async () => {
+		const local = memoryStorage();
+		local.setItem('weddingdb_access_token', 'old-access');
+		local.setItem('weddingdb_refresh_token', 'old-refresh');
+		vi.stubGlobal('localStorage', local);
+
 		const { getAuth, setAuth } = await import('#lib/stores/index.ts');
+		expect(getAuth().accessToken).toBeNull();
+		expect(local.getItem('weddingdb_access_token')).toBeNull();
+		expect(local.getItem('weddingdb_refresh_token')).toBeNull();
+
+		setAuth('access-1', 'refresh-1', 'admin', 'A');
+		expect(local.getItem('weddingdb_access_token')).toBeNull();
+	});
+
+	it('ignores a corrupt stored session', async () => {
+		session.setItem('weddingdb_session', '{not json');
+		const { getAuth } = await import('#lib/stores/index.ts');
 		expect(getAuth()).toMatchObject({ accessToken: null, refreshToken: null });
-
-		setAuth('new-access', 'refresh-2', 'admin', 'A');
-
-		expect(getAuth()).toMatchObject({ accessToken: 'new-access', refreshToken: 'refresh-2' });
-		expect(storage.getItem('weddingdb_access_token')).toBeNull();
-		expect(storage.getItem('weddingdb_refresh_token')).toBeNull();
 	});
 });

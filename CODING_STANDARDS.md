@@ -548,8 +548,15 @@ Files: `backend/internal/services/auth_service.go`, `backend/internal/middleware
 - The frontend has one refresh path: `refreshIfNeeded` in
   `frontend/src/lib/api/client.ts`. Only a 401 from refresh clears auth; a 503
   keeps the session. SSE reconnects call it before retrying.
-- Tokens live in memory. Never navigate with `window.location.href` while signed
-  in; use `goto`.
+- Tokens live in `sessionStorage` under `weddingdb_session` and are rehydrated when
+  `frontend/src/lib/stores/index.ts` loads, so a page reload keeps the session and
+  closing the tab ends it. Never `localStorage`: a refresh token there outlives the
+  browser. Logout and a rejected refresh (`clearAuth`) remove the key. Test:
+  `frontend/src/lib/stores/auth.test.ts`.
+- Because the session survives a reload, a page refresh is a supported navigation;
+  still prefer `goto`. A duplicated tab copies the stored refresh token, so both
+  tabs share one rotation chain; the 60-second `refreshGraceWindow` successor is
+  what keeps the second tab signed in.
 - Logout is best-effort for the blacklist. A Redis error does not block logout. The
   access token lives until its expiry, at most 15 minutes.
 - Revoke returns 500 on a Redis error. The admin retries.
