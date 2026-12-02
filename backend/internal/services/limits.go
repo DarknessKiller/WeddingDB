@@ -1,7 +1,6 @@
 package services
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -73,10 +72,6 @@ func checkLen(field, value string, max int) error {
 func validText(s string) bool {
 	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
-
-// errTextInvalid is what every text validator returns for such a value; the
-// handlers map it to a 400.
-var errTextInvalid = errors.New("text must be valid UTF-8 without NUL bytes")
 
 // ValidateGuestText enforces the caps for every guest write path: online
 // create/update, bulk import and offline sync. Angbao is checked here as well

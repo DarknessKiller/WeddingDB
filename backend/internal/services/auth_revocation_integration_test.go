@@ -101,7 +101,7 @@ func newIntegrationAuthService(t *testing.T, secret string) (*AuthService, *mini
 	tokenRepo := repository.NewTokenRepo(db)
 	adminRepo := repository.NewAdminRepo(db)
 	weddingRepo := repository.NewWeddingRepo(db)
-	svc := &AuthService{secret: []byte(secret), redisClient: rdb, tokenRepo: tokenRepo, adminRepo: adminRepo, weddingRepo: weddingRepo}
+	svc := NewAuthService(adminRepo, weddingRepo, tokenRepo, secret, rdb)
 	return svc, mr, db
 }
 
@@ -653,9 +653,9 @@ func TestLogin_RevokeDuringPasswordCheckLeavesTokensStale(t *testing.T) {
 	adminID := uuid.New()
 	seedAdmin(t, db, adminID, "user")
 
-	orig := compareHash
-	t.Cleanup(func() { compareHash = orig })
-	compareHash = func([]byte, []byte) error {
+	orig := svc.compareHash
+	t.Cleanup(func() { svc.compareHash = orig })
+	svc.compareHash = func([]byte, []byte) error {
 		if err := svc.RevokeUserTokens(context.Background(), adminID); err != nil {
 			t.Fatalf("revoke: %v", err)
 		}

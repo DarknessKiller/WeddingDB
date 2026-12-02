@@ -61,14 +61,12 @@ const (
 	lockRetryDelay    = 25 * time.Millisecond
 )
 
-// statfs is syscall.Statfs behind a variable so tests can force a full disk
-// without filling one.
-var statfs = syscall.Statfs
-
-type UploadHandler struct{}
+type UploadHandler struct {
+	statfs func(string, *syscall.Statfs_t) error
+}
 
 func NewUploadHandler() *UploadHandler {
-	return &UploadHandler{}
+	return &UploadHandler{statfs: syscall.Statfs}
 }
 
 // closeLogged closes c and logs a failure the caller cannot act on.
@@ -197,7 +195,7 @@ func (h *UploadHandler) Upload(c fuego.ContextWithBody[any]) (any, error) {
 	// inodes; either truncates the write. Statfs failure is not fatal: best
 	// effort only.
 	var st syscall.Statfs_t
-	if err := statfs(uploadDir, &st); err != nil {
+	if err := h.statfs(uploadDir, &st); err != nil {
 		slog.Warn("upload storage check failed", "err", err)
 	} else if st.Bavail*uint64(st.Bsize) < minUploadFreeBytes || (st.Files > 0 && st.Ffree == 0) {
 		return nil, fuego.HTTPError{Status: http.StatusInsufficientStorage, Title: "Upload storage is full"}

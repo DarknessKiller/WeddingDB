@@ -13,9 +13,9 @@ import (
 func TestLogin_UnknownEmailRunsBcrypt(t *testing.T) {
 	svc, _, _ := newIntegrationAuthService(t, "secret")
 	calls := 0
-	orig := compareHash
-	compareHash = func(h, p []byte) error { calls++; return orig(h, p) }
-	t.Cleanup(func() { compareHash = orig })
+	orig := svc.compareHash
+	svc.compareHash = func(h, p []byte) error { calls++; return orig(h, p) }
+	t.Cleanup(func() { svc.compareHash = orig })
 
 	if _, err := svc.Login(context.Background(), "nobody@example.test", "whatever"); err == nil {
 		t.Fatal("expected invalid credentials")
@@ -36,9 +36,9 @@ func TestLogin_InvalidTextEmailIsInvalidCredentials(t *testing.T) {
 	testutil.NoErr(t, sqlDB.Close())
 
 	calls := 0
-	orig := compareHash
-	compareHash = func(h, p []byte) error { calls++; return orig(h, p) }
-	t.Cleanup(func() { compareHash = orig })
+	orig := svc.compareHash
+	svc.compareHash = func(h, p []byte) error { calls++; return orig(h, p) }
+	t.Cleanup(func() { svc.compareHash = orig })
 
 	for _, email := range []string{"a\x00b@example.test", "bad\xff@example.test"} {
 		if _, err := svc.Login(context.Background(), email, "whatever"); !errors.Is(err, ErrInvalidCredentials) {

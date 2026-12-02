@@ -159,7 +159,7 @@ func (h *AuthHandler) SelectWedding(c fuego.ContextWithBody[SelectWeddingRequest
 	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
 		return SelectWeddingResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
-	weddingID, err := middleware.DecodeWIDString(body.WeddingID)
+	weddingID, err := utils.DecodeUUID(body.WeddingID)
 	if err != nil {
 		return SelectWeddingResponse{}, fuego.BadRequestError{Title: "Invalid wedding ID"}
 	}

@@ -881,13 +881,6 @@ func (s *GuestService) storedWriteCap(ctx context.Context, weddingID, gid uuid.U
 	return latest(now, newestWriteTime(stored).Truncate(time.Millisecond).Add(time.Millisecond)), nil
 }
 
-// errSyncCreateNameRequired fails a malformed create inside the transaction,
-// after the existence check, so a retried create for a stored guest still merges.
-var errSyncCreateNameRequired = errors.New("name is required")
-
-// errSyncCreateDeleted marks a create of an id this wedding tombstoned.
-var errSyncCreateDeleted = errors.New("guest was deleted")
-
 func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUID, m SyncMutation) SyncResult {
 	gid, err := utils.DecodeUUID(m.GuestID)
 	if err != nil {

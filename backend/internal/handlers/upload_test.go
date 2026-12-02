@@ -34,6 +34,11 @@ func runUpload(t *testing.T, filename string, content []byte) *httptest.Response
 
 func postUpload(t *testing.T, s *fuego.Server, filename string, content []byte) *httptest.ResponseRecorder {
 	t.Helper()
+	return postUploadWith(t, s, NewUploadHandler(), filename, content)
+}
+
+func postUploadWith(t *testing.T, s *fuego.Server, h *UploadHandler, filename string, content []byte) *httptest.ResponseRecorder {
+	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	fw, err := mw.CreateFormFile("file", filename)
@@ -52,7 +57,7 @@ func postUpload(t *testing.T, s *fuego.Server, filename string, content []byte) 
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rec := httptest.NewRecorder()
 
-	handler := fuego.HTTPHandler[any, any, any](s, NewUploadHandler().Upload, fuego.BaseRoute{Path: "/upload", Method: http.MethodPost})
+	handler := fuego.HTTPHandler[any, any, any](s, h.Upload, fuego.BaseRoute{Path: "/upload", Method: http.MethodPost})
 	handler(rec, req)
 	return rec
 }
@@ -161,16 +166,16 @@ func TestUpload_RejectsUnknownExtension(t *testing.T) {
 	}
 }
 
-// fakeStatfs makes every free-space and inode check answer with st, so the
-// guards can be exercised without a full filesystem.
-func fakeStatfs(t *testing.T, st syscall.Statfs_t) {
+// fakeStatfs returns a handler whose free-space and inode checks answer with
+// st, so the guards can be exercised without a full filesystem.
+func fakeStatfs(t *testing.T, st syscall.Statfs_t) *UploadHandler {
 	t.Helper()
-	orig := statfs
-	statfs = func(_ string, got *syscall.Statfs_t) error {
+	h := NewUploadHandler()
+	h.statfs = func(_ string, got *syscall.Statfs_t) error {
 		*got = st
 		return nil
 	}
-	t.Cleanup(func() { statfs = orig })
+	return h
 }
 
 // storedFileCount counts uploads excluding the dot-prefixed index and lock files.
@@ -194,8 +199,7 @@ func storedFileCount(t *testing.T) int {
 // truncated halfway.
 func TestUpload_FullDiskRejected507(t *testing.T) {
 	t.Chdir(t.TempDir())
-	fakeStatfs(t, syscall.Statfs_t{Bavail: 0, Bsize: 1, Files: 100, Ffree: 1})
-	rec := postUpload(t, fuego.NewServer(fuego.WithAddr(":0")), "a.jpg", []byte{0xff, 0xd8, 0xff, 0x00, 0x05})
+	rec := postUploadWith(t, fuego.NewServer(fuego.WithAddr(":0")), fakeStatfs(t, syscall.Statfs_t{Bavail: 0, Bsize: 1, Files: 100, Ffree: 1}), "a.jpg", []byte{0xff, 0xd8, 0xff, 0x00, 0x05})
 	if rec.Code != http.StatusInsufficientStorage {
 		t.Fatalf("status = %d, want 507, body = %s", rec.Code, rec.Body.String())
 	}
@@ -211,8 +215,7 @@ func TestUpload_FullDiskRejected507(t *testing.T) {
 // same 507.
 func TestUpload_NoFreeInodesRejected507(t *testing.T) {
 	t.Chdir(t.TempDir())
-	fakeStatfs(t, syscall.Statfs_t{Bavail: 1 << 30, Bsize: 1 << 20, Files: 100, Ffree: 0})
-	rec := postUpload(t, fuego.NewServer(fuego.WithAddr(":0")), "a.jpg", []byte{0xff, 0xd8, 0xff, 0x00, 0x06})
+	rec := postUploadWith(t, fuego.NewServer(fuego.WithAddr(":0")), fakeStatfs(t, syscall.Statfs_t{Bavail: 1 << 30, Bsize: 1 << 20, Files: 100, Ffree: 0}), "a.jpg", []byte{0xff, 0xd8, 0xff, 0x00, 0x06})
 	if rec.Code != http.StatusInsufficientStorage {
 		t.Fatalf("status = %d, want 507, body = %s", rec.Code, rec.Body.String())
 	}

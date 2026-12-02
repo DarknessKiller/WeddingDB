@@ -38,6 +38,7 @@ type AuthService struct {
 	tokenRepo   *repository.TokenRepo
 	secret      []byte
 	redisClient *redis.Client
+	compareHash func([]byte, []byte) error
 }
 
 func NewAuthService(
@@ -53,6 +54,7 @@ func NewAuthService(
 		tokenRepo:   tokenRepo,
 		secret:      []byte(secret),
 		redisClient: redisClient,
+		compareHash: bcrypt.CompareHashAndPassword,
 	}
 }
 
@@ -65,9 +67,6 @@ type LoginResult struct {
 	Weddings            []models.WeddingEvent
 	ForcePasswordChange bool
 }
-
-// compareHash is bcrypt.CompareHashAndPassword; tests swap it to count calls.
-var compareHash = bcrypt.CompareHashAndPassword
 
 // dummyHash lets unknown-email logins spend the same bcrypt time as real ones.
 // It only removes the login timing signal: register still answers 409 for a
@@ -85,12 +84,12 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*Login
 	// would be reported as an outage. No account holds such an address, so it is
 	// a wrong credential; the dummy compare keeps the timing flat.
 	if !validText(email) {
-		compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
+		s.compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
 		return nil, ErrInvalidCredentials
 	}
 	admin, err := s.adminRepo.FindByEmail(ctx, email)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
+		s.compareHash(dummyHash(), []byte(password)) //nolint:errcheck // timing equalizer only; result is always a mismatch
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
@@ -105,7 +104,7 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*Login
 	if admin, err = s.adminRepo.FindByID(ctx, admin.ID); err != nil {
 		return nil, fmt.Errorf("reload admin for login: %w", err)
 	}
-	if err := compareHash([]byte(admin.Password), []byte(password)); err != nil {
+	if err := s.compareHash([]byte(admin.Password), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
 	}
 	accessToken, err := s.signAccessToken(admin, nil, tv)
@@ -396,7 +395,7 @@ func (s *AuthService) CheckLoginIPRate(ctx context.Context, ip string) error {
 		return nil
 	}
 	if n >= 10 {
-		return errors.New("too many attempts, please try again later")
+		return errTooManyAttempts
 	}
 	return nil
 }
@@ -457,7 +456,7 @@ func (s *AuthService) reserveAttempt(ctx context.Context, key string, limit int6
 		return nil
 	}
 	if n > limit {
-		return errors.New("too many attempts, please try again later")
+		return errTooManyAttempts
 	}
 	return nil
 }
