@@ -285,7 +285,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   <svelte:head> <title>{$weddingTitle ? `${$weddingTitle} – Reservation` : 'Reservation – WeddingDB'}</title></svelte:head>
 
 
-<div class="flex flex-col sm:flex-row h-full">
+<div class="flex flex-col sm:flex-row flex-1 min-h-0 min-w-0">
   {#if errored}
     <div class="p-4 border-b border-black/[0.06]">
       <p class="text-sm text-gray-600 mb-2">Could not load the hall map.</p>
@@ -296,7 +296,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
     </div>
   {/if}
   <!-- Left: Hall Map (hidden on mobile, shown on desktop) -->
-  <div class="hidden sm:flex flex-1 flex-col relative">
+  <div class="hidden sm:flex flex-1 min-w-0 min-h-0 flex-col relative">
     {#if apiTables.length > 0}
       <HallMap
         tables={apiTables}
@@ -312,7 +312,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   </div>
 
   <!-- Right: Form -->
-  <div class="flex-1 sm:w-full sm:max-w-lg bg-white/90 backdrop-blur-xl sm:border-l border-black/[0.06] overflow-y-auto">
+  <div class="flex-1 min-w-0 min-h-0 sm:w-full sm:max-w-lg bg-white/90 backdrop-blur-xl sm:border-l border-black/[0.06] overflow-y-auto">
     <div class="p-6">
       <div class="mb-6">
         <h1 class="text-xl font-bold text-gray-900">New Reservation</h1>

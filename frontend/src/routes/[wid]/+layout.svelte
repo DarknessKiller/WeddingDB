@@ -357,7 +357,17 @@
 
   .main-content {
     flex: 1;
+    /* A column, so a page can fill the height with flex instead of height:100%,
+       which needs a definite parent height and collapses to auto elsewhere. */
+    display: flex;
+    flex-direction: column;
+    /* Without this the column cannot shrink below its content and the page
+       overflows the viewport instead of scrolling. */
+    min-height: 0;
     overflow-y: auto;
+    /* A page that is a little too wide must not turn the whole app into a
+       sideways-dragging surface; inner scrollers keep their own overflow-x. */
+    overflow-x: hidden;
     /* ponytail: no bg, inherit gradient from body */
     padding-top: 3.5rem;
     padding-bottom: env(safe-area-inset-bottom);

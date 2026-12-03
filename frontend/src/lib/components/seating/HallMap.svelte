@@ -269,6 +269,10 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   const displayElements = $derived(mode === 'edit' ? editElements : elements);
   const displayHallWidth = $derived(mode === 'edit' ? editHallWidth : hallWidth);
   const displayHallHeight = $derived(mode === 'edit' ? editHallHeight : hallHeight);
+  // View mode: the selection belongs to the page and comes back as this prop.
+  const selectedTable = $derived(
+    mode === 'edit' || !selectedTableId ? null : displayTables.find((t) => t.id === selectedTableId) ?? null
+  );
 
   let viewScale = $derived(Math.min(containerW / displayHallWidth, containerH / displayHallHeight));
   const isTableSelected = $derived(mode === 'edit' && selectedId !== null && editTables.some((t) => t.id === selectedId));
@@ -787,6 +791,19 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
       el.tagName === 'SELECT' || el.isContentEditable;
   }
 
+  // View mode has no local selection: the page owns it, so a table picked with
+  // the keyboard is reported the same way a pointer click is.
+  let tableCursor = $state(-1);
+
+  function cycleTable(step: number) {
+    const ids = displayTables.map((t) => t.id);
+    if (!ids.length) return;
+    // Continue from the table the page has selected, so the walk is not a reset.
+    const from = selectedTableId ? ids.indexOf(selectedTableId) : tableCursor;
+    tableCursor = (from + step + ids.length) % ids.length;
+    onTableClick?.(ids[tableCursor]);
+  }
+
   // Keyboard selection: [ and ] walk the hall's tables and elements, so the map
   // is usable without a pointer.
   function cycleSelection(step: number) {
@@ -799,7 +816,13 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   function handleKeydown(e: KeyboardEvent) {
     // A dialog or drawer owns the keyboard while open: deleting elements behind
     // it would hit something the user cannot see.
-    if (mode !== 'edit' || saving || isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
+    if (saving || isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
+    if (mode !== 'edit') {
+      if ((e.key !== '[' && e.key !== ']') || !onTableClick) return;
+      e.preventDefault();
+      cycleTable(e.key === '[' ? -1 : 1);
+      return;
+    }
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
@@ -937,12 +960,17 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   style="touch-action: none;"
   role="application"
   aria-label="Banquet hall seating map"
+  aria-keyshortcuts="[ ]"
   tabindex="0"
 >
   <span class="sr-only" role="status">
-    {selectedItem
-      ? `Selected ${selectedItem.kind === 'table' ? selectedItem.name : selectedItem.type}`
-      : 'Nothing selected'}
+    {#if selectedItem}
+      Selected {selectedItem.kind === 'table' ? selectedItem.name : selectedItem.type}
+    {:else if selectedTable}
+      Selected {selectedTable.name || 'table'}
+    {:else}
+      Nothing selected
+    {/if}
   </span>
   <!-- Zoom controls -->
   <div class="absolute top-3 right-3 sm:top-4 sm:right-4 z-40 flex flex-col gap-1.5" style="position: absolute !important;">
