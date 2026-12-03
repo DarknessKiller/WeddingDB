@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { capacityFloor, clampTableCapacity, groupGuestsByTable, highestOccupiedSeat } from './seat.ts';
+import { capacityFloor, clampTableCapacity, groupGuestsByTable, highestOccupiedSeat, unseatedGuests } from './seat.ts';
 
 describe('highestOccupiedSeat', () => {
 	it('is the highest seat end, not the summed pax', () => {
@@ -51,5 +51,21 @@ describe('capacityFloor', () => {
 	});
 	it('uses the highest seat when it exceeds the headcount', () => {
 		expect(capacityFloor([{ seatNumber: 8, pax: 2 }])).toBe(9);
+	});
+});
+
+describe('unseatedGuests', () => {
+	it('keeps the guests a seat grid cannot place', () => {
+		const guests = [
+			{ id: 'a', seatNumber: 1 },
+			{ id: 'b', seatNumber: null },
+			{ id: 'c', seatNumber: null }
+		];
+		expect(unseatedGuests(guests).map((g) => g.id)).toEqual(['b', 'c']);
+	});
+
+	it('is empty when every guest has a seat', () => {
+		expect(unseatedGuests([{ seatNumber: 4 }])).toEqual([]);
+		expect(unseatedGuests([])).toEqual([]);
 	});
 });

@@ -33,6 +33,11 @@ export function clampTableCapacity(value: number, floor: number): number {
   return Math.min(LIMITS.tableCapacity, Math.max(floor, Number.isFinite(v) ? v : floor));
 }
 
+/** Guests on a table with no seat number: the seat grid cannot show them. */
+export function unseatedGuests<T extends { seatNumber: number | null }>(guests: readonly T[]): T[] {
+	return guests.filter((g) => g.seatNumber === null);
+}
+
 /** Group guests by table id, skipping unassigned ones (used by the map editors). */
 export function groupGuestsByTable<T extends { tableId: string | null }>(
   guests: readonly T[]

@@ -10,6 +10,7 @@
   import Badge from '#lib/components/ui/Badge.svelte';
   import { cn, getInitials } from '#lib/utils/index.ts';
   import { seatOccupant } from '#lib/utils/reservation.ts';
+  import { unseatedGuests } from '#lib/utils/seat.ts';
   import { tableName } from '#lib/utils/tableName.ts';
   import { page } from '$app/state';
   import Users from 'lucide-svelte/icons/users';
@@ -139,6 +140,8 @@ import Pencil from 'lucide-svelte/icons/pencil';
 
   let selectedTable = $derived(selectedTableId ? allTables.find(t => t.id === selectedTableId) ?? null : null);
   let selectedTableGuests = $derived(selectedTableId ? allGuests.filter(g => g.tableId === selectedTableId) : []);
+  // Assigned to this table but to no seat: the seat grid cannot show them.
+  let unseatedTableGuests = $derived(unseatedGuests(selectedTableGuests));
   let tableGuests = $derived.by(() => {
     const obj: Record<string, Guest[]> = {};
     for (const g of allGuests) {
@@ -247,14 +250,14 @@ import Pencil from 'lucide-svelte/icons/pencil';
 
 
 {#if loading}
-  <div class="flex h-full items-center justify-center">
+  <div class="flex flex-1 min-h-0 items-center justify-center">
     <div class="flex flex-col items-center gap-3 text-gray-500">
       <div class="w-8 h-8 border-2 border-red/30 border-t-red rounded-full animate-spin"></div>
       <span class="text-sm">Loading seating map...</span>
     </div>
   </div>
 {:else if errored}
-  <div class="flex h-full items-center justify-center">
+  <div class="flex flex-1 min-h-0 items-center justify-center">
     <div class="flex flex-col items-center gap-3 text-center">
       <div class="w-16 h-16 bg-red-50 rounded-full flex items-center justify-center">
         <AlertCircle class="w-8 h-8 text-red" />
@@ -267,7 +270,7 @@ import Pencil from 'lucide-svelte/icons/pencil';
     </div>
   </div>
 {:else if allTables.length === 0}
-  <div class="flex h-full items-center justify-center">
+  <div class="flex flex-1 min-h-0 items-center justify-center">
     <div class="flex flex-col items-center gap-3 text-center">
       <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center">
         <Users class="w-8 h-8 text-gray-500" />
@@ -281,10 +284,10 @@ import Pencil from 'lucide-svelte/icons/pencil';
   </div>
 {:else}
 
-<div class="relative flex h-full">
+<div class="relative flex flex-1 min-h-0 min-w-0">
   <h1 class="sr-only">Seating Map</h1>
   <!-- HallMap renders the edit toolbar and the stage as siblings, so it needs a column wrapper -->
-  <div class="flex-1 flex flex-col min-h-0">
+  <div class="flex-1 flex flex-col min-h-0 min-w-0">
   <HallMap
     selectedTableId={editMode ? null : selectedTableId}
     tableGuests={tableGuests}
@@ -400,6 +403,36 @@ import Pencil from 'lucide-svelte/icons/pencil';
             {/if}
           </button>
         {/each}
+
+        {#if unseatedTableGuests.length > 0}
+          <div class="text-xs font-semibold text-gray-500 uppercase tracking-wider mt-4 mb-2">No seat yet</div>
+          {#each unseatedTableGuests as guest (guest.id)}
+            <button
+              class="w-full flex items-center gap-3 p-2.5 rounded-xl hover:bg-gray-50 transition-colors text-left"
+              onclick={() => { $selectedGuest = guest; $isDrawerOpen = true; }}
+            >
+              <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0 border-2 border-dashed border-gray-300 text-gray-500">
+                –
+              </div>
+              <div class="flex-1 min-w-0">
+                <div class="flex items-center gap-1.5">
+                  {#if guest.isVip}
+                    <Star class="w-3 h-3 text-gold fill-gold flex-shrink-0" />
+                  {/if}
+                  <span class="font-semibold text-sm text-gray-900 truncate">{guest.name}</span>
+                </div>
+                <div class="flex items-center gap-1.5 text-xs text-gray-500">
+                  <span>{guest.pax} pax</span>
+                </div>
+              </div>
+              <Badge status={guest.rsvp} />
+            </button>
+          {/each}
+        {/if}
+
+        {#if selectedTableGuests.length === 0}
+          <p class="text-xs text-gray-500 text-center py-2">No guests at this table yet</p>
+        {/if}
       </div>
 
       <!-- Guest Search (when assigning) -->
@@ -525,6 +558,30 @@ import Pencil from 'lucide-svelte/icons/pencil';
             </button>
           {/each}
         </div>
+
+        {#if unseatedTableGuests.length > 0}
+          <div class="text-xs font-semibold text-gray-500 uppercase tracking-wider mt-3 mb-1">No seat yet</div>
+          <div class="space-y-2">
+            {#each unseatedTableGuests as guest (guest.id)}
+              <button
+                class="w-full flex items-center gap-2 p-2 min-h-11 rounded-lg bg-white border border-gray-100 text-left"
+                onclick={() => { $selectedGuest = guest; $isDrawerOpen = true; }}
+              >
+                <div class="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0 border-2 border-dashed border-gray-300 text-gray-500">
+                  –
+                </div>
+                <div class="flex-1 min-w-0">
+                  <div class="text-xs font-semibold text-gray-900 truncate">{guest.name}</div>
+                  <div class="text-xs text-gray-500">{guest.pax} pax</div>
+                </div>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if selectedTableGuests.length === 0}
+          <p class="text-xs text-gray-500 text-center py-2">No guests at this table yet</p>
+        {/if}
       </div>
       {:else}
         <!-- Assign guest to the tapped seat: same search and call as the desktop panel -->
