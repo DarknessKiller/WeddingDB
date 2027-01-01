@@ -6,22 +6,28 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       PORT: "8080"
-      DATABASE_URL: "postgresql://weddingdb:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/weddingdb?sslmode=disable"
-      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379"
+      # POSTGRES_PASSWORD/REDIS_PASSWORD are interpolated verbatim into these URLs;
+      # keep them URL-safe (hex, e.g. `openssl rand -hex 32`). Exporting
+      # DATABASE_URL or REDIS_URL overrides the compose defaults for external services.
+      DATABASE_URL: "${DATABASE_URL:-postgresql://weddingdb:${POSTGRES_PASSWORD}@postgres:5432/weddingdb?sslmode=disable}"
+      REDIS_URL: "${REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379}"
       JWT_SECRET: "${JWT_SECRET:?JWT_SECRET must be set, e.g. openssl rand -hex 32}"
       ADMIN_BOOTSTRAP_PASSWORD: "${ADMIN_BOOTSTRAP_PASSWORD:-}"
       STATIC_DIR: "./static"
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      CORS_ORIGIN: "${CORS_ORIGIN:-}"
       # The host reverse proxy reaches the published 127.0.0.1 port, so the app
       # sees the pinned network gateway as its peer. Trust only that hop and
       # loopback: a whole private range would also trust clients inside it
       # (phone hotspots hand out 172.20.10.x) and let them forge X-Forwarded-For.
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,172.30.255.1/32}"
-      # Opt-in tracing: uncomment + run `docker compose --profile tracing up` to enable.
-      # OTEL_ENABLED: true
-      # OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+      # Opt-in tracing: set OTEL_ENABLED=true and run `docker compose --profile tracing up`.
+      # Set OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces to reach the tracing service.
+      OTEL_ENABLED: "${OTEL_ENABLED:-}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
       # Span-event capture (bodies/SQL can contain PII; off by default).
-      # OTEL_LOG_BODY: all
-      # OTEL_LOG_SQL: all
+      OTEL_LOG_BODY: "${OTEL_LOG_BODY:-}"
+      OTEL_LOG_SQL: "${OTEL_LOG_SQL:-}"
       TZ: Asia/Kuala_Lumpur
     volumes:
       - uploads:/app/uploads
@@ -38,20 +44,33 @@ services:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "./server", "-health"]
       interval: 15s
       timeout: 5s
       retries: 3
+    # Covers the app's worst-case shutdown budget: Server.Shutdown 10s,
+    # SSEHub.Shutdown 5s, and tracing flush 5s.
+    stop_grace_period: 30s
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   # One-shot schema/data migration; the app no longer runs DDL at boot.
   migrate:
     image: ghcr.io/darknesskiller/weddingdb:latest
     command: ["./migrate"]
     environment:
-      DATABASE_URL: "postgresql://weddingdb:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/weddingdb?sslmode=disable"
+      DATABASE_URL: "${DATABASE_URL:-postgresql://weddingdb:${POSTGRES_PASSWORD}@postgres:5432/weddingdb?sslmode=disable}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -78,16 +97,61 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   redis:
     image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0
-    # Required auth; generate with openssl rand -hex 32.
-    command: ["--requirepass=${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"]
+    # Required auth; generate with openssl rand -hex 32 (URL-safe: it is embedded
+    # verbatim in the app's REDIS_URL). maxmemory stays safely above Dragonfly's
+    # minimum of 256 MiB per proactor thread; proactor_threads=1 pins that minimum.
+    command:
+      - "--requirepass=${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
+      - "--maxmemory=256mb"
+      - "--proactor_threads=1"
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
     ulimits:
       memlock: -1
+    # The image ships redis-cli (redis-tools); REDISCLI_AUTH keeps the password
+    # out of the process arguments.
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
     volumes:
       - redisdata:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 384M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # A fresh named volume mounts root-owned, but Jaeger runs as UID 10001 and
+  # needs /badger writable. This one-shot hands the volume to that UID first.
+  jaeger-init:
+    image: jaegertracing/all-in-one:1.57
+    profiles: ["tracing"]
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown -R 10001:10001 /badger"]
+    volumes:
+      - jgdata:/badger
+    restart: "no"
 
   jaeger:
     # Pinned: newer Jaeger UI broke the dark theme.
@@ -102,9 +166,22 @@ services:
     ports:
       - "127.0.0.1:16686:16686"
       - "127.0.0.1:4318:4318"
+    depends_on:
+      jaeger-init:
+        condition: service_completed_successfully
     restart: unless-stopped
     volumes:
       - jgdata:/badger
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 # Pinned so the default TRUSTED_PROXIES can name the gateway exactly.
 networks:

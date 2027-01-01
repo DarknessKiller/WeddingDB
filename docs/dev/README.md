@@ -47,7 +47,7 @@ New here? The [root README](../../README.md) explains what the product does.
 ### Deployment
 - Docker Compose (`docker-compose.yml`; the `redis` service runs DragonflyDB), distroless image, timezone set.
 - The Release workflow publishes images to GitHub Container Registry (`ghcr.io/darknesskiller/weddingdb`) on `v*` tags (multi-arch: amd64 + arm64). The compose file pulls `ghcr.io/darknesskiller/weddingdb:latest`, so nothing builds locally.
-- CI (`ci.yml`) runs on push and PR to `master`: backend `golangci-lint`, `go test -race`, `govulncheck`; frontend `npm audit`, `npm run check`, tests, and build.
+- CI (`ci.yml`) runs on push and PR to `master`: backend `golangci-lint`, `go test -race` (against the same Dragonfly image as production), `govulncheck`; frontend `npm audit`, `npm run check`, tests, and build; a no-push Docker image build; and shellcheck plus a backup/restore test of `backup-db.sh` against a disposable Postgres.
 
 ## Deployment (Docker Compose)
 
@@ -65,10 +65,10 @@ docker compose up -d
 ```
 
 - App: `http://localhost:8080` (serves the SPA + API)
-- Postgres: `localhost:5432` (user/pass/db all `weddingdb`, bound to loopback only)
+- Postgres: `localhost:5432` (user and database `weddingdb`; password is `POSTGRES_PASSWORD`, bound to loopback only)
 - Redis: internal to the compose network (no host port published)
 
-All four variables are required; Compose refuses to start without them. See [Configuration](#configuration).
+`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and `JWT_SECRET` are required; Compose refuses to start without them. `ADMIN_BOOTSTRAP_PASSWORD` is required on first boot: without it the app exits instead of seeding the admin account. See [Configuration](#configuration).
 
 ### Upload limits
 
@@ -100,23 +100,36 @@ The bootstrap only runs when the admin table is empty. After the first admin exi
 | Env var (on `app`) | Default | Notes |
 |---|---|---|
 | `PORT` | `8080` | App listen port |
-| `DATABASE_URL` | compose-provided | Points at the `postgres` service; override to use an external DB |
-| `REDIS_URL` | `redis://redis:6379` | Compose-provided; override for external Redis |
+| `DATABASE_URL` | compose-provided | Compose default points at the `postgres` service; export `DATABASE_URL` before `docker compose up` to use an external DB |
+| `REDIS_URL` | compose-provided | Compose default points at the `redis` service; export `REDIS_URL` before `docker compose up` to use external Redis |
+| `PUBLIC_URL` | app default | Passed through to the app if `PUBLIC_URL` is exported |
+| `CORS_ORIGIN` | app default | Passed through to the app if `CORS_ORIGIN` is exported |
 | `JWT_SECRET` | none | **Required**. Compose fails fast if unset; values shipped in `.env.example` are rejected at boot |
-| `POSTGRES_PASSWORD` | none | **Required**. Used by Postgres and the app connection URL |
-| `REDIS_PASSWORD` | none | **Required**. Dragonfly uses `--requirepass`; the app authenticates via `REDIS_URL`. No Redis host port is published |
+| `POSTGRES_PASSWORD` | none | **Required**. Used by Postgres and the app connection URL; must be URL-safe (use `openssl rand -hex 32`) |
+| `REDIS_PASSWORD` | none | **Required**. Dragonfly uses `--requirepass`; the app authenticates via `REDIS_URL`. Must be URL-safe. No Redis host port is published |
 | `ADMIN_BOOTSTRAP_PASSWORD` | none | First-boot admin password (required when the database is empty) |
 | `TZ` | `Asia/Kuala_Lumpur` | Report timestamps follow this |
 
 ### Building locally instead
 
-If you don't want the released image, build from source:
+The compose file references the published image and has no `build:` section, so
+`docker compose build app` alone cannot work. Create a `docker-compose.override.yml`
+in the repository root (Compose loads it automatically; do not commit it) to build
+the app and migrate services from source:
+
+```yaml
+services:
+  app:
+    build: .
+  migrate:
+    build: .
+```
+
+Then build and start the stack:
 
 ```sh
 docker compose build app
-# then either run that build:
 docker compose up -d
-# or swap the compose file to `build: .` and remove `image:`
 ```
 
 ### Data and persistence
@@ -132,26 +145,27 @@ Run from the repository root. The script discovers Postgres with `docker compose
 ./backup-db.sh
 ```
 
-Backups use private permissions and publish only after a nonempty, valid gzip dump completes. Override `BACKUP_DIR` or `DB_NAME` for backups if needed.
+Each run writes two files with the same timestamp: `weddingdb_<timestamp>.sql.gz` (the Postgres dump) and `uploads_<timestamp>.tar.gz` (the whole `weddingdb_uploads` volume, including `.hash-index`). The uploads volume is archived read-only, so the index stays consistent with the database snapshot. Backups use private permissions and publish only after a nonempty, valid gzip/tar completes. If the `weddingdb_uploads` volume does not exist the script fails before dumping rather than writing a database-only backup; set `UPLOADS_VOLUME` to name another volume, or `SKIP_UPLOADS=1` when uploads live elsewhere.
 
-Uploads live in a volume, not the database. Back them up separately:
-
-```sh
-mkdir -p backups
-(umask 077; docker run --rm -v weddingdb_uploads:/uploads:ro alpine:3.21 tar -C /uploads -czf - . > "backups/uploads_$(date +%Y%m%d_%H%M%S).tar.gz")
-```
+Retention defaults to `BACKUP_KEEP_DAYS=30`: `weddingdb_*.sql.gz` and `uploads_*.tar.gz` archives older than that are deleted after a successful run, and the files just written are never deleted in the same run. Set `BACKUP_KEEP_DAYS=0` to keep them indefinitely. Override `BACKUP_DIR` or `DB_NAME` if needed.
 
 Store backups off-host and rehearse restores before relying on them.
 
 ### Restoring
 
-Restore by hand with the app stopped. Load into a fresh database first; only swap it in after the dump applies cleanly and the row counts look right.
+Restore by hand with the app stopped. Load into a fresh database first; only swap it in after the dump applies cleanly and the row counts look right. Restore the database and uploads from the same `<timestamp>` so `.hash-index` stays consistent with the restored rows.
 
 ```sh
 docker compose stop app
 docker compose exec postgres createdb -U weddingdb weddingdb_restore
-gzip -dc backups/<file>.sql.gz | docker compose exec -T postgres psql -X -U weddingdb -d weddingdb_restore -v ON_ERROR_STOP=1 --single-transaction
+gzip -dc backups/weddingdb_<timestamp>.sql.gz | docker compose exec -T postgres psql -X -U weddingdb -d weddingdb_restore -v ON_ERROR_STOP=1 --single-transaction
 docker compose exec postgres psql -U weddingdb -d weddingdb_restore -c "SELECT count(*) FROM guest_records;"
+```
+
+Restore the matching uploads archive into the volume (this clears the volume first):
+
+```sh
+docker run --rm -i -v weddingdb_uploads:/uploads alpine:3.21 sh -c 'rm -rf /uploads/* /uploads/.[!.]* /uploads/..?*; tar -C /uploads -xzf -' < backups/uploads_<timestamp>.tar.gz
 ```
 
 To replace the live database, keep the old one aside until the new one is verified:
@@ -165,15 +179,17 @@ docker compose start app
 
 ### Pruning orphaned uploads
 
-A crash between saving a file and appending its index line can leave files in `./uploads` that no `.hash-index` line names, and nothing reclaims them. `cmd/prune-uploads` lists or deletes them; run it from `backend` with the app stopped:
+A crash between saving a file and appending its index line can leave files in the uploads volume that no `.hash-index` line names, and nothing reclaims them. `cmd/prune-uploads` lists or deletes them, and it is built into the runtime image. Stop the app, then run it against the mounted volume:
 
 ```sh
-cd backend
-go run ./cmd/prune-uploads -dir ./uploads           # dry run, prints candidates and a count
-go run ./cmd/prune-uploads -dir ./uploads -delete   # removes them
+docker compose stop app
+docker compose run --rm --no-deps app /app/prune-uploads -dir /app/uploads           # dry run, prints candidates and a count
+docker compose run --rm --no-deps app /app/prune-uploads -dir /app/uploads -delete   # removes them
 ```
 
-It reads `<dir>/.hash-index` and only considers regular files directly in the directory, skipping dotfiles, symlinks and subdirectories. A missing index is an error and deletes nothing, and a failed delete makes the command exit non-zero. `-older` defaults to `24h`: younger files are never candidates, so an upload still being written is safe. Do not run it when the index may be missing or stale relative to the volume, such as after restoring the uploads archive without its index or restoring database and uploads separately.
+For a local (non-Docker) backend run, use `cd backend && go run ./cmd/prune-uploads -dir ./uploads [-delete]`.
+
+It reads `<dir>/.hash-index` and only considers regular files directly in the directory, skipping dotfiles, symlinks and subdirectories. A missing index is an error and deletes nothing, and a failed delete makes the command exit non-zero. `-older` defaults to `24h`: younger files are never candidates, so an upload still being written is safe. Do not run it when the index may be missing or stale relative to the volume, such as after restoring database and uploads from different snapshots.
 
 ### Updating
 
@@ -250,14 +266,11 @@ nohup sh -c 'cd frontend && npm run dev -- --host 0.0.0.0 --port 5173' > /tmp/we
 
 ### Tracing (Jaeger)
 
-Opt-in tracing with a local Jaeger. The compose file ships a `jaeger` service behind the `tracing` profile:
+Opt-in tracing with a local Jaeger. The compose file ships a `jaeger` service behind the `tracing` profile, plus a one-shot `jaeger-init` container that hands the `weddingdb_jgdata` volume to Jaeger's UID 10001 before it starts. Compose passes `OTEL_ENABLED`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_LOG_BODY`, and `OTEL_LOG_SQL` through from the environment:
 
 ```sh
-docker compose --profile tracing up -d jaeger
-# then set on the app service:
-#   OTEL_ENABLED: "true"
-#   OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318/v1/traces"
-docker compose up -d app
+OTEL_ENABLED=true OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces \
+  docker compose --profile tracing up -d jaeger app
 ```
 
 Jaeger UI at `http://localhost:16686`. Request spans record the route pattern, the status code, and optionally bodies as span events. Every DB query gets a `gorm.query` span with the rows returned, and with `OTEL_LOG_SQL=all` the SQL text as an event. Bodies mask passwords as `***`. The Badger storage backend keeps traces in the `weddingdb_jgdata` volume.
@@ -375,11 +388,15 @@ The server search endpoints (`/guests/search`) exist for external clients. The S
 
 ### Compose credentials and network exposure
 
-Set `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and `JWT_SECRET` in the root `.env` before starting Compose. Generate URL-safe passwords with `openssl rand -hex 32`; other passwords must be URL-encoded in connection URLs. For local backend runs, keep `DATABASE_URL` and `REDIS_URL` credentials in sync with these passwords.
+Set `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and `JWT_SECRET` in the root `.env` before starting Compose. Compose interpolates `POSTGRES_PASSWORD` and `REDIS_PASSWORD` verbatim into the app's `DATABASE_URL` and `REDIS_URL`, so both must be URL-safe: generate them with `openssl rand -hex 32` (hex needs no URL encoding; passwords containing `/`, `#`, or `?` break URL parsing and the app exits at startup). For local backend runs, keep `DATABASE_URL` and `REDIS_URL` credentials in sync with these passwords.
 
-The app binds to `127.0.0.1:8080`. Put a reverse proxy with TLS in front before exposing it publicly. Redis is available only on the Compose network.
+The app binds to `127.0.0.1:8080`. Put a reverse proxy with TLS in front before exposing it publicly. Redis is available only on the Compose network. Compose caps the json-file logs of `app`, `postgres`, `redis`, and `jaeger` at 10 MB x 5 files, and sets CPU/memory limits on those services; Dragonfly is additionally capped with `--maxmemory=256mb` and one proactor thread.
 
 Existing Postgres volumes keep their old password: changing `.env` does not update the database role. Open `docker compose exec postgres psql -U weddingdb -d postgres` and run `ALTER ROLE weddingdb WITH PASSWORD 'your-new-password';`, matching `POSTGRES_PASSWORD`. Then recreate the app with `docker compose up -d app`. Do not delete the volume to rotate credentials.
+
+To rotate `REDIS_PASSWORD`: update `.env`, then recreate `redis` and `app` together with `docker compose up -d redis app`. Dragonfly reads the password from `--requirepass` at start and the app from `REDIS_URL`; recreating only one side leaves them disagreeing, so Redis authentication fails closed (auth and rate limits return 503 and SSE breaks) until both are recreated. Expect a brief outage; the Redis data holds rate-limit, token-revocation, and SSE-lease state.
+
+To rotate `JWT_SECRET`: update `.env` and recreate the app with `docker compose up -d app`. Existing access tokens become invalid immediately and users must refresh or sign in again. Opaque refresh tokens are stored in Postgres and keep working, and revoked tokens stay revoked.
 
 ## Reference docs
 

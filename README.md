@@ -56,7 +56,7 @@ docker compose up -d
 | Service | Address |
 |---|---|
 | WeddingDB (app and API) | `http://localhost:8080`, bound to `127.0.0.1`; put TLS at a reverse proxy |
-| PostgreSQL | `localhost:5432`, user, password, and database all `weddingdb`, loopback only |
+| PostgreSQL | `localhost:5432`, user and database `weddingdb`, password is `POSTGRES_PASSWORD`, loopback only |
 | Redis (DragonflyDB) | internal to the compose network, no host port |
 
 First login uses `admin@weddingdb.local` and the password in `ADMIN_BOOTSTRAP_PASSWORD`. The first login asks for a new password. Bootstrap runs only when the admin table is empty.

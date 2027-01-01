@@ -30,8 +30,9 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # Same engine and version as docker-compose.yml production.
       redis:
-        image: redis:7-alpine
+        image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0
         ports:
           - 6379:6379
         options: >-
@@ -90,6 +91,58 @@ jobs:
         run: npx vitest run
       - name: Build
         run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build image
+        run: docker build --tag weddingdb:ci .
+      - name: Check prune-uploads binary
+        run: docker run --rm --entrypoint /app/prune-uploads weddingdb:ci -h
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Shellcheck
+        run: shellcheck backup-db.sh
+      - name: Test backup and restore against disposable Postgres
+        run: |
+          set -euo pipefail
+          docker volume create ci-uploads
+          docker run --rm -v ci-uploads:/uploads alpine:3.21 sh -c 'echo seed > /uploads/seed.txt'
+          docker run -d --name ci-postgres \
+            -e POSTGRES_USER=weddingdb \
+            -e POSTGRES_PASSWORD=ci-password \
+            -e POSTGRES_DB=weddingdb \
+            postgres:16-alpine
+          for _ in $(seq 1 30); do
+            docker exec ci-postgres pg_isready -U weddingdb >/dev/null && break
+            sleep 1
+          done
+          docker exec ci-postgres pg_isready -U weddingdb
+          mkdir -p backups
+          if CONTAINER=ci-postgres UPLOADS_VOLUME=does-not-exist ./backup-db.sh; then
+            echo "backup-db.sh should fail when the uploads volume is missing" >&2
+            exit 1
+          fi
+          touch -d '60 days ago' backups/weddingdb_20200101_000000.sql.gz backups/uploads_20200101_000000.tar.gz
+          CONTAINER=ci-postgres UPLOADS_VOLUME=ci-uploads ./backup-db.sh
+          test ! -e backups/weddingdb_20200101_000000.sql.gz
+          test ! -e backups/uploads_20200101_000000.tar.gz
+          db=$(ls backups/weddingdb_*.sql.gz | head -n 1)
+          uploads=$(ls backups/uploads_*.tar.gz | head -n 1)
+          gzip -dc "$db" > /tmp/db.sql
+          grep -q 'PostgreSQL database dump' /tmp/db.sql
+          tar -tzf "$uploads" > /tmp/uploads-list.txt
+          grep -q 'seed.txt' /tmp/uploads-list.txt
+          docker exec ci-postgres createdb -U weddingdb weddingdb_restore
+          docker exec -i ci-postgres psql -X -U weddingdb -d weddingdb_restore -v ON_ERROR_STOP=1 --single-transaction < /tmp/db.sql
+          tables=$(docker exec ci-postgres psql -X -U weddingdb -d weddingdb_restore -Atc "SELECT count(*) FROM information_schema.tables")
+          test "$tables" -gt 0
 
   govulncheck:
     runs-on: ubuntu-latest
