@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
 	"weddingdb/internal/models"
+	"weddingdb/internal/utils"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -54,10 +56,48 @@ func (r *AdminRepo) CreateWithWeddings(ctx context.Context, admin *models.AdminU
 	})
 }
 
-func (r *AdminRepo) List(ctx context.Context) ([]models.AdminUser, error) {
-	var admins []models.AdminUser
-	err := r.db.WithContext(ctx).Find(&admins).Error
+// List returns up to limit+1 admin users after cursor, ordered by id; the extra
+// row tells the caller whether a next page exists.
+func (r *AdminRepo) List(ctx context.Context, cursor string, limit int) ([]models.AdminUser, error) {
+	admins := make([]models.AdminUser, 0)
+	q := r.db.WithContext(ctx).Order("id ASC").Limit(limit + 1)
+	if cursor != "" {
+		cid, err := utils.DecodeUUID(cursor)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidCursor, err)
+		}
+		q = q.Where("id > ?", cid)
+	}
+	err := q.Find(&admins).Error
 	return admins, err
+}
+
+// CreateUserWithinLimit inserts a non-admin account only while fewer than max
+// such accounts exist. On Postgres a table lock serializes the count with the
+// insert, so concurrent public registrations cannot overshoot the cap; sqlite
+// tests have one writer.
+func (r *AdminRepo) CreateUserWithinLimit(ctx context.Context, admin *models.AdminUser, max int64) (bool, error) {
+	created := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if tx.Name() == "postgres" {
+			if err := tx.Exec("LOCK TABLE admin_users IN SHARE ROW EXCLUSIVE MODE").Error; err != nil {
+				return err
+			}
+		}
+		var n int64
+		if err := tx.Model(&models.AdminUser{}).Where("role = ?", "user").Count(&n).Error; err != nil {
+			return err
+		}
+		if n >= max {
+			return nil
+		}
+		if err := tx.Create(admin).Error; err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
+	return created, err
 }
 
 // Update writes the credential columns only, so a stale struct cannot restore

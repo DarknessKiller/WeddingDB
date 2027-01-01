@@ -130,3 +130,107 @@ func TestAdminRepo_UpdateIfPasswordLosesToReset(t *testing.T) {
 		t.Fatalf("credentials = %q/%v, want mine/false", got.Password, got.ForcePasswordChange)
 	}
 }
+
+func newAdminRepoTestDB(t *testing.T) (*AdminRepo, *gorm.DB) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	testutil.NoErr(t, err)
+	sqlDB, err := db.DB()
+	testutil.NoErr(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE admin_users (id TEXT PRIMARY KEY, email TEXT, password TEXT,
+		name TEXT, role TEXT, force_password_change INTEGER, token_version INTEGER NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME)`).Error)
+	return NewAdminRepo(db), db
+}
+
+// List returns limit+1 rows ordered by id, decodes the cursor, and rejects a
+// malformed cursor so the handler can answer 400.
+func TestAdminRepo_ListPaginates(t *testing.T) {
+	repo, db := newAdminRepoTestDB(t)
+	ctx := context.Background()
+	ids := []uuid.UUID{
+		uuid.MustParse("00000000-0000-0000-0000-000000000001"),
+		uuid.MustParse("00000000-0000-0000-0000-000000000002"),
+		uuid.MustParse("00000000-0000-0000-0000-000000000003"),
+	}
+	for _, id := range ids {
+		testutil.NoErr(t, db.Create(&models.AdminUser{ID: id, Email: id.String() + "@x.test", Role: "user"}).Error)
+	}
+	for _, tc := range []struct {
+		name    string
+		cursor  string
+		limit   int
+		wantIDs []string
+		wantErr bool
+	}{
+		{"first page", "", 2, []string{ids[0].String(), ids[1].String(), ids[2].String()}, false},
+		{"after cursor", ids[1].String(), 2, []string{ids[2].String()}, false},
+		{"invalid cursor", "not-a-uuid", 2, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := repo.List(ctx, tc.cursor, tc.limit)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidCursor) {
+					t.Fatalf("err = %v, want ErrInvalidCursor", err)
+				}
+				return
+			}
+			testutil.NoErr(t, err)
+			var gotIDs []string
+			for _, a := range got {
+				gotIDs = append(gotIDs, a.ID.String())
+			}
+			if len(gotIDs) != len(tc.wantIDs) {
+				t.Fatalf("ids = %v, want %v", gotIDs, tc.wantIDs)
+			}
+			for i := range tc.wantIDs {
+				if gotIDs[i] != tc.wantIDs[i] {
+					t.Fatalf("ids = %v, want %v", gotIDs, tc.wantIDs)
+				}
+			}
+		})
+	}
+}
+
+// The public registration cap counts non-admin accounts only; admins do not
+// consume it, and a full cap inserts nothing.
+func TestAdminRepo_CreateUserWithinLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		seedUsers  int
+		seedAdmins int
+		max        int
+		wantCreate bool
+	}{
+		{"under cap", 1, 0, 2, true},
+		{"at cap", 2, 0, 2, false},
+		{"admins not counted", 0, 2, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, db := newAdminRepoTestDB(t)
+			for range tc.seedUsers {
+				id := uuid.New()
+				testutil.NoErr(t, db.Create(&models.AdminUser{ID: id, Email: id.String() + "@x.test", Role: "user"}).Error)
+			}
+			for range tc.seedAdmins {
+				id := uuid.New()
+				testutil.NoErr(t, db.Create(&models.AdminUser{ID: id, Email: id.String() + "@x.test", Role: "admin"}).Error)
+			}
+			newUser := &models.AdminUser{ID: uuid.New(), Email: "new@x.test", Role: "user"}
+			created, err := repo.CreateUserWithinLimit(context.Background(), newUser, int64(tc.max))
+			testutil.NoErr(t, err)
+			if created != tc.wantCreate {
+				t.Fatalf("created = %v, want %v", created, tc.wantCreate)
+			}
+			var n int64
+			testutil.NoErr(t, db.Model(&models.AdminUser{}).Where("role = ?", "user").Count(&n).Error)
+			want := tc.seedUsers
+			if tc.wantCreate {
+				want++
+			}
+			if int(n) != want {
+				t.Fatalf("user accounts = %d, want %d", n, want)
+			}
+		})
+	}
+}

@@ -20,6 +20,10 @@ import (
 	"gorm.io/gorm"
 )
 
+// MaxUserAccounts caps non-admin accounts so public self-registration cannot
+// grow admin_users without bound.
+const MaxUserAccounts = 1000
+
 type AccessClaims struct {
 	AdminID      uuid.UUID  `json:"sub"`
 	WeddingID    *uuid.UUID `json:"wid,omitempty"`
@@ -497,12 +501,12 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string, accessTok
 // ValidateToken parses and validates a JWT, then checks blacklist and token version.
 func (s *AuthService) ValidateToken(ctx context.Context, tokenStr string) (*AccessClaims, error) {
 	token, err := jwt.ParseWithClaims(tokenStr, &AccessClaims{}, func(t *jwt.Token) (interface{}, error) {
-		// Reject anything that isn't HMAC-SHA256
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		// Only HS256 is accepted: the type assertion alone also admits HS384/HS512.
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return s.secret, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrTokenRejected, err)
 	}
@@ -711,11 +715,11 @@ func lookupErr(what string, err error) error {
 // parseTokenClaims parses a JWT without blacklist/tv checks — used only for extracting claims during logout.
 func (s *AuthService) parseTokenClaims(tokenStr string) (*AccessClaims, error) {
 	token, err := jwt.ParseWithClaims(tokenStr, &AccessClaims{}, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return s.secret, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 	if err != nil {
 		return nil, err
 	}

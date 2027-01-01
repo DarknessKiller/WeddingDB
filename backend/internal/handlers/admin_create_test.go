@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -201,5 +202,70 @@ func TestAdminCreate_ConcurrentDuplicateEmailIs409(t *testing.T) {
 		if got[code] != n {
 			t.Fatalf("statuses = %v, want one 201 and one 409", codes)
 		}
+	}
+}
+
+// GET /api/users follows the cursor pagination standard: limit+1 is trimmed
+// into users/nextCursor and a malformed cursor is 400.
+func TestAdminList_Paginates(t *testing.T) {
+	db := newSQLite(t, adminUsersDDL)
+	ids := []uuid.UUID{
+		uuid.MustParse("00000000-0000-0000-0000-000000000001"),
+		uuid.MustParse("00000000-0000-0000-0000-000000000002"),
+		uuid.MustParse("00000000-0000-0000-0000-000000000003"),
+	}
+	for _, id := range ids {
+		testutil.NoErr(t, db.Create(&models.AdminUser{ID: id, Email: id.String() + "@x.test", Role: "user"}).Error)
+	}
+	h := NewAdminHandler(repository.NewAdminRepo(db), nil)
+	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Get(s, "/api/users", h.List)
+
+	get := func(url string) (int, []string, string) {
+		req := withAdmin(httptest.NewRequest(http.MethodGet, url, nil))
+		rec := httptest.NewRecorder()
+		s.Mux.ServeHTTP(rec, req)
+		var page struct {
+			Users []struct {
+				ID string `json:"id"`
+			} `json:"users"`
+			NextCursor string `json:"nextCursor"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &page)
+		gotIDs := make([]string, len(page.Users))
+		for i, u := range page.Users {
+			gotIDs[i] = u.ID
+		}
+		return rec.Code, gotIDs, page.NextCursor
+	}
+
+	for _, tc := range []struct {
+		name       string
+		url        string
+		want       int
+		wantIDs    []string
+		wantCursor string
+	}{
+		{"first page", "/api/users?limit=2", http.StatusOK, []string{ids[0].String(), ids[1].String()}, ids[1].String()},
+		{"second page", "/api/users?limit=2&cursor=" + ids[1].String(), http.StatusOK, []string{ids[2].String()}, ""},
+		{"invalid cursor", "/api/users?cursor=bogus", http.StatusBadRequest, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, gotIDs, next := get(tc.url)
+			if code != tc.want {
+				t.Fatalf("status = %d, want %d", code, tc.want)
+			}
+			if tc.want != http.StatusOK {
+				return
+			}
+			if len(gotIDs) != len(tc.wantIDs) || next != tc.wantCursor {
+				t.Fatalf("ids = %v nextCursor = %q, want %v / %q", gotIDs, next, tc.wantIDs, tc.wantCursor)
+			}
+			for i := range tc.wantIDs {
+				if gotIDs[i] != tc.wantIDs[i] {
+					t.Fatalf("ids = %v, want %v", gotIDs, tc.wantIDs)
+				}
+			}
+		})
 	}
 }

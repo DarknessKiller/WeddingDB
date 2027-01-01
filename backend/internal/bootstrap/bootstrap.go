@@ -41,10 +41,28 @@ func DatabaseURL(env config.Env) string {
 	user := cmp.Or(os.Getenv("DB_USER"), "postgres")
 	pass := cmp.Or(os.Getenv("DB_PASSWORD"), "")
 	name := cmp.Or(os.Getenv("DB_NAME"), "weddingdb")
-	sslmode := cmp.Or(os.Getenv("DB_SSLMODE"), "disable")
+	sslmode := os.Getenv("DB_SSLMODE")
+	if sslmode == "" {
+		// Only a loopback database skips TLS by default; any other host must not
+		// send credentials and guest PII in plaintext.
+		if isLocalHost(host) {
+			sslmode = "disable"
+		} else {
+			sslmode = "require"
+		}
+	}
 	u := url.URL{Scheme: "postgresql", User: url.UserPassword(user, pass), Host: net.JoinHostPort(host, port),
 		Path: "/" + name, RawQuery: url.Values{"sslmode": {sslmode}}.Encode()}
 	return u.String()
+}
+
+// isLocalHost reports whether host names this machine, where Postgres needs no TLS.
+func isLocalHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type App struct {

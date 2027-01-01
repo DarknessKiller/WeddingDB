@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
@@ -67,7 +68,29 @@ func (h *AdminHandler) List(c fuego.ContextNoBody) (any, error) {
 	if err := requireAdmin(ctx); err != nil {
 		return nil, fuego.ForbiddenError{Title: err.Error()}
 	}
-	return h.adminRepo.List(ctx)
+	limit := 100
+	cursor := c.QueryParam("cursor")
+	if v := c.QueryParam("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	users, err := h.adminRepo.List(ctx, cursor, limit)
+	if err != nil {
+		if errors.Is(err, repository.ErrInvalidCursor) {
+			return nil, fuego.BadRequestError{Title: "Invalid cursor"}
+		}
+		return nil, err
+	}
+	var nextCursor string
+	if len(users) > limit {
+		nextCursor = users[limit-1].ID.String()
+		users = users[:limit]
+	}
+	return map[string]any{"users": users, "nextCursor": nextCursor}, nil
 }
 
 func (h *AdminHandler) Create(c fuego.ContextWithBody[AdminRequest]) (any, error) {
