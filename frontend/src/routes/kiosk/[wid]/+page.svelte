@@ -1535,7 +1535,7 @@ import X from 'lucide-svelte/icons/x';
     cursor: pointer;
   }
   .top-bar-right .retry-btn {
-    min-height: 2.25rem;
+    min-height: 2.75rem;
     margin: 0;
     padding: 0.25rem 0.875rem;
     font-size: 0.8125rem;

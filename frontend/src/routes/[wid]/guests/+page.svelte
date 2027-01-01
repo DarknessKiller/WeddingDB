@@ -32,6 +32,8 @@ import MoreHorizontal from 'lucide-svelte/icons/more-horizontal';
 import Pencil from 'lucide-svelte/icons/pencil';
 import Trash2 from 'lucide-svelte/icons/trash-2';
 import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
+import ArrowUp from 'lucide-svelte/icons/arrow-up';
+import ArrowDown from 'lucide-svelte/icons/arrow-down';
 import FileText from 'lucide-svelte/icons/file-text';
 import AlertCircle from 'lucide-svelte/icons/alert-circle';
 import X from 'lucide-svelte/icons/x';
@@ -827,14 +829,14 @@ import Users from 'lucide-svelte/icons/users';
         <option value="no_response">No Response</option>
       </select>
       <button onclick={() => { importReadId++; showImportModal = true; importPreview = []; importFile = null; importError = ''; }}
-        class="px-2 sm:px-3 py-1.5 sm:py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs sm:text-sm font-semibold transition-colors flex items-center gap-1 sm:gap-1.5">
+        class="px-2 sm:px-3 py-1.5 sm:py-2.5 min-h-11 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs sm:text-sm font-semibold transition-colors flex items-center gap-1 sm:gap-1.5">
         <Upload class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Import CSV</span><span class="sm:hidden">Import</span>
       </button>
       <button onclick={exportCSV} disabled={allGuests.length === 0} title="Export all guests as CSV" aria-label="Export all guests as CSV"
-        class="px-2 sm:px-3 py-1.5 sm:py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs sm:text-sm font-semibold transition-colors flex items-center gap-1 sm:gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-gray-100">
+        class="px-2 sm:px-3 py-1.5 sm:py-2.5 min-h-11 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs sm:text-sm font-semibold transition-colors flex items-center gap-1 sm:gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-gray-100">
         <Download class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Export CSV</span><span class="sm:hidden">Export</span>
       </button>
-      <button onclick={() => { $drawerCreateMode = true; $isDrawerOpen = true; }} class="flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2.5 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors">
+      <button onclick={() => { $drawerCreateMode = true; $isDrawerOpen = true; }} class="flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2.5 min-h-11 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors">
         <Plus class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Add Guest</span><span class="sm:hidden">Add</span>
       </button>
     </div>
@@ -843,8 +845,8 @@ import Users from 'lucide-svelte/icons/users';
   {#if selectedIds.size > 0}
     <div class="mb-4 px-4 py-3 bg-red-50 border border-red-100 rounded-xl flex items-center gap-3 text-sm">
       <span class="font-semibold text-red">{selectedIds.size} selected</span>
-      <button onclick={openBulkMove} disabled={bulkDeleting} class="px-3 py-1.5 bg-white/90 border border-black/[0.06] rounded-lg text-xs font-medium hover:bg-gray-50 disabled:opacity-50">Move Table</button>
-      <button onclick={requestBulkDelete} disabled={bulkDeleting} class="px-3 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-medium text-red hover:bg-red-50 disabled:opacity-50">Delete</button>
+      <button onclick={openBulkMove} disabled={bulkDeleting} class="px-3 py-1.5 min-h-11 bg-white/90 border border-black/[0.06] rounded-lg text-xs font-medium hover:bg-gray-50 disabled:opacity-50">Move Table</button>
+      <button onclick={requestBulkDelete} disabled={bulkDeleting} class="px-3 py-1.5 min-h-11 bg-white border border-red-200 rounded-lg text-xs font-medium text-red hover:bg-red-50 disabled:opacity-50">Delete</button>
     </div>
   {/if}
 
@@ -895,13 +897,21 @@ import Users from 'lucide-svelte/icons/users';
                 </label>
               </th>
               {#each columns as col}
-                <th class="px-4 py-3 text-left">
+                <th
+                  class="px-4 py-3 text-left"
+                  aria-sort={sortCol === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                >
                   <button
                     type="button"
-                    class="inline-flex items-center gap-1 text-[12px] font-semibold uppercase tracking-wider text-gray-500 cursor-pointer select-none hover:text-gray-700"
+                    class="inline-flex items-center gap-1 text-[12px] font-semibold uppercase tracking-wider cursor-pointer select-none {sortCol === col.key ? 'text-red' : 'text-gray-500 hover:text-gray-700'}"
                     onclick={() => toggleSort(col.key)}
                   >
-                    {col.label} <ArrowUpDown class="w-3 h-3" />
+                    {col.label}
+                    {#if sortCol === col.key}
+                      {#if sortDir === 'asc'}<ArrowUp class="w-3 h-3" aria-hidden="true" />{:else}<ArrowDown class="w-3 h-3" aria-hidden="true" />{/if}
+                    {:else}
+                      <ArrowUpDown class="w-3 h-3 opacity-50" aria-hidden="true" />
+                    {/if}
                   </button>
                 </th>
               {/each}

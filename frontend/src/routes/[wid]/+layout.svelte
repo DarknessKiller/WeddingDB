@@ -283,22 +283,24 @@
     <Sidebar {currentPath} {guestCount} {wid} />
 
     <div class="main-area">
-      {#if offline}
-        <div class="offline-banner" role="status">Offline — changes queued{queued ? ` (${queued})` : ''}</div>
-      {:else if queued}
-        <div class="offline-banner queued" role="status">{queued} queued — syncing on reconnect <button onclick={() => syncNow?.()}>Sync now</button></div>
-      {/if}
-      {#if stale && !offline}
-        <div class="offline-banner" role="status">Showing saved guests — live data unavailable <button onclick={retryGuests}>Retry</button></div>
-      {/if}
-      {#if loadError}
-        <div class="offline-banner" role="status">Could not load guests <button onclick={retryGuests}>Retry</button></div>
-      {/if}
-      {#if syncError}
-        <div class="offline-banner" role="status">Could not sync changes — edits stay queued</div>
-      {/if}
       <Header />
       <main class="main-content">
+        <!-- State banners live in the scroll flow below the fixed header: the
+             header covers anything placed above it in the app shell. -->
+        {#if offline}
+          <div class="offline-banner" role="status">Offline — changes queued{queued ? ` (${queued})` : ''}</div>
+        {:else if queued}
+          <div class="offline-banner queued" role="status">{queued} queued — syncing on reconnect <button onclick={() => syncNow?.()}>Sync now</button></div>
+        {/if}
+        {#if stale && !offline}
+          <div class="offline-banner" role="status">Showing saved guests — live data unavailable <button onclick={retryGuests}>Retry</button></div>
+        {/if}
+        {#if loadError}
+          <div class="offline-banner" role="status">Could not load guests <button onclick={retryGuests}>Retry</button></div>
+        {/if}
+        {#if syncError}
+          <div class="offline-banner" role="status">Could not sync changes — edits stay queued</div>
+        {/if}
         {@render children()}
       </main>
     </div>
@@ -369,13 +371,13 @@
        sideways-dragging surface; inner scrollers keep their own overflow-x. */
     overflow-x: hidden;
     /* ponytail: no bg, inherit gradient from body */
-    padding-top: 3.5rem;
+    padding-top: calc(3.5rem + env(safe-area-inset-top));
     padding-bottom: env(safe-area-inset-bottom);
   }
 
   @media (min-width: 640px) {
     .main-content {
-      padding-top: 4rem;
+      padding-top: calc(4rem + env(safe-area-inset-top));
     }
   }
 
@@ -391,6 +393,8 @@
   }
   .offline-banner {
     background: #A11217; color: white; text-align: center; padding: 0.35rem; font-size: 0.85rem; z-index: 40;
+    /* In the scroll flow under the fixed header; never squeezed by flex siblings. */
+    flex-shrink: 0;
     /* State indication: banner slides down instead of teleporting in */
     transform: translateY(0);
     animation: bannerIn 200ms cubic-bezier(0.2, 0.8, 0.2, 1);

@@ -422,14 +422,14 @@ import Map from 'lucide-svelte/icons/map';
     <div class="flex items-center gap-1.5 sm:gap-2">
       <!-- Edit mode ends only through the HallMap Save/Cancel, which guard unsaved edits; a table change would reset them. -->
       {#if !editMode}
-        <button onclick={() => editMode = true} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
+        <button onclick={() => editMode = true} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 min-h-11 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
           <Map class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Edit Layout</span><span class="sm:hidden">Layout</span>
         </button>
-        <button onclick={openCreate} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-1.5 sm:gap-2">
+        <button onclick={openCreate} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 min-h-11 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-1.5 sm:gap-2">
           <Plus class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Add Table</span><span class="sm:hidden">Add</span>
         </button>
       {/if}
-      <button onclick={() => goto(`/${wid}/seating`)} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
+      <button onclick={() => goto(`/${wid}/seating`)} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 min-h-11 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
         <Users class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Manage Seating</span><span class="sm:hidden">Seating</span>
       </button>
     </div>

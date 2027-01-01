@@ -300,11 +300,11 @@ import LogOut from 'lucide-svelte/icons/log-out';
                       <option value="admin">Admin</option>
                     </select>
                     <button onclick={() => saveRole(user)} disabled={roleSaving}
-                      class="p-1 rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors" title="Save">
+                      class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors" title="Save">
                       <Check class="w-3.5 h-3.5" />
                     </button>
                     <button onclick={cancelEditRole}
-                      class="p-1 rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors" title="Cancel">
+                      class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors" title="Cancel">
                       <X class="w-3.5 h-3.5" />
                     </button>
                   </div>
@@ -356,11 +356,11 @@ import LogOut from 'lucide-svelte/icons/log-out';
                   <option value="admin">Admin</option>
                 </select>
                 <button onclick={() => saveRole(user)} disabled={roleSaving}
-                  class="p-1 rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors">
+                  class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors">
                   <Check class="w-3.5 h-3.5" />
                 </button>
                 <button onclick={cancelEditRole}
-                  class="p-1 rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors">
+                  class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors">
                   <X class="w-3.5 h-3.5" />
                 </button>
               </div>

@@ -276,9 +276,9 @@ import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
           </div>
         {:else}
           <div class="flex items-center gap-2 px-3 py-1.5 border-b border-gray-100 bg-gray-50 text-xs">
-            <button onclick={() => toggleSort('name')} class="py-1 min-h-11 {sortCol === 'name' ? 'text-red font-bold' : 'text-gray-500'}">Name</button>
-            <button onclick={() => toggleSort('rsvp')} class="py-1 min-h-11 {sortCol === 'rsvp' ? 'text-red font-bold' : 'text-gray-500'}">RSVP</button>
-            <button onclick={() => toggleSort('checkedIn')} class="py-1 min-h-11 {sortCol === 'checkedIn' ? 'text-red font-bold' : 'text-gray-500'}">Status</button>
+            <button onclick={() => toggleSort('name')} aria-label="Sort by name" class="py-1 min-h-11 {sortCol === 'name' ? 'text-red font-bold' : 'text-gray-500'}">Name{sortCol === 'name' ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}</button>
+            <button onclick={() => toggleSort('rsvp')} aria-label="Sort by RSVP" class="py-1 min-h-11 {sortCol === 'rsvp' ? 'text-red font-bold' : 'text-gray-500'}">RSVP{sortCol === 'rsvp' ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}</button>
+            <button onclick={() => toggleSort('checkedIn')} aria-label="Sort by check-in status" class="py-1 min-h-11 {sortCol === 'checkedIn' ? 'text-red font-bold' : 'text-gray-500'}">Status{sortCol === 'checkedIn' ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}</button>
           </div>
           <div class="divide-y divide-gray-100">
             {#each displayGuests as guest (guest.id)}

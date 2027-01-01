@@ -10,6 +10,7 @@
   import Badge from '#lib/components/ui/Badge.svelte';
   import { cn, getInitials } from '#lib/utils/index.ts';
   import { seatOccupant } from '#lib/utils/reservation.ts';
+  import { rankGuests } from '#lib/utils/guestSearch.ts';
   import { unseatedGuests } from '#lib/utils/seat.ts';
   import { tableName } from '#lib/utils/tableName.ts';
   import { page } from '$app/state';
@@ -159,12 +160,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
     return { tableId: selectedTableId, tableName: selectedTable.name || `Table`, occupied, capacity, percentage: capacity > 0 ? Math.round((occupied / capacity) * 100) : 0 };
   });
 
+  // Same ranking as the staff list and kiosk: exact, prefix, pinyin, substring.
   let filteredUnassignedGuests = $derived(
-    guestSearch.trim()
-      ? unassignedGuests.filter(g =>
-          g.name.toLowerCase().includes(guestSearch.toLowerCase())
-        )
-      : unassignedGuests
+    guestSearch.trim() ? rankGuests(unassignedGuests, guestSearch) : unassignedGuests
   );
 
   function handleTableClick(id: string) {
@@ -468,7 +466,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
                 </div>
               </button>
             {:else}
-              <p class="text-xs text-gray-500 text-center py-2">No unassigned guests</p>
+              <p class="text-xs text-gray-500 text-center py-2">
+                {guestSearch.trim() ? `No unassigned guest matches “${guestSearch.trim()}”` : 'No unassigned guests'}
+              </p>
             {/each}
           </div>
         </div>
@@ -550,6 +550,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
               <div class="flex-1 min-w-0">
                 {#if guest}
                   <div class="text-xs font-semibold text-gray-900 truncate">{guest.name}</div>
+                  {#if guest.checkedIn}
+                    <div class="text-xs font-semibold text-emerald-700">✓ Checked in</div>
+                  {/if}
                   <div class="text-xs text-gray-500">{guest.pax} pax</div>
                 {:else}
                   <div class="text-xs text-gray-500 italic">Tap to assign</div>
@@ -616,7 +619,9 @@ import Pencil from 'lucide-svelte/icons/pencil';
                 </div>
               </button>
             {:else}
-              <p class="text-xs text-gray-500 text-center py-2">No unassigned guests</p>
+              <p class="text-xs text-gray-500 text-center py-2">
+                {guestSearch.trim() ? `No unassigned guest matches “${guestSearch.trim()}”` : 'No unassigned guests'}
+              </p>
             {/each}
           </div>
         </div>

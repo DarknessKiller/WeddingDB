@@ -161,6 +161,7 @@ import FileDown from 'lucide-svelte/icons/file-down';
     display: flex;
     align-items: center;
     gap: 0.625rem;
+    min-height: 2.75rem;
     border-radius: 0.5rem;
     font-size: 0.875rem;
     font-weight: 500;
