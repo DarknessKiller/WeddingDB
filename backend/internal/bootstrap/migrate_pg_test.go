@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"weddingdb/internal/models"
 	"weddingdb/internal/testutil"
 
@@ -52,6 +53,13 @@ func TestMigrate_PostgresPinyinBackfill(t *testing.T) {
 		testutil.NoErr(t, db.Model(&models.GuestRecord{}).Where("id = ?", g.ID).Pluck("name_pinyin", &got).Error)
 		if got != models.GenerateNamePinyin(g.Name) {
 			t.Errorf("guest %s pinyin = %q, want %q", g.Name, got, models.GenerateNamePinyin(g.Name))
+		}
+		// The backfill is a derived search key, not an edit: updated_at (the
+		// per-column LWW fallback for legacy rows) must not move.
+		var updatedAt time.Time
+		testutil.NoErr(t, db.Model(&models.GuestRecord{}).Where("id = ?", g.ID).Pluck("updated_at", &updatedAt).Error)
+		if !updatedAt.Equal(g.UpdatedAt) {
+			t.Errorf("guest %s updated_at changed by backfill: %v -> %v", g.Name, g.UpdatedAt, updatedAt)
 		}
 	}
 }

@@ -3,10 +3,12 @@ package handlers
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"weddingdb/internal/middleware"
 	"weddingdb/internal/utils"
 
+	"github.com/go-fuego/fuego"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -81,3 +83,14 @@ type forbiddenError struct{ msg string }
 func (e forbiddenError) Error() string { return e.msg }
 
 func errForbidden(msg string) error { return forbiddenError{msg} }
+
+// internalError logs err and answers a typed 500, except a Postgres lock
+// timeout (55P03): returning that error raw lets the global error handler
+// answer the documented 503 "Busy saving another change, please retry".
+func internalError(ctx context.Context, err error, title string) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "55P03" {
+		return err
+	}
+	slog.ErrorContext(ctx, title, "err", err)
+	return fuego.InternalServerError{Title: title}
+}

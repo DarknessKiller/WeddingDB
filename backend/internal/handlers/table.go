@@ -84,8 +84,7 @@ func (h *TableHandler) Create(c fuego.ContextWithBody[TableRequest]) (any, error
 		if errors.Is(err, services.ErrTableCapExceeded) {
 			return nil, fuego.BadRequestError{Title: err.Error()}
 		}
-		slog.ErrorContext(ctx, "create table failed", "wedding", wid, "err", err)
-		return nil, fuego.InternalServerError{Title: "Failed to create table"}
+		return nil, internalError(ctx, err, "Failed to create table")
 	}
 	c.SetStatus(201)
 	return table, nil
@@ -142,8 +141,7 @@ func (h *TableHandler) Update(c fuego.ContextWithBody[TableRequest]) (any, error
 		if errors.Is(err, services.ErrTableNotFound) || errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, fuego.NotFoundError{Title: "Table not found"}
 		}
-		slog.ErrorContext(ctx, "update table failed", "table", id, "err", err)
-		return nil, fuego.InternalServerError{Title: "Failed to update table"}
+		return nil, internalError(ctx, err, "Failed to update table")
 	}
 	return table, nil
 }

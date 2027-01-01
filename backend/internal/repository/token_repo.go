@@ -16,8 +16,38 @@ func NewTokenRepo(db *gorm.DB) *TokenRepo {
 	return &TokenRepo{db: db}
 }
 
+// maxRetainedTokensPerAdmin bounds refresh_tokens rows per account. Every
+// login and every rotation inserts a row, so without a cap a client looping on
+// Refresh grows the table without bound for the full expiry plus retention
+// window. 20 concurrent sessions per account is far above normal use.
+const maxRetainedTokensPerAdmin = 20
+
+// trimAdminTokens deletes this account's oldest rows beyond the cap. protect is
+// the token just written: it stays even when created_at ties crowd the cutoff.
+func trimAdminTokens(tx *gorm.DB, adminID uuid.UUID, protect string) error {
+	var keep []string
+	err := tx.Model(&models.RefreshToken{}).
+		Where("admin_id = ?", adminID).
+		Order("created_at DESC").
+		Limit(maxRetainedTokensPerAdmin).
+		Pluck("token", &keep).Error
+	if err != nil {
+		return err
+	}
+	if len(keep) < maxRetainedTokensPerAdmin {
+		return nil
+	}
+	return tx.Where("admin_id = ? AND token <> ? AND token NOT IN ?", adminID, protect, keep).
+		Delete(&models.RefreshToken{}).Error
+}
+
 func (r *TokenRepo) Save(ctx context.Context, token *models.RefreshToken) error {
-	return r.db.WithContext(ctx).Create(token).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(token).Error; err != nil {
+			return err
+		}
+		return trimAdminTokens(tx, token.AdminID, token.Token)
+	})
 }
 
 // Rotate consumes token and stores its replacement in one transaction. The
@@ -40,7 +70,10 @@ func (r *TokenRepo) Rotate(ctx context.Context, token string, replacement *model
 			return ErrTokenClaimed
 		}
 		replacement.WeddingID = consumed.WeddingID
-		return tx.Create(replacement).Error
+		if err := tx.Create(replacement).Error; err != nil {
+			return err
+		}
+		return trimAdminTokens(tx, replacement.AdminID, replacement.Token)
 	})
 }
 

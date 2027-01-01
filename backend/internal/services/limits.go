@@ -2,7 +2,9 @@ package services
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"weddingdb/internal/models"
@@ -57,6 +59,44 @@ type FieldLenError struct {
 
 func (e FieldLenError) Error() string {
 	return fmt.Sprintf("%s must be at most %d characters", e.Field, e.Max)
+}
+
+// PasswordPolicyError reports a password the policy refuses. Its message is
+// the user-facing reason; handlers map it to a 400 title.
+type PasswordPolicyError struct{ Reason string }
+
+func (e PasswordPolicyError) Error() string { return e.Reason }
+
+// ValidatePassword enforces the one password policy, shared by every password
+// write and the bootstrap seed. ASCII only, so bytes and characters are the
+// same number and bcrypt's 72-byte ceiling matches MaxPasswordLen.
+func ValidatePassword(password string) error {
+	for _, c := range password {
+		if c < '!' || c > '~' {
+			return PasswordPolicyError{Reason: "Password may only use letters, digits, and ASCII punctuation (no spaces)"}
+		}
+	}
+	if len(password) < 8 {
+		return PasswordPolicyError{Reason: "Password must be at least 8 characters"}
+	}
+	if len(password) > MaxPasswordLen {
+		return PasswordPolicyError{Reason: "Password must be at most " + strconv.Itoa(MaxPasswordLen) + " characters"}
+	}
+	var hasLetter, hasDigit, hasSymbol bool
+	for _, c := range password {
+		switch {
+		case unicode.IsLetter(c):
+			hasLetter = true
+		case unicode.IsDigit(c):
+			hasDigit = true
+		case unicode.IsPunct(c) || unicode.IsSymbol(c):
+			hasSymbol = true
+		}
+	}
+	if !hasLetter || !hasDigit || !hasSymbol {
+		return PasswordPolicyError{Reason: "Password must contain at least one letter, one number, and one symbol"}
+	}
+	return nil
 }
 
 func checkLen(field, value string, max int) error {

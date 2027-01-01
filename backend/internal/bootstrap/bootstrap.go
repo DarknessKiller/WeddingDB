@@ -175,6 +175,9 @@ func Init(env config.Env, version string) *App {
 		if password == "replace-with-a-strong-one-time-password" {
 			log.Fatal("ADMIN_BOOTSTRAP_PASSWORD must not be the value shipped in .env.example; generate one with: openssl rand -hex 32")
 		}
+		if err := services.ValidatePassword(password); err != nil {
+			log.Fatalf("ADMIN_BOOTSTRAP_PASSWORD does not meet the password policy: %v", err)
+		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {
 			log.Fatal("Failed to hash seed admin password:", err)
@@ -333,7 +336,9 @@ func Migrate(ctx context.Context, db *gorm.DB) error {
 		for _, g := range missing {
 			py := models.GenerateNamePinyin(g.Name)
 			if py != g.NamePinyin {
-				if err := db.Model(&models.GuestRecord{}).Where("id = ?", g.ID).Update("name_pinyin", py).Error; err != nil {
+				// UpdateColumn keeps updated_at (and the per-column LWW fallback) untouched:
+				// a derived search key must not look like a guest edit.
+				if err := db.Model(&models.GuestRecord{}).Where("id = ?", g.ID).UpdateColumn("name_pinyin", py).Error; err != nil {
 					return fmt.Errorf("backfill pinyin for guest %s: %w", g.ID, err)
 				}
 			}

@@ -6,9 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"strconv"
 	"strings"
-	"unicode"
 	"weddingdb/internal/middleware"
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
@@ -22,34 +20,14 @@ import (
 )
 
 func validatePassword(password string) error {
-	// ASCII only, so bytes and characters are the same number and bcrypt's
-	// 72-byte ceiling matches MaxPasswordLen.
-	for _, c := range password {
-		if c < '!' || c > '~' {
-			return fuego.BadRequestError{Title: "Password may only use letters, digits, and ASCII punctuation (no spaces)"}
-		}
+	err := services.ValidatePassword(password)
+	if err == nil {
+		return nil
 	}
-	if len(password) < 8 {
-		return fuego.BadRequestError{Title: "Password must be at least 8 characters"}
+	if pe, ok := errors.AsType[services.PasswordPolicyError](err); ok {
+		return fuego.BadRequestError{Title: pe.Reason}
 	}
-	if len(password) > services.MaxPasswordLen {
-		return fuego.BadRequestError{Title: "Password must be at most " + strconv.Itoa(services.MaxPasswordLen) + " characters"}
-	}
-	var hasLetter, hasDigit, hasSymbol bool
-	for _, c := range password {
-		switch {
-		case unicode.IsLetter(c):
-			hasLetter = true
-		case unicode.IsDigit(c):
-			hasDigit = true
-		case unicode.IsPunct(c) || unicode.IsSymbol(c):
-			hasSymbol = true
-		}
-	}
-	if !hasLetter || !hasDigit || !hasSymbol {
-		return fuego.BadRequestError{Title: "Password must contain at least one letter, one number, and one symbol"}
-	}
-	return nil
+	return err
 }
 
 type AuthHandler struct {

@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"errors"
-	"log"
 	"math"
 	"strconv"
 	"weddingdb/internal/models"
@@ -225,8 +224,7 @@ func (h *LayoutHandler) Save(c fuego.ContextWithBody[LayoutRequest]) (any, error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, fuego.NotFoundError{Title: "Wedding not found"}
 		}
-		log.Printf("layout save error: %v", err)
-		return nil, fuego.InternalServerError{Title: "Failed to save layout"}
+		return nil, internalError(ctx, err, "Failed to save layout")
 	}
 	c.SetStatus(204)
 	return nil, nil
