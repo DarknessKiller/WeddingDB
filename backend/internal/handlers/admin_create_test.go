@@ -231,7 +231,7 @@ func TestAdminList_Paginates(t *testing.T) {
 			} `json:"users"`
 			NextCursor string `json:"nextCursor"`
 		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &page)
+		testutil.NoErr(t, json.Unmarshal(rec.Body.Bytes(), &page))
 		gotIDs := make([]string, len(page.Users))
 		for i, u := range page.Users {
 			gotIDs[i] = u.ID

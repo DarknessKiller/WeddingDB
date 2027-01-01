@@ -453,8 +453,11 @@ func TestSSEHub_ReadyWaitsForSubscriptionConfirmation(t *testing.T) {
 		}
 		p.Close()
 		// miniredis closes the socket after the next command, so a Ping wakes it
-		// instead of waiting for go-redis's 3s channel health check.
-		_ = hub.pubsub.Ping(ctx)
+		// instead of waiting for go-redis's 3s channel health check. The write
+		// may error against the torn-down socket; either way the conn wakes.
+		if err := hub.pubsub.Ping(ctx); err != nil {
+			t.Logf("wake Ping after closing subscriber: %v", err)
+		}
 	}
 
 	// Drop the subscriber connection so go-redis reconnects and re-subscribes;

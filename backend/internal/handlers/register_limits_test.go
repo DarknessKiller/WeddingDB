@@ -82,7 +82,7 @@ func TestAuthRate_RunsBeforeBodyBuffering(t *testing.T) {
 
 			limited := false
 			for range 3 {
-				mr.Set(tc.key(), tc.seed)
+				testutil.NoErr(t, mr.Set(tc.key(), tc.seed))
 				mr.SetTTL(tc.key(), time.Second)
 				var body countingReader
 				req := httptest.NewRequest(http.MethodPost, "/api/auth/register", &body)

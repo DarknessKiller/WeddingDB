@@ -58,7 +58,8 @@ func TestMigrate_PostgresPinyinBackfill(t *testing.T) {
 		// per-column LWW fallback for legacy rows) must not move.
 		var updatedAt time.Time
 		testutil.NoErr(t, db.Model(&models.GuestRecord{}).Where("id = ?", g.ID).Pluck("updated_at", &updatedAt).Error)
-		if !updatedAt.Equal(g.UpdatedAt) {
+		// timestamptz keeps microseconds, the Go create round-trip nanoseconds.
+		if !updatedAt.Equal(g.UpdatedAt.Truncate(time.Microsecond)) {
 			t.Errorf("guest %s updated_at changed by backfill: %v -> %v", g.Name, g.UpdatedAt, updatedAt)
 		}
 	}

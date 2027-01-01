@@ -356,13 +356,19 @@ func AuthRateMiddleware(as *services.AuthService) func(http.Handler) http.Handle
 // returnTooManyRequests writes the same JSON error shape fuego renders for a
 // handler-returned 429, preserving the title the frontend shows.
 func returnTooManyRequests(w http.ResponseWriter, err error) {
-	body, _ := json.Marshal(struct {
+	body, marshalErr := json.Marshal(struct {
 		Title  string `json:"title"`
 		Status int    `json:"status"`
 	}{Title: err.Error(), Status: http.StatusTooManyRequests})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusTooManyRequests)
-	_, _ = w.Write(body)
+	if marshalErr != nil {
+		slog.Warn("marshal rate limit response failed", "err", marshalErr)
+		return
+	}
+	if _, writeErr := w.Write(body); writeErr != nil {
+		slog.Warn("rate limit body write failed", "err", writeErr)
+	}
 }
 
 // authError maps a token rejection to 401 and anything else to 503, so the
