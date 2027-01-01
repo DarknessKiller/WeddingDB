@@ -119,34 +119,19 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(seeded.map((m) => m.mutationId));
 	});
 
-	it('rejects instead of silently dropping a batch the locked merge cannot fit', async () => {
-		const map = new Map<string, string>();
-		let injected = false;
-		vi.stubGlobal('localStorage', {
-			get length() { return map.size; },
-			key: (i: number) => [...map.keys()][i] ?? null,
-			getItem: (k: string) => map.get(k) ?? null,
-			removeItem: (k: string) => void map.delete(k),
-			setItem: (k: string, v: string) => {
-				map.set(k, String(v));
-				if (k === 'offline_queue_w1' && !injected) {
-					injected = true;
-					// Another tab kept one of our two edits and filled the rest of the queue
-					// to the cap before the locked merge.
-					map.set(k, JSON.stringify([mutation(1), ...Array.from({ length: 499 }, (_, i) => mutation(1000 + i))]));
-				}
-			}
-		});
+	it('rejects instead of silently dropping a batch another tab already filled past the cap', async () => {
+		// Another tab's completed write holds m1 and filled the queue to the cap.
+		const seeded = [mutation(1), ...Array.from({ length: 499 }, (_, i) => mutation(1000 + i))];
+		localStorage.setItem('offline_queue_w1', JSON.stringify(seeded));
 		vi.stubGlobal('navigator', { locks: { request: (_k: string, cb: () => void) => Promise.resolve(cb()) } });
 		const { enqueueBatch, getQueue } = await import('./queue');
 
 		await expect(enqueueBatch('w1', [mutation(1), mutation(2)])).rejects.toThrow(/Offline queue full/);
 
-		// All-or-nothing: the caller keeps its own state, so nothing of the batch may sync later.
+		// All-or-nothing: the batch is refused before anything is buffered.
 		const left = getQueue('w1').map((m) => m.mutationId);
-		expect(left).not.toContain('m1');
 		expect(left).not.toContain('m2');
-		expect(left).toHaveLength(499);
+		expect(left).toHaveLength(500);
 	});
 
 	it('sends the queue in chunks of 100', async () => {
@@ -675,81 +660,39 @@ describe('offline queue storage', () => {
 		expect(vi.mocked(addToast)).toHaveBeenCalledWith('1 offline edit discarded: table full', 'error');
 	});
 
-	it('merges a mutation another tab writes while enqueue is saving', async () => {
-		const map = new Map<string, string>();
-		let injected = false;
-		vi.stubGlobal('localStorage', {
-			get length() { return map.size; },
-			key: (i: number) => [...map.keys()][i] ?? null,
-			getItem: (k: string) => map.get(k) ?? null,
-			removeItem: (k: string) => void map.delete(k),
-			setItem: (k: string, v: string) => {
-				map.set(k, String(v));
-				if (k === 'offline_queue_w1' && !injected) {
-					injected = true;
-					// Another tab's write lands between our read and our next read.
-					map.set(k, JSON.stringify([mutation(99)]));
-				}
-			}
-		});
+	it('keeps another tab\'s pending edit when both tabs queue without a lock', async () => {
+		// Another tab's pending buffer is a separate key, so its synchronous append
+		// and ours cannot overwrite each other.
+		localStorage.setItem('offline_pending_other-tab::w1', JSON.stringify([mutation(99)]));
 		const { enqueue, getQueue } = await import('./queue');
 
-		enqueue('w1', mutation(1));
-
-		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m99', 'm1']);
-	});
-
-	it('drops nothing when the cross-tab merge overflows the cap', async () => {
-		const map = new Map<string, string>();
-		let injected = false;
-		vi.stubGlobal('localStorage', {
-			get length() { return map.size; },
-			key: (i: number) => [...map.keys()][i] ?? null,
-			getItem: (k: string) => map.get(k) ?? null,
-			removeItem: (k: string) => void map.delete(k),
-			setItem: (k: string, v: string) => {
-				map.set(k, String(v));
-				if (k === 'offline_queue_w1' && !injected) {
-					injected = true;
-					// Another tab fills the queue to the cap between our write and re-read.
-					map.set(k, JSON.stringify(Array.from({ length: 500 }, (_, i) => mutation(1000 + i))));
-				}
-			}
-		});
-		vi.stubGlobal('navigator', {}); // no Web Locks: the fallback merge is the only rescue
-		const { enqueue, getQueue } = await import('./queue');
-
-		enqueue('w1', mutation(1));
+		await enqueue('w1', mutation(1));
 
 		const ids = getQueue('w1').map((m) => m.mutationId);
-		// The race can pass the cap by one; losing either tab's edit would be worse.
-		expect(ids).toHaveLength(501);
-		expect(ids[0]).toBe('m1000');
-		expect(ids.at(-1)).toBe('m1');
+		expect(ids).toHaveLength(2);
+		expect(ids).toContain('m99');
+		expect(ids).toContain('m1');
 	});
 
-	it('re-drops mutations another tab writes back while dequeuing', async () => {
-		const map = new Map<string, string>();
-		let armed = false;
-		let injected = false;
-		vi.stubGlobal('localStorage', {
-			get length() { return map.size; },
-			key: (i: number) => [...map.keys()][i] ?? null,
-			getItem: (k: string) => map.get(k) ?? null,
-			removeItem: (k: string) => void map.delete(k),
-			setItem: (k: string, v: string) => {
-				map.set(k, String(v));
-				if (armed && !injected && k === 'offline_queue_w1') {
-					injected = true;
-					map.set(k, JSON.stringify([mutation(1), mutation(2)]));
-				}
-			}
-		});
-		const { dequeueByIds, getQueue } = await import('./queue');
-		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
-		armed = true;
+	it('counts another tab\'s pending edits toward the cap', async () => {
+		// Another tab's buffer alone fills the queue to the cap.
+		const other = Array.from({ length: 500 }, (_, i) => mutation(1000 + i));
+		localStorage.setItem('offline_pending_other-tab::w1', JSON.stringify(other));
+		const { enqueue, getQueue } = await import('./queue');
 
-		dequeueByIds('w1', ['m1']);
+		expect(() => enqueue('w1', mutation(1))).toThrow(/Offline queue full/);
+		const ids = getQueue('w1').map((m) => m.mutationId);
+		expect(ids).toHaveLength(500);
+		expect(ids).not.toContain('m1');
+	});
+
+	it('does not let another tab\'s pending copy resurrect a dequeued mutation', async () => {
+		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
+		// Another tab's buffer still holds m1 (already dequeued here) plus its own m2.
+		localStorage.setItem('offline_pending_other-tab::w1', JSON.stringify([mutation(1), mutation(2)]));
+		const { dequeueByIds, getQueue } = await import('./queue');
+
+		await dequeueByIds('w1', ['m1']);
 
 		expect(getQueue('w1').map((m) => m.mutationId)).toEqual(['m2']);
 	});
