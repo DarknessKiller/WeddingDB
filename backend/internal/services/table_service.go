@@ -135,9 +135,10 @@ func (s *TableService) Delete(ctx context.Context, id, weddingID uuid.UUID) erro
 	}
 	if len(affected) > bulkResyncThreshold && s.sseHub != nil {
 		// One resync instead of a burst that would overflow every client's
-		// event buffer and force the same reconnect anyway.
+		// event buffer and force the same reconnect anyway. Published off the
+		// request path so a slow Redis cannot delay the response.
 		s.sseHub.reconnectWedding(weddingID)
-		s.sseHub.broadcastResync(context.Background(), weddingID)
+		go s.sseHub.broadcastResync(context.Background(), weddingID)
 	} else {
 		for i := range affected {
 			s.sseHub.publishGuest("update", &affected[i], weddingID)

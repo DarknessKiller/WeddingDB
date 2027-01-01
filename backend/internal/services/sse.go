@@ -144,6 +144,10 @@ type SSEHub struct {
 // guest writes.
 const ssePublishQueue = 1024
 
+// sseReadyTimeout bounds how long bootstrap and subscribeRedis wait for Redis
+// to confirm the hub's PSubscribe before giving up on it.
+const sseReadyTimeout = 5 * time.Second
+
 type publishRequest struct {
 	weddingID uuid.UUID
 	event     GuestEvent
@@ -160,10 +164,33 @@ func NewSSEHub(rdb *redis.Client) *SSEHub {
 	go hub.publishLoop()
 	select {
 	case <-hub.ready:
-	case <-time.After(5 * time.Second):
+	case <-time.After(sseReadyTimeout):
 		log.Printf("SSE: PSubscribe not ready after 5s; Publish will error until Redis recovers")
 	}
 	return hub
+}
+
+// waitSubscription blocks until the first *redis.Subscription arrives on ch,
+// ctx ends, the channel closes, or sseReadyTimeout passes. The hub is not ready
+// yet, so no client stream exists to receive anything before it.
+func (h *SSEHub) waitSubscription(ch <-chan interface{}) {
+	timer := time.NewTimer(sseReadyTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-timer.C:
+			return
+		case v, ok := <-ch:
+			if !ok {
+				return
+			}
+			if _, ok := v.(*redis.Subscription); ok {
+				return
+			}
+		}
+	}
 }
 
 // subscribeRedis listens on the wildcard Redis channel and fans out to local clients.
@@ -172,22 +199,26 @@ func (h *SSEHub) subscribeRedis() {
 	if subErr != nil {
 		log.Printf("SSE: PSubscribe failed: %v", subErr)
 	}
-	// Ping only writes to the subscriber connection, so a failure here means
-	// Redis was unreachable; it does not wait for the subscription to confirm.
+	// PSubscribe and Ping only write to the subscriber connection; neither waits
+	// for a reply, so a nil error does not mean Redis confirmed the subscription.
 	pingErr := h.pubsub.Ping(h.ctx)
 	if pingErr != nil {
 		log.Printf("SSE: PSubscribe ping failed: %v", pingErr)
 	}
-	close(h.ready)
 	// Subscriptions as well as messages: go-redis re-subscribes on its own after
 	// a dropped connection, and Channel() would hide that. Events published while
 	// the subscriber was down are lost, so a re-subscribe must close local
 	// streams and let each client reconnect and refetch a snapshot.
 	ch := h.pubsub.ChannelWithSubscriptions()
-	// After a failed Ping the first Subscription can come from a later reconnect,
-	// after clients joined, so it must close streams too. An extra close at boot
-	// costs one reconnect.
-	confirmed := pingErr != nil
+	// Clients can join as soon as ready closes, so only report ready once Redis
+	// confirmed this hub's own PSubscribe (the first *redis.Subscription); events
+	// lost before then have no client to stale. If a write failed, Redis is
+	// unreachable or the confirmation was lost: close ready now, and the first
+	// Subscription arriving below closes streams because clients may have joined.
+	if subErr == nil && pingErr == nil {
+		h.waitSubscription(ch)
+	}
+	close(h.ready)
 	for {
 		select {
 		case <-h.ctx.Done():
@@ -198,12 +229,11 @@ func (h *SSEHub) subscribeRedis() {
 			}
 			switch v := v.(type) {
 			case *redis.Subscription:
-				// The first one is this hub's own PSubscribe. A later one means
-				// go-redis re-subscribed after a drop, so the gap lost events.
-				if confirmed {
-					h.CloseStreams()
-				}
-				confirmed = true
+				// The boot confirmation was consumed above when the writes won.
+				// Any Subscription here means go-redis re-subscribed after a gap,
+				// so events published meanwhile are lost: close local streams and
+				// let each client reconnect and refetch a snapshot.
+				h.CloseStreams()
 			case *redis.Message:
 				wid := extractWeddingID(v.Channel)
 				if wid == uuid.Nil {

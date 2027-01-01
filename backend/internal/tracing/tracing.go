@@ -5,7 +5,6 @@ package tracing
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -43,10 +43,12 @@ func Setup(version string) (func(context.Context) error, bool) {
 	ctx := context.Background()
 
 	// Drop-on-failure: no retries, so a down collector can't balloon memory.
-	// Default endpoint is localhost:4318/v1/traces; overridable via the
-	// standard OTEL_EXPORTER_OTLP_ENDPOINT env var (path optional).
+	// Default endpoint is localhost:4318/v1/traces. Standard env vars override
+	// it: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is the full URL and takes
+	// precedence; OTEL_EXPORTER_OTLP_ENDPOINT is a base URL, so /v1/traces is
+	// appended when its path is empty (WithEndpointURL posts to / otherwise).
 	exporter, err := otlptracehttp.New(ctx,
-		otlptracehttp.WithEndpointURL(cmp.Or(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), "http://localhost:4318/v1/traces")),
+		otlptracehttp.WithEndpointURL(otlpTracesEndpoint()),
 		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{Enabled: false}),
 	)
 	if err != nil {
@@ -69,6 +71,29 @@ func Setup(version string) (func(context.Context) error, bool) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 
 	return tp.Shutdown, true
+}
+
+// otlpTracesEndpoint resolves the OTLP/HTTP traces URL. The standard
+// OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is used as-is and wins over the
+// OTEL_EXPORTER_OTLP_ENDPOINT base URL, which gets /v1/traces appended when it
+// carries no path. With neither set, it targets Jaeger's local collector.
+func otlpTracesEndpoint() string {
+	if ep := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")); ep != "" {
+		return ep
+	}
+	ep := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	if ep == "" {
+		return "http://localhost:4318/v1/traces"
+	}
+	u, err := url.Parse(ep)
+	if err != nil {
+		return ep
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/v1/traces"
+		return u.String()
+	}
+	return ep
 }
 
 // maxBodyLog caps captured request/response bodies; larger payloads record a
