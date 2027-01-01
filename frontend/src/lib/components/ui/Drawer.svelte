@@ -231,7 +231,12 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
 
   async function save() {
     triedSave = true;
-    if (Object.keys(guestFormErrors(form)).length) return;
+    if (Object.keys(guestFormErrors(form)).length) {
+      // Move focus to the first invalid field: the red text alone is easy to miss.
+      await tick();
+      panelEl?.querySelector<HTMLElement>('.drawer-body [aria-invalid="true"]')?.focus();
+      return;
+    }
     saving = true;
     let closed = false;
     try {
@@ -409,18 +414,18 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
           <div class="form-field">
             <label for="guest-name" class="form-label">Name</label>
             <input id="guest-name" bind:value={form.name} maxlength={LIMITS.name} required aria-invalid={!!errors.name} aria-describedby={errors.name ? 'guest-name-error' : undefined} class="form-input" />
-            {#if errors.name}<p id="guest-name-error" class="text-xs text-red-600 mt-1">{errors.name[0]}</p>{/if}
+            {#if errors.name}<p id="guest-name-error" role="alert" class="text-xs text-red-600 mt-1">{errors.name[0]}</p>{/if}
           </div>
           <div class="form-field">
             <label for="guest-email" class="form-label">Email</label>
             <input id="guest-email" type="email" bind:value={form.email} maxlength={LIMITS.email} aria-invalid={!!errors.email} aria-describedby={errors.email ? 'guest-email-error' : undefined} class="form-input" />
-            {#if errors.email}<p id="guest-email-error" class="text-xs text-red-600 mt-1">{errors.email[0]}</p>{/if}
+            {#if errors.email}<p id="guest-email-error" role="alert" class="text-xs text-red-600 mt-1">{errors.email[0]}</p>{/if}
           </div>
           <div class="form-row-2">
             <div class="form-field">
               <label for="guest-pax" class="form-label">Pax</label>
               <input id="guest-pax" type="number" min="1" max={LIMITS.guestPax} step="1" bind:value={form.pax} aria-invalid={!!errors.pax} aria-describedby={errors.pax ? 'guest-pax-error' : undefined} class="form-input" />
-              {#if errors.pax}<p id="guest-pax-error" class="text-xs text-red-600 mt-1">{errors.pax[0]}</p>{/if}
+              {#if errors.pax}<p id="guest-pax-error" role="alert" class="text-xs text-red-600 mt-1">{errors.pax[0]}</p>{/if}
             </div>
             <div class="form-field">
               <label for="guest-rsvp" class="form-label">RSVP</label>
@@ -446,6 +451,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
             <div class="dietary-chips">
               {#each DIETARY_OPTIONS as opt}
                 <button type="button"
+                  aria-pressed={form.dietary.includes(opt.id)}
                   onclick={() => { form.dietary = form.dietary.includes(opt.id) ? form.dietary.filter(d => d !== opt.id) : [...form.dietary, opt.id]; }}
                   class={cn("dietary-chip", form.dietary.includes(opt.id) ? "dietary-chip-active" : "")}
                 >{opt.label}</button>
@@ -455,7 +461,7 @@ import ArrowUpDown from 'lucide-svelte/icons/arrow-up-down';
           <div class="form-field">
             <label for="guest-angbao" class="form-label">Angbao Amount (RM)</label>
             <input id="guest-angbao" type="number" min="0" max={LIMITS.angbaoAmt} step="1" bind:value={form.angbaoAmt} placeholder="0" aria-invalid={!!errors.angbaoAmt} aria-describedby={errors.angbaoAmt ? 'guest-angbao-error' : undefined} class="form-input" />
-            {#if errors.angbaoAmt}<p id="guest-angbao-error" class="text-xs text-red-600 mt-1">{errors.angbaoAmt[0]}</p>{/if}
+            {#if errors.angbaoAmt}<p id="guest-angbao-error" role="alert" class="text-xs text-red-600 mt-1">{errors.angbaoAmt[0]}</p>{/if}
           </div>
           <div class="form-field">
             <label for="guest-gift" class="form-label">Gift Item</label>

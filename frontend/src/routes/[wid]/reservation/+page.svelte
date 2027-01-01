@@ -216,6 +216,9 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   }
 
   function validate() {
+    // The API rejects a whitespace-only name and stores a padded one verbatim;
+    // trim here so validation, submit and the toast all see the same value.
+    form.name = form.name.trim();
     form.pax = clampPax(form.pax);
     const fieldErrors: Record<string, string> = {};
     const result = schema.safeParse(form);

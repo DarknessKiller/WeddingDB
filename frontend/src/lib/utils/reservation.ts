@@ -3,7 +3,7 @@ import { LIMITS } from './limits.ts';
 
 /** Reservation form schema; the caps mirror the guest create endpoint. */
 export const reservationSchema = z.object({
-	name: z.string().min(1, 'Name is required').max(LIMITS.name),
+	name: z.string().trim().min(1, 'Name is required').max(LIMITS.name),
 	email: z.string().email('Invalid email').max(LIMITS.email).optional().or(z.literal('')),
 	pax: z.number().min(1, 'At least 1 guest').max(LIMITS.guestPax, `Max ${LIMITS.guestPax} guests`),
 	rsvp: z.enum(['confirmed', 'pending', 'declined']),

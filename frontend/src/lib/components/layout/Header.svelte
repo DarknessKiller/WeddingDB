@@ -16,9 +16,11 @@ import LogOut from 'lucide-svelte/icons/log-out';
     '/search': 'Reception Check-In',
     '/kiosk': 'Kiosk Mode',
     '/reservation': 'Reservations',
+    '/reports': 'Reports',
     '/tables': 'Table Management',
     '/settings': 'Settings',
     '/users': 'User Management',
+    '/weddings': 'Weddings',
   };
 
   // Routes live under /{wid}/..., so match on the last path segment.

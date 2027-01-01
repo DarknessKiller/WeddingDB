@@ -16,6 +16,18 @@ describe('reservationSchema pax', () => {
 	});
 });
 
+describe('reservationSchema name', () => {
+	it('rejects a whitespace-only name the API refuses', () => {
+		expect(reservationSchema.safeParse({ ...base, name: '   ' }).success).toBe(false);
+	});
+
+	it('trims surrounding spaces so the API stores the bare name', () => {
+		const result = reservationSchema.safeParse({ ...base, name: '  Alice  ' });
+		expect(result.success).toBe(true);
+		if (result.success) expect(result.data.name).toBe('Alice');
+	});
+});
+
 describe('seatSelectionError', () => {
 	it('requires seats when a table is chosen', () => {
 		expect(seatSelectionError({ tableId: 't1', pax: 2 })).toBe('Select at least one seat');
