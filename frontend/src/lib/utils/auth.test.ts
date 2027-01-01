@@ -36,12 +36,18 @@ describe('validateToken session end', () => {
 		setAuth('dead-access', '', 'admin', 'A');
 		seedGuests([toGuest({ id: 'g1', name: 'A', email: 'a@b.c', pax: 1, rsvp: 'pending', isVip: false, notes: '', dietary: [], tableId: null, seatNum: null, checkedInAt: null, angbaoAmt: 88, giftItem: null })]);
 		localStorage.setItem('offline_cache_w1', '[{"email":"a@b.c","angbaoAmount":88}]');
+		localStorage.setItem('kiosk_cache_w1', '[{"name":"Alice"}]');
+		localStorage.setItem('kiosk_layout_w1', '{"tables":[]}');
+		localStorage.setItem('weddingdb_show_seat_numbers_w1', 'true');
 
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401 } as Response));
 		const { validateToken } = await import('./auth.ts');
 		expect(await validateToken()).toBe(false);
 
 		expect(localStorage.getItem('offline_cache_w1')).toBeNull();
+		expect(localStorage.getItem('kiosk_cache_w1')).toBeNull();
+		expect(localStorage.getItem('kiosk_layout_w1')).toBeNull();
+		expect(localStorage.getItem('weddingdb_show_seat_numbers_w1')).toBeNull();
 		expect(guestList).toBeDefined();
 		const { get } = await import('svelte/store');
 		expect(get(guestList)).toEqual([]);

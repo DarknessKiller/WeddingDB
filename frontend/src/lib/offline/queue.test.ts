@@ -345,6 +345,32 @@ describe('offline queue storage', () => {
 		expect(getQueue('w1')).toEqual([]);
 	});
 
+	it('does not reject when blocked storage refuses the owner bookkeeping on login', async () => {
+		const { claimQueues } = await import('./queue');
+		const denied = () => { throw new DOMException('denied', 'SecurityError'); };
+		vi.stubGlobal('localStorage', {
+			get length() { return denied(); },
+			key: denied,
+			getItem: denied,
+			setItem: denied,
+			removeItem: denied
+		});
+
+		// Login awaits claimQueues before navigating: a storage error must not strand it.
+		await expect(claimQueues('id-a', 'alice@x.io', () => true)).resolves.toBeUndefined();
+	});
+
+	it('does not reject when a full disk refuses the owner bookkeeping on login', async () => {
+		const { claimQueues } = await import('./queue');
+		const base = memoryStorage();
+		vi.stubGlobal('localStorage', {
+			...base,
+			setItem: () => { throw new DOMException('full', 'QuotaExceededError'); }
+		});
+
+		await expect(claimQueues('id-a', 'alice@x.io', () => true)).resolves.toBeUndefined();
+	});
+
 	it('drains under a cross-tab lock and reads the queue inside it', async () => {
 		let release!: () => void;
 		const gate = new Promise<void>((r) => (release = r));
@@ -595,16 +621,42 @@ describe('offline queue storage', () => {
 		expect(JSON.parse(localStorage.getItem('kiosk_cache_w1') as string)).toEqual([{ id: 'g1' }]);
 	});
 
-	it('removeKioskCache drops only the deleted wedding kiosk cache', async () => {
+	it('caches the public kiosk layout and reads it back', async () => {
+		const { cacheLayout, loadCachedLayout } = await import('./queue');
+		const layout = { tables: [{ id: 't1', name: 'Table 1' }], elements: [], hallWidth: 800, hallHeight: 600 };
+
+		cacheLayout('w1', layout);
+
+		expect(JSON.parse(localStorage.getItem('kiosk_layout_w1') as string)).toEqual(layout);
+		expect(loadCachedLayout('w1')).toEqual(layout);
+		expect(loadCachedLayout('w2')).toBeNull();
+	});
+
+	it('does not rewrite an unchanged kiosk layout', async () => {
+		const { cacheLayout } = await import('./queue');
+		const setItem = vi.spyOn(localStorage, 'setItem');
+		const layout = { tables: [], elements: [], hallWidth: 800, hallHeight: 600 };
+
+		cacheLayout('w1', layout);
+		cacheLayout('w1', { ...layout });
+
+		expect(setItem).toHaveBeenCalledTimes(1);
+	});
+
+	it('removeKioskCache drops only the deleted wedding kiosk cache and layout', async () => {
 		const { removeKioskCache } = await import('./queue');
 		localStorage.setItem('kiosk_cache_w1', '[]');
 		localStorage.setItem('kiosk_cache_w2', '[]');
+		localStorage.setItem('kiosk_layout_w1', '{"tables":[]}');
+		localStorage.setItem('kiosk_layout_w2', '{"tables":[]}');
 		localStorage.setItem('offline_queue_w1', JSON.stringify([mutation(1)]));
 
 		removeKioskCache('w1');
 
 		expect(localStorage.getItem('kiosk_cache_w1')).toBeNull();
+		expect(localStorage.getItem('kiosk_layout_w1')).toBeNull();
 		expect(localStorage.getItem('kiosk_cache_w2')).toBe('[]');
+		expect(localStorage.getItem('kiosk_layout_w2')).toBe('{"tables":[]}');
 		expect(localStorage.getItem('offline_queue_w1')).not.toBeNull();
 	});
 

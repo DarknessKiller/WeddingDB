@@ -6,6 +6,7 @@
   import { LIMITS } from '#lib/utils/limits.ts';
   import { parseWeddingDate } from '#lib/utils/date.ts';
   import { claimQueues } from '#lib/offline/queue.ts';
+  import { createRefresher } from '#lib/api/client.ts';
   import Eye from 'lucide-svelte/icons/eye';
 import EyeOff from 'lucide-svelte/icons/eye-off';
 import LogIn from 'lucide-svelte/icons/log-in';
@@ -29,6 +30,30 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
   let newDate = $state('');
   let creating = $state(false);
 
+  // The picker's tokens are in-memory until a wedding is chosen; refresh goes
+  // through the same refresh path as the session (client.ts createRefresher).
+  function pickerExpired() {
+    loginAccessToken = '';
+    loginRefreshToken = '';
+    step = 'login';
+    showCreate = false;
+    addToast('Session expired, sign in again', 'error');
+  }
+  const pickerRefresh = createRefresher({
+    tokens: () => ({ accessToken: loginAccessToken || null, refreshToken: loginRefreshToken || null }),
+    refreshed: (data) => {
+      loginAccessToken = data.accessToken;
+      loginRefreshToken = data.refreshToken;
+      if (data.forcePasswordChange) {
+        setAuth(data.accessToken, data.refreshToken, data.role ?? loginRole, data.name ?? loginName);
+        goto('/change-password?forced=1', { replaceState: true });
+        return false;
+      }
+      return true;
+    },
+    rejected: pickerExpired
+  });
+
   // The login access token lives 15 minutes, and the picker can sit open longer.
   // On a 401, refresh once and resend; a dead refresh token sends the user back
   // to the login form. Null means the session is gone and the user was told.
@@ -38,28 +63,21 @@ import ChevronRight from 'lucide-svelte/icons/chevron-right';
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${loginAccessToken}` },
       body: JSON.stringify(body(loginRefreshToken))
     });
-    const res = await send();
+    const used = loginAccessToken;
+    let res = await send();
     if (res.status !== 401) return res;
-    const r = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      // The backend blacklists the replaced access token's jti only off this header.
-      headers: {
-        'Content-Type': 'application/json',
-        ...(loginAccessToken ? { Authorization: `Bearer ${loginAccessToken}` } : {})
-      },
-      body: JSON.stringify({ refreshToken: loginRefreshToken })
-    });
-    if (r.ok) {
-      const data = await r.json();
-      loginAccessToken = data.accessToken;
-      loginRefreshToken = data.refreshToken;
-      return send();
+    // Another picker request already refreshed: retry with the current token
+    // instead of rotating again, which blacklists the token the retry uses.
+    if (loginAccessToken && loginAccessToken !== used) {
+      res = await send();
+      if (res.status !== 401) return res;
     }
-    if (r.status !== 401) return res;
-    step = 'login';
-    showCreate = false;
-    addToast('Session expired, sign in again', 'error');
-    return null;
+    if (!loginRefreshToken) {
+      pickerExpired();
+      return null;
+    }
+    if (!(await pickerRefresh())) return null;
+    return send();
   }
 
   async function handleCreateWedding() {

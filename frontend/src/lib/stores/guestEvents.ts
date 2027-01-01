@@ -37,6 +37,9 @@ const serverUpdatedAt = new Map<string, Date>();
 const deleted = new Set<string>();
 
 const CACHE_PREFIX = 'offline_cache_';
+// Also cleared on sign-out / account switch: the kiosk's public guest list, its
+// cached hall layout, and the per-wedding seat-number flag.
+const CLEARED_PREFIXES = [CACHE_PREFIX, 'kiosk_cache_', 'kiosk_layout_', 'weddingdb_show_seat_numbers_'];
 
 let initialized = false;
 // One toast per session: a full disk rejects every seed the same way.
@@ -236,7 +239,8 @@ export function clearGuestStores() {
 }
 
 /**
- * Drop every cached guest list (they hold emails, notes and angbao amounts).
+ * Drop every cached guest list (they hold emails, notes and angbao amounts),
+ * along with the kiosk's cached guest list/layout and seat-number flags.
  * Queued edits are kept: they belong to the offline queue, not the cache.
  */
 export function clearGuestCaches() {
@@ -245,7 +249,7 @@ export function clearGuestCaches() {
 		const keys: string[] = [];
 		for (let i = 0; i < localStorage.length; i++) {
 			const k = localStorage.key(i);
-			if (k?.startsWith(CACHE_PREFIX)) keys.push(k);
+			if (k && CLEARED_PREFIXES.some((p) => k.startsWith(p))) keys.push(k);
 		}
 		keys.forEach((k) => localStorage.removeItem(k));
 	} catch {}

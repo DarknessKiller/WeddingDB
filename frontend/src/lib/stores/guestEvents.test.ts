@@ -281,16 +281,22 @@ describe('stale wedding data', () => {
 		expect(get(tableOccupancy).size).toBe(0);
 	});
 
-	it('clearGuestCaches drops cached guest lists but keeps queued offline edits', async () => {
+	it('clearGuestCaches drops cached guest lists, kiosk caches and seat-number flags but keeps queued offline edits', async () => {
 		const store = stubStorage();
 		try {
 			const { seedGuests, clearGuestCaches } = await freshModule();
 			seedGuests([makeGuest({ email: 'a@b.c' })], WID);
 			store.set('offline_queue_w1', '[{"mutationId":"m1"}]');
+			store.set('kiosk_cache_w1', '[{"id":"g1"}]');
+			store.set('kiosk_layout_w1', '{"tables":[]}');
+			store.set('weddingdb_show_seat_numbers_w1', 'true');
 
 			clearGuestCaches();
 
 			expect(store.has('offline_cache_w1')).toBe(false);
+			expect(store.has('kiosk_cache_w1')).toBe(false);
+			expect(store.has('kiosk_layout_w1')).toBe(false);
+			expect(store.has('weddingdb_show_seat_numbers_w1')).toBe(false);
 			expect(store.has('offline_queue_w1')).toBe(true);
 		} finally { vi.unstubAllGlobals(); }
 	});

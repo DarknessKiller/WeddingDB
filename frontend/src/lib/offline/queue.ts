@@ -19,6 +19,9 @@ export interface QueuedMutation {
 function qkey(wid: string) { return `offline_queue_${wid}`; }
 // Kiosk only: public rows must not overwrite the staff cache (offline_cache_{wid}).
 function ckey(wid: string) { return `kiosk_cache_${wid}`; }
+// The hall layout cached alongside the kiosk guest list: public rows carry only
+// a table id, so offline they cannot be mapped to table names without it.
+function lkey(wid: string) { return `kiosk_layout_${wid}`; }
 
 // Synchronous durability without a cross-tab lost update: an edit is first
 // appended to this tab's own pending buffer (a key only this tab writes, so the
@@ -305,24 +308,39 @@ export function removeQueue(wid: string): void | Promise<void> {
 	write();
 }
 
-/** Drop one wedding's kiosk cache. The wedding is gone, so its public list must go too. */
+/** Drop one wedding's kiosk caches. The wedding is gone, so its public data must go too. */
 export function removeKioskCache(wid: string) {
 	try { localStorage.removeItem(ckey(wid)); } catch {}
+	try { localStorage.removeItem(lkey(wid)); } catch {}
+}
+
+function cacheJson(key: string, value: unknown) {
+	try {
+		const v = JSON.stringify(value);
+		// The kiosk re-caches on every poll: an unchanged payload must not rewrite storage.
+		if (v === localStorage.getItem(key)) return;
+		localStorage.setItem(key, v);
+	} catch {}
+}
+function loadJson<T>(key: string): T | null {
+	try {
+		const v = localStorage.getItem(key);
+		return v ? JSON.parse(v) as T : null;
+	} catch { return null; }
 }
 
 export function cacheGuests(wid: string, guests: unknown[]) {
-	try {
-		const v = JSON.stringify(guests);
-		// The kiosk re-caches on every poll: an unchanged list must not rewrite storage.
-		if (v === localStorage.getItem(ckey(wid))) return;
-		localStorage.setItem(ckey(wid), v);
-	} catch {}
+	cacheJson(ckey(wid), guests);
 }
 export function loadCachedGuests<T>(wid: string): T[] | null {
-	try {
-		const v = localStorage.getItem(ckey(wid));
-		return v ? JSON.parse(v) as T[] : null;
-	} catch { return null; }
+	return loadJson<T[]>(ckey(wid));
+}
+/** Cache the public hall layout so cached guests still resolve to table names offline. */
+export function cacheLayout(wid: string, layout: unknown) {
+	cacheJson(lkey(wid), layout);
+}
+export function loadCachedLayout<T>(wid: string): T | null {
+	return loadJson<T>(lkey(wid));
 }
 
 // The backend caps request bodies at 1 MiB, so the queue goes up in chunks.
@@ -501,7 +519,10 @@ export async function claimQueues(
 	confirmDiscard: (left: number, prevOwner: string) => boolean
 ): Promise<void> {
 	if (typeof window === 'undefined' || !ownerId) return;
-	const prev = localStorage.getItem(OWNER_KEY);
+	// Storage failures (full disk, blocked storage) must not reject: login awaits
+	// this before navigating, and the owner bookkeeping is not worth stranding on.
+	let prev: string | null = null;
+	try { prev = localStorage.getItem(OWNER_KEY); } catch {}
 	if (prev && prev !== ownerId) {
 		for (const wid of queuedWeddings()) {
 			try { await syncQueue(wid); } catch {}
@@ -511,7 +532,8 @@ export async function claimQueues(
 		// dialog is open must survive it, so only these ids may go.
 		const counted = new Map(left.map((wid) => [wid, new Set(getQueue(wid).map((m) => m.mutationId))]));
 		const count = [...counted.values()].reduce((n, s) => n + s.size, 0);
-		const prevLabel = localStorage.getItem(OWNER_LABEL_KEY) || 'the previous account';
+		let prevLabel = 'the previous account';
+		try { prevLabel = localStorage.getItem(OWNER_LABEL_KEY) || prevLabel; } catch {}
 		// The previous account's cached guest lists hold emails and angbao amounts.
 		// Caches are not edits: they go even when the discard is declined.
 		clearGuestCaches();
@@ -522,8 +544,10 @@ export async function claimQueues(
 			notifyChanged();
 		}
 	}
-	localStorage.setItem(OWNER_KEY, ownerId);
-	localStorage.setItem(OWNER_LABEL_KEY, maskEmail(email));
+	try {
+		localStorage.setItem(OWNER_KEY, ownerId);
+		localStorage.setItem(OWNER_LABEL_KEY, maskEmail(email));
+	} catch {}
 }
 
 /** Drop the mutations counted before the confirm, keeping any queued since. */
