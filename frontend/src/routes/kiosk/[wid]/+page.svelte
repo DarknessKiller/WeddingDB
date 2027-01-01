@@ -3,7 +3,7 @@
   import { publicListGuests, isKioskRefusal } from '#lib/api/public.ts';
   import { getPublicLayout } from '#lib/api/layout.ts';
   import { withTimeout, useCachedFallback } from '#lib/api/client.ts';
-  import { cacheGuests, loadCachedGuests, removeKioskCache } from '#lib/offline/queue.ts';
+  import { cacheGuests, cacheLayout, loadCachedGuests, loadCachedLayout, removeKioskCache } from '#lib/offline/queue.ts';
   import { rankGuests } from '#lib/utils/guestSearch.ts';
   import { cn, getInitials } from '#lib/utils/index.ts';
   import { formatSeatRange, formatPartySize } from '#lib/utils/seat.ts';
@@ -23,7 +23,7 @@ import X from 'lucide-svelte/icons/x';
   import { page } from '$app/state';
   import { setWeddingId } from '#lib/stores/weddingId.ts';
   import { showSeatNumbers, setShowSeatNumbers } from '#lib/stores/index.ts';
-  import type { Guest, BanquetTable, HallElement } from '#lib/types/index.ts';
+  import type { Guest, BanquetTable, HallElement, HallLayoutData } from '#lib/types/index.ts';
 
   let guestsLoading = $state(true);
   let guestsError = $state(false);
@@ -48,15 +48,26 @@ import X from 'lucide-svelte/icons/x';
     layoutInFlight = true;
     const req = ++layoutRequest;
     const signal = pageAbort.signal;
+    const wid = page.params.wid ?? '';
     // Polls must not flip the loaded layout back to loading.
     if (!layoutLoaded) layoutLoading = true;
     try {
-      const l = await getPublicLayout(page.params.wid ?? '', { signal });
+      const l = await getPublicLayout(wid, { signal });
       if (signal.aborted || req !== layoutRequest) return;
       tables = l.tables; elements = l.elements; hallWidth = l.hallWidth; hallHeight = l.hallHeight;
       layoutLoaded = true; layoutError = false;
-    } catch {
+      cacheLayout(wid, l);
+    } catch (e) {
       if (signal.aborted || req !== layoutRequest) return;
+      // Offline: the cached layout still maps the cached guest list to table names.
+      // The stale chip (layoutError && layoutLoaded) marks it as cached.
+      if (!layoutLoaded && useCachedFallback(true, e)) {
+        const cached = loadCachedLayout<HallLayoutData>(wid);
+        if (cached) {
+          tables = cached.tables; elements = cached.elements; hallWidth = cached.hallWidth; hallHeight = cached.hallHeight;
+          layoutLoaded = true;
+        }
+      }
       layoutError = true;
     }
     finally {
@@ -219,7 +230,7 @@ import X from 'lucide-svelte/icons/x';
   }
 
   // Kiosk customization
-  const DEFAULT_DESCRIPTION = 'Enter your name to find your table and seat';
+  const DEFAULT_DESCRIPTION = '请输入姓名查找桌号与座位 / Enter your name to find your table and seat';
   let kioskDescription = $state(DEFAULT_DESCRIPTION);
   let kioskLogoUrl = $state('');
   let kioskBackgroundUrl = $state('');
@@ -245,6 +256,9 @@ import X from 'lucide-svelte/icons/x';
   let sheetAnimFrame = $state(0);
   let prefersReducedMotion = $state(false);
   let mqHandler: ((e: MediaQueryListEvent) => void) | null = null;
+  // Keep the MediaQueryList returned by onMount: matchMedia returns a new
+  // object per call, so removeEventListener must run on the same instance.
+  let reducedMotionMq: MediaQueryList | null = null;
 
   // Sheet collapsed state (peek mode)
   let sheetCollapsed = $state(false);
@@ -289,10 +303,10 @@ import X from 'lucide-svelte/icons/x';
   function onFullscreenChange() { isFullscreen = !!document.fullscreenElement; }
 
   onMount(() => {
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    prefersReducedMotion = mq.matches;
+    reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    prefersReducedMotion = reducedMotionMq.matches;
     mqHandler = (e: MediaQueryListEvent) => prefersReducedMotion = e.matches;
-    mq.addEventListener('change', mqHandler);
+    reducedMotionMq.addEventListener('change', mqHandler);
 
     const wid = page.params.wid ?? '';
     if (wid) setWeddingId(wid);
@@ -317,10 +331,11 @@ import X from 'lucide-svelte/icons/x';
     pageAbort = new AbortController(); // fresh controller if component remounts
     document.removeEventListener('visibilitychange', onKioskVisible);
     document.removeEventListener('fullscreenchange', onFullscreenChange);
-    if (mqHandler) {
-      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-      mq.removeEventListener('change', mqHandler);
+    if (reducedMotionMq && mqHandler) {
+      reducedMotionMq.removeEventListener('change', mqHandler);
     }
+    reducedMotionMq = null;
+    mqHandler = null;
   });
 
   function toggleFullscreen() {
@@ -395,7 +410,10 @@ import X from 'lucide-svelte/icons/x';
     }
   }
 
-  function onSheetPointerUp() {
+  function onSheetPointerUp(e: PointerEvent) {
+    // The handle sits inside the map view: do not let its pointerup reach
+    // onMapPointerUp, whose swipe start may be stale from an earlier touch.
+    e.stopPropagation();
     if (!sheetDragging) return;
     sheetDragging = false;
 
@@ -497,7 +515,7 @@ import X from 'lucide-svelte/icons/x';
           <button
             class="back-btn"
             onclick={backToSearch}
-            aria-label="Back to search"
+            aria-label="返回搜索 / Back to search"
           >
             <ArrowLeft class="icon-sm" />
           </button>
@@ -518,10 +536,10 @@ import X from 'lucide-svelte/icons/x';
 
       <div class="top-bar-right">
         {#if showingCachedGuests || (guestsError && guestsLoaded) || (layoutError && layoutLoaded)}
-          <span class="offline-chip" title="Showing the last saved guest list">Stale data</span>
-          <button class="retry-btn" onclick={retry}>Retry</button>
+          <span class="offline-chip" title="显示上次保存的宾客名单 / Showing the last saved guest list"><span lang="zh">旧数据</span> / Stale data</span>
+          <button class="retry-btn" onclick={retry}><span lang="zh">重试</span> / Retry</button>
         {/if}
-        <button class="icon-btn" onclick={toggleFullscreen} aria-label="Toggle fullscreen">
+        <button class="icon-btn" onclick={toggleFullscreen} aria-label="切换全屏 / Toggle fullscreen">
           {#if isFullscreen}
             <Minimize class="icon-sm" />
           {:else}
@@ -555,11 +573,11 @@ import X from 'lucide-svelte/icons/x';
 
       <!-- Bottom Sheet — translucent material with drag -->
       {#if layoutLoading && !layoutLoaded}
-        <div class="bottom-sheet sheet-content" role="status">Loading seating…</div>
+        <div class="bottom-sheet sheet-content" role="status"><span lang="zh">座位加载中…</span> / Loading seating…</div>
       {:else if layoutError && !layoutLoaded}
-        <div class="bottom-sheet sheet-content" role="alert">Seating could not load. <button class="retry-btn" onclick={retry}>Retry</button></div>
+        <div class="bottom-sheet sheet-content" role="alert"><span lang="zh">座位信息加载失败。</span> / Seating could not load. <button class="retry-btn" onclick={retry}><span lang="zh">重试</span> / Retry</button></div>
       {:else if (layoutLoading || layoutError) && !hasValidTable}
-        <div class="bottom-sheet sheet-content" role="status">Seating is not current. <button class="retry-btn" onclick={retry}>Retry</button></div>
+        <div class="bottom-sheet sheet-content" role="status"><span lang="zh">座位信息已过期。</span> / Seating is not current. <button class="retry-btn" onclick={retry}><span lang="zh">重试</span> / Retry</button></div>
       {:else if hasValidTable}
         <div
           class="bottom-sheet"
@@ -567,9 +585,9 @@ import X from 'lucide-svelte/icons/x';
           class:sheet-collapsed={sheetCollapsed}
           style="transform: translateY({sheetY}px); transition: {sheetDragging || sheetAnimFrame || prefersReducedMotion ? 'none' : `transform 350ms ${SPRING_EASE}`};"
         >
-          <button type="button" class="sheet-handle" aria-label="Toggle seating details" aria-expanded={!sheetCollapsed}
+          <button type="button" class="sheet-handle" aria-label="展开或收起座位详情 / Toggle seating details" aria-expanded={!sheetCollapsed}
             onpointerdown={onSheetPointerDown} onpointermove={onSheetPointerMove} onpointerup={onSheetPointerUp}
-            onpointercancel={() => { sheetDragging = false; animateSheetTo(0, 0); }}
+            onpointercancel={(e) => { e.stopPropagation(); sheetDragging = false; animateSheetTo(0, 0); }}
             onclick={() => { if (!handleMoved) sheetCollapsed = !sheetCollapsed; }}>
             <span class="handle-bar"></span>
           </button>
@@ -584,7 +602,7 @@ import X from 'lucide-svelte/icons/x';
               </div>
               <div class="guest-info">
                 <div class="guest-name-row">
-                  <span class="guest-name">{selectedGuest.name}</span>
+                  <span class="guest-name" lang="zh">{selectedGuest.name}</span>
                   {#if selectedGuest.isVip}
                     <Star class="icon-xs text-gold fill-gold" />
                   {/if}
@@ -598,7 +616,7 @@ import X from 'lucide-svelte/icons/x';
             {#if !sheetCollapsed}
               <div class="seat-display" in:fly={{ y: 12, duration: 200 }}>
                 <div class="seat-block">
-                  <div class="seat-label">Table</div>
+                  <div class="seat-label"><span lang="zh">餐桌</span> Table</div>
                   <div class="seat-value seat-value-large seat-value-accent">{selectedTableValue}</div>
                   {#if selectedTable?.isVip}
                     <span class="vip-tag">★ VIP</span>
@@ -607,41 +625,41 @@ import X from 'lucide-svelte/icons/x';
                 {#if $showSeatNumbers}
                   <div class="seat-divider"></div>
                   <div class="seat-block">
-                    <div class="seat-label">Seats</div>
+                    <div class="seat-label"><span lang="zh">座位</span> Seats</div>
                     <div class="seat-value seat-value-large">{formatSeatRange(selectedGuest.seatNumber, selectedGuest.pax, false)}</div>
                   </div>
                 {/if}
                 <div class="seat-divider"></div>
                 <div class="seat-block">
-                  <div class="seat-label">Guests</div>
+                  <div class="seat-label"><span lang="zh">人数</span> Guests</div>
                   <div class="seat-value seat-value-large">{selectedGuest.pax}</div>
                 </div>
               </div>
 
               <div class="sheet-hint">
                 <MapPin class="icon-xs" />
-                <span>Look for the highlighted table on the map</span>
+                <span><span lang="zh">请在图上查找高亮的餐桌。</span> Look for the highlighted table on the map</span>
               </div>
             {/if}
           </div>
         </div>
       {:else if seatTableMissing}
         <div class="bottom-sheet sheet-content" role="status">
-          Seating is updating. Please ask the reception desk.
-          <button class="retry-btn" onclick={retry}>Retry</button>
+          <span lang="zh">座位信息更新中，请咨询接待台。</span> / Seating is updating. Please ask the reception desk.
+          <button class="retry-btn" onclick={retry}><span lang="zh">重试</span> / Retry</button>
         </div>
       {:else}
         <div class="bottom-sheet" style="transform: translateY({sheetY}px);">
-          <button type="button" class="sheet-handle" aria-label="Toggle seating details" aria-expanded={!sheetCollapsed}
+          <button type="button" class="sheet-handle" aria-label="展开或收起座位详情 / Toggle seating details" aria-expanded={!sheetCollapsed}
             onpointerdown={onSheetPointerDown} onpointermove={onSheetPointerMove} onpointerup={onSheetPointerUp}
-            onpointercancel={() => { sheetDragging = false; animateSheetTo(0, 0); }}
+            onpointercancel={(e) => { e.stopPropagation(); sheetDragging = false; animateSheetTo(0, 0); }}
             onclick={() => { if (!handleMoved) sheetCollapsed = !sheetCollapsed; }}>
             <span class="handle-bar"></span>
           </button>
           <div class="sheet-content sheet-empty" hidden={sheetCollapsed}>
             <MapPin class="icon-lg text-gray-500" />
-            <h3 class="font-bold text-gray-900 mb-1">No Seat Assigned</h3>
-            <p class="text-sm text-gray-500">Please see the reception desk for seating.</p>
+            <h3 class="font-bold text-gray-900 mb-1"><span lang="zh">未安排座位</span> / No Seat Assigned</h3>
+            <p class="text-sm text-gray-500"><span lang="zh">请前往接待台查询座位。</span> / Please see the reception desk for seating.</p>
           </div>
         </div>
       {/if}
@@ -690,29 +708,29 @@ import X from 'lucide-svelte/icons/x';
           <!-- svelte-ignore a11y_autofocus -->
           <input
             type="text"
-            aria-label="Search your name"
-            placeholder="Type your name..."
+            aria-label="搜索姓名 / Search your name"
+            placeholder="输入姓名… / Type your name..."
             bind:value={query}
             class="search-input"
             bind:this={searchInput}
             autofocus
           />
           {#if query}
-            <button class="search-clear" onclick={clearSearch} aria-label="Clear search">
+            <button class="search-clear" onclick={clearSearch} aria-label="清除搜索 / Clear search">
               <X class="icon-sm" />
             </button>
           {/if}
         </div>
 
         <!-- Results -->
-        <p class="sr-only" role="status">{query.trim() ? `${results.length} results` : ''}</p>
+        <p class="sr-only" role="status">{query.trim() ? `找到 ${results.length} 位宾客 / ${results.length} results` : ''}</p>
         {#if guestsLoading && !guestsLoaded && !allGuests.length}
-          <p role="status">Loading guests…</p>
+          <p role="status"><span lang="zh">宾客加载中…</span> / Loading guests…</p>
         {:else if guestsError && !allGuests.length}
           <div class="empty-state" role="alert">
-            <p class="font-medium">Guest list could not load</p>
-            <p class="text-sm mt-1 text-gray-500">Check the connection, then try again.</p>
-            <button class="retry-btn" onclick={retry}>Retry</button>
+            <p class="font-medium"><span lang="zh">宾客名单加载失败</span> / Guest list could not load</p>
+            <p class="text-sm mt-1 text-gray-500"><span lang="zh">请检查网络连接后重试。</span> Check the connection, then try again.</p>
+            <button class="retry-btn" onclick={retry}><span lang="zh">重试</span> / Retry</button>
           </div>
         {:else if results.length > 0}
           <div class="results-list">
@@ -730,7 +748,7 @@ import X from 'lucide-svelte/icons/x';
                 </div>
                 <div class="result-info">
                   <div class="result-name-row">
-                    <span class="result-name">{guest.name}</span>
+                    <span class="result-name" lang="zh">{guest.name}</span>
                     {#if guest.isVip}
                       <Star class="icon-xs text-gold fill-gold" />
                     {/if}
@@ -738,11 +756,11 @@ import X from 'lucide-svelte/icons/x';
                   <div class="result-meta">
                     {#if guest.tableId}
                       {@const label = tableName(guest.tableId, tables, '')}
-                      <span class="meta-item"><MapPin class="icon-xs" />{label ? withTablePrefix(label) : 'Seating is updating'}</span>
+                      <span class="meta-item"><MapPin class="icon-xs" />{label ? withTablePrefix(label) : '座位信息更新中 / Seating is updating'}</span>
                       {#if $showSeatNumbers}<span class="meta-item">{formatSeatRange(guest.seatNumber, guest.pax)}</span>{/if}
                       <span class="meta-item">{formatPartySize(guest.pax)}</span>
                     {:else}
-                      <span class="meta-item text-gray-500">Ask at the reception desk</span>
+                      <span class="meta-item text-gray-500"><span lang="zh">请咨询接待台</span> / Ask at the reception desk</span>
                     {/if}
                   </div>
                 </div>
@@ -752,24 +770,24 @@ import X from 'lucide-svelte/icons/x';
               </button>
             {/each}
             {#if results.length > 8}
-              <p class="results-more">Showing 8 of {results.length}. Type more of your name.</p>
+              <p class="results-more"><span lang="zh">仅显示前 8 位，共 {results.length} 位；请输入更完整的姓名。</span> Showing 8 of {results.length}. Type more of your name.</p>
             {/if}
           </div>
         {:else if query.trim() && (guestsLoading || guestsError || showingCachedGuests)}
           <div class="empty-state" role="status">
-            {guestsLoading ? 'Refreshing guests…' : 'No match in saved guests. Refresh to check current guests.'}
-            <button class="retry-btn" onclick={retry}>Retry</button>
+            {guestsLoading ? '正在刷新宾客… / Refreshing guests…' : '已保存的宾客中无匹配。请刷新以查看当前宾客。 / No match in saved guests. Refresh to check current guests.'}
+            <button class="retry-btn" onclick={retry}><span lang="zh">重试</span> / Retry</button>
           </div>
         {:else if query.trim().length > 0}
           <div class="empty-state">
             <Search class="icon-xl opacity-30" />
-            <p class="font-medium">No guests found</p>
-            <p class="text-sm mt-1 text-gray-500">Try fewer letters, or the pinyin of the name.</p>
+            <p class="font-medium"><span lang="zh">未找到宾客</span> / No guests found</p>
+            <p class="text-sm mt-1 text-gray-500"><span lang="zh">请尝试输入更少的字母，或姓名的拼音。</span> Try fewer letters, or the pinyin of the name.</p>
           </div>
         {:else}
           <div class="empty-state">
             <Users class="icon-lg opacity-30" />
-            <p class="text-sm text-gray-500">Type your name to find your table</p>
+            <p class="text-sm text-gray-500"><span lang="zh">请输入姓名查找您的桌号。</span> Type your name to find your table</p>
           </div>
         {/if}
       </div>

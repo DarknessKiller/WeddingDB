@@ -54,9 +54,14 @@ import Users from 'lucide-svelte/icons/users';
   let menuHeight = 200;
   let showUnassignConfirm = $state(false);
   let unassignTarget = $state<Guest | null>(null);
+  // The wedding the unassign dialog opened in: its confirm belongs to that one.
+  let unassignWid = $state('');
   let showDeleteConfirm = $state(false);
   let showBulkDeleteConfirm = $state(false);
   let deleteTarget = $state<Guest | null>(null);
+  // Declared before the weddingId subscription below: its callback runs at once.
+  let showBulkMoveModal = $state(false);
+  let bulkMoveTableId = $state('');
 
   // Derive guest list from SSE store — updates in real time.
   let allGuests = $derived([...$guestList]);
@@ -131,6 +136,14 @@ import Users from 'lucide-svelte/icons/users';
       // that guest id into the new wedding.
       showMoveModal = false;
       moveGuest = null;
+      // A stale menu or dialog would send the old wedding's guest ids here.
+      contextMenu = null;
+      showUnassignConfirm = false;
+      unassignTarget = null;
+      unassignWid = '';
+      showBulkDeleteConfirm = false;
+      showBulkMoveModal = false;
+      bulkMoveTableId = '';
     }
     wid = v;
   });
@@ -326,6 +339,7 @@ import Users from 'lucide-svelte/icons/users';
     menuReturnFocus?.focus();
     contextMenu = null;
     unassignTarget = guest;
+    unassignWid = wid;
     showUnassignConfirm = true;
   }
 
@@ -333,8 +347,8 @@ import Users from 'lucide-svelte/icons/users';
     const target = unassignTarget;
     if (!target) return;
     showUnassignConfirm = false;
-    // The dialog stays open across a wedding switch: the call belongs to the old one.
-    const forWid = wid;
+    // The call belongs to the wedding the dialog opened in.
+    const forWid = unassignWid;
     try {
       const status = await unassignSeat(forWid, target.id);
       if (forWid !== wid) return;
@@ -600,8 +614,6 @@ import Users from 'lucide-svelte/icons/users';
   // Deleting in small batches: one slow request must not time out the tail.
   const BULK_DELETE_BATCH = 5;
 
-  let showBulkMoveModal = $state(false);
-  let bulkMoveTableId = $state('');
   let bulkMoveSeatStart = $state(1);
   let bulkMoveSaving = $state(false);
   let bulkDeleting = $state(false);
