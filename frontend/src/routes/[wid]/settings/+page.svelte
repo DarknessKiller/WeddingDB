@@ -99,13 +99,17 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   let togglingSeats = $state(false);
   async function toggleSeatNumbers() {
     if (!wedding || togglingSeats) return;
+    // The toggle belongs to the wedding that started it, as does its revert.
+    const forWid = wid;
+    const targetWid = wedding.id;
     const next = !$showSeatNumbers;
-    setShowSeatNumbers(wedding.id, next);
+    setShowSeatNumbers(targetWid, next);
     togglingSeats = true;
     try {
-      await updateKioskSettings(wedding.id, { showSeatNumbers: next }); // omitted fields stay unchanged, so unsaved form edits are not sent
+      await updateKioskSettings(targetWid, { showSeatNumbers: next }); // omitted fields stay unchanged, so unsaved form edits are not sent
     } catch (e: any) {
-      setShowSeatNumbers(wedding.id, !next);
+      if (forWid !== wid) return;
+      setShowSeatNumbers(targetWid, !next);
       addToast(e.message ?? 'Failed to save', 'error');
     } finally {
       togglingSeats = false;
@@ -113,6 +117,9 @@ import MapPin from 'lucide-svelte/icons/map-pin';
   }
   async function handleSave() {
     if (!wedding) return;
+    // A route switch mid-save must not write this wedding's result into the new one.
+    const forWid = wid;
+    const targetWid = wedding.id;
     const name = weddingNameEdit.trim();
     if (!name) {
       addToast('Wedding name is required', 'error');
@@ -121,17 +128,19 @@ import MapPin from 'lucide-svelte/icons/map-pin';
     saving = true;
     try {
       const sent = kioskPayload();
-      const updated = await updateKioskSettings(wedding.id, {
+      const updated = await updateKioskSettings(targetWid, {
         ...(name !== wedding.name ? { name } : {}),
         // showSeatNumbers is saved by its toggle only.
         ...(loadedKiosk ? changedFields(sent, loadedKiosk) : sent),
       });
+      if (forWid !== wid) return;
       loadedKiosk = sent;
       wedding = updated;
       weddingTitle.set(updated.name ?? '');
       weddingNameEdit = updated.name;
       addToast('Kiosk settings saved', 'success');
     } catch (e: any) {
+      if (forWid !== wid) return;
       addToast(e.message ?? 'Failed to save', 'error');
     } finally {
       saving = false;

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,7 +14,9 @@ import (
 	"weddingdb/internal/repository"
 	"weddingdb/internal/testutil"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -354,6 +358,97 @@ func TestTableDelete_ManyGuestsResyncs(t *testing.T) {
 	if n := len(client.Chan); n != 0 {
 		t.Fatalf("client received %d per-guest events, want 0", n)
 	}
+}
+
+// blockingPublishHook stalls every Redis PUBLISH until release closes, so a
+// slow Redis is observable without blocking the miniredis server thread.
+type blockingPublishHook struct{ release chan struct{} }
+
+func (h *blockingPublishHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *blockingPublishHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if strings.EqualFold(cmd.Name(), "publish") {
+			select {
+			case <-h.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *blockingPublishHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func slowResyncHub(t *testing.T) (*SSEHub, func()) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	hook := &blockingPublishHook{release: make(chan struct{})}
+	rdb.AddHook(hook)
+	hub := NewSSEHub(rdb)
+	var once sync.Once
+	release := func() { once.Do(func() { close(hook.release) }) }
+	t.Cleanup(func() {
+		release()
+		hub.Shutdown(context.Background())
+		testutil.NoErr(t, rdb.Close())
+	})
+	return hub, release
+}
+
+// A bulk import must answer once the rows commit: a slow Redis resync publish
+// runs off the request path, like the queue-full sibling publish.
+func TestBulkCreate_DoesNotBlockOnSlowResync(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	hub, release := slowResyncHub(t)
+	svc.sseHub = hub
+
+	batch := make([]models.GuestRecord, bulkResyncThreshold+1)
+	for i := range batch {
+		batch[i] = models.GuestRecord{WeddingID: wid, Name: "G", Pax: 1}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.BulkCreate(context.Background(), batch)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		testutil.NoErr(t, err)
+	case <-time.After(time.Second):
+		release()
+		t.Fatal("BulkCreate blocked on the resync publish")
+	}
+	release()
+}
+
+// Deleting a table with many seated guests must answer once the unseat commits:
+// a slow Redis resync publish runs off the request path.
+func TestTableDelete_DoesNotBlockOnSlowResync(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	hub, release := slowResyncHub(t)
+	tables := NewTableService(repository.NewTableRepo(db), hub, db)
+	tid := seedTable(t, svc, wid, "T1", bulkResyncThreshold+1)
+	for i := range bulkResyncThreshold + 1 {
+		seat := i + 1
+		testutil.NoErr(t, db.Create(&models.GuestRecord{ID: uuid.New(), WeddingID: wid, Name: "G", Pax: 1, TableID: &tid, SeatNum: &seat}).Error)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- tables.Delete(context.Background(), tid, wid)
+	}()
+	select {
+	case err := <-done:
+		testutil.NoErr(t, err)
+	case <-time.After(time.Second):
+		release()
+		t.Fatal("TableService.Delete blocked on the resync publish")
+	}
+	release()
 }
 
 // A huge seatNum must not overflow seatNum+pax-1 past the capacity check.

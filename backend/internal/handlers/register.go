@@ -24,6 +24,9 @@ func RegisterRoutes(
 	reportService *services.ReportService,
 	adminRepo *repository.AdminRepo,
 ) {
+	// Outer-first: the auth rate limit must run before the body buffer below so
+	// a limited IP never pays for reading a request body.
+	fuego.Use(s, AuthRateMiddleware(authService))
 	fuego.Use(s, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			contentType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
@@ -83,7 +86,10 @@ func RegisterRoutes(
 	fuego.Post(api, "/auth/change-password", authHandler.ChangePassword)
 
 	// User CRUD
-	fuego.Get(api, "/users", adminHandler.List)
+	fuego.Get(api, "/users", adminHandler.List,
+		fuego.OptionQuery("cursor", "Pagination cursor"),
+		fuego.OptionQueryInt("limit", "Number of items per page"),
+	)
 	fuego.Post(api, "/users", adminHandler.Create)
 	fuego.Delete(api, "/users/{id}", adminHandler.Delete)
 	fuego.Put(api, "/users/{id}/weddings", adminHandler.AssignWeddings)

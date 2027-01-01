@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"weddingdb/internal/config"
+	"weddingdb/internal/middleware"
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
 	"weddingdb/internal/services"
@@ -15,6 +17,7 @@ import (
 	"weddingdb/internal/utils"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/go-fuego/fuego"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -104,6 +107,88 @@ func TestRegisteredAuthRejectionVsOutage(t *testing.T) {
 	rec = a.post("/api/auth/select-wedding", tok, body)
 	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "dial") {
 		t.Fatalf("protected route during Redis outage: status %d, body %s", rec.Code, rec.Body.String())
+	}
+}
+
+// select-wedding keeps its 403/401 sentinel mappings and answers a Redis or DB
+// outage with 503 (never 500), like authError does for login and refresh.
+func TestSelectWedding_ErrorMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     func(t *testing.T) (*services.AuthService, uuid.UUID, string)
+		want      int
+		wantTitle string
+	}{
+		{
+			name: "db outage is 503",
+			setup: func(t *testing.T) (*services.AuthService, uuid.UUID, string) {
+				db := newSQLite(t, adminUsersDDL)
+				_, rdb := newRateLimitRedis(t)
+				svc := services.NewAuthService(repository.NewAdminRepo(db), nil, nil, "secret", rdb)
+				sqlDB, err := db.DB()
+				testutil.NoErr(t, err)
+				testutil.NoErr(t, sqlDB.Close())
+				return svc, uuid.New(), `{"weddingId":"` + utils.EncodeUUID(uuid.New()) + `","refreshToken":"x"}`
+			},
+			want:      http.StatusServiceUnavailable,
+			wantTitle: "service temporarily unavailable",
+		},
+		{
+			name: "unknown admin is 401",
+			setup: func(t *testing.T) (*services.AuthService, uuid.UUID, string) {
+				db := newSQLite(t, adminUsersDDL)
+				_, rdb := newRateLimitRedis(t)
+				svc := services.NewAuthService(repository.NewAdminRepo(db), nil, nil, "secret", rdb)
+				return svc, uuid.New(), `{"weddingId":"` + utils.EncodeUUID(uuid.New()) + `","refreshToken":"x"}`
+			},
+			want:      http.StatusUnauthorized,
+			wantTitle: "Unauthorized",
+		},
+		{
+			name: "no wedding access is 403",
+			setup: func(t *testing.T) (*services.AuthService, uuid.UUID, string) {
+				db := newSQLite(t, adminUsersDDL, userWeddingsDDL)
+				_, rdb := newRateLimitRedis(t)
+				user := &models.AdminUser{ID: uuid.New(), Email: "u@x.test", Role: "user"}
+				testutil.NoErr(t, db.Create(user).Error)
+				svc := services.NewAuthService(repository.NewAdminRepo(db), nil, nil, "secret", rdb)
+				return svc, user.ID, `{"weddingId":"` + utils.EncodeUUID(uuid.New()) + `","refreshToken":"x"}`
+			},
+			want:      http.StatusForbidden,
+			wantTitle: "No access to this wedding",
+		},
+		{
+			name: "missing refresh token is 401",
+			setup: func(t *testing.T) (*services.AuthService, uuid.UUID, string) {
+				db := newSQLite(t, adminUsersDDL, userWeddingsDDL, refreshTokensDDL)
+				_, rdb := newRateLimitRedis(t)
+				user := &models.AdminUser{ID: uuid.New(), Email: "u@x.test", Role: "user"}
+				testutil.NoErr(t, db.Create(user).Error)
+				wid := uuid.New()
+				testutil.NoErr(t, db.Create(&models.UserWedding{ID: uuid.New(), UserID: user.ID, WeddingID: wid}).Error)
+				svc := services.NewAuthService(repository.NewAdminRepo(db), nil, repository.NewTokenRepo(db), "secret", rdb)
+				return svc, user.ID, `{"weddingId":"` + utils.EncodeUUID(wid) + `","refreshToken":"no-such-token"}`
+			},
+			want:      http.StatusUnauthorized,
+			wantTitle: "Invalid or expired session",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, adminID, body := tc.setup(t)
+			s := fuego.NewServer(fuego.WithoutStartupMessages())
+			fuego.Post(s, "/sw", NewAuthHandler(svc, nil).SelectWedding)
+			req := httptest.NewRequest(http.MethodPost, "/sw", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req = req.WithContext(context.WithValue(req.Context(), middleware.AdminIDKey, adminID))
+			rec := httptest.NewRecorder()
+			s.Mux.ServeHTTP(rec, req)
+			if rec.Code != tc.want || !strings.Contains(rec.Body.String(), tc.wantTitle) {
+				t.Fatalf("status = %d, body %s; want %d containing %q", rec.Code, rec.Body.String(), tc.want, tc.wantTitle)
+			}
+			if strings.Contains(rec.Body.String(), "database is closed") {
+				t.Fatalf("driver error leaked: %s", rec.Body.String())
+			}
+		})
 	}
 }
 

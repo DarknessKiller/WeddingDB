@@ -248,6 +248,8 @@ describe('apiFetch refresh recovery', () => {
 			.mockResolvedValueOnce(res({ title: 'invalid refresh token' }, 401));
 
 		localStorage.setItem('offline_cache_w1', '[{"email":"a@b.c","angbaoAmount":88}]');
+		localStorage.setItem('kiosk_cache_w1', '[{"name":"Alice"}]');
+		localStorage.setItem('kiosk_layout_w1', '{"tables":[]}');
 
 		const { apiFetch, isNetworkError } = await import('./client');
 		const { getAuth } = await import('#lib/stores/index.ts');
@@ -258,8 +260,97 @@ describe('apiFetch refresh recovery', () => {
 		expect(isNetworkError(settled)).toBe(false);
 		expect(location.href).toBe('/login');
 		expect(localStorage.getItem('offline_cache_w1')).toBeNull();
+		expect(localStorage.getItem('kiosk_cache_w1')).toBeNull();
+		expect(localStorage.getItem('kiosk_layout_w1')).toBeNull();
 		expect(getAuth().accessToken).toBeNull();
 		expect(localStorage.getItem('weddingdb_refresh_token')).toBeNull();
+	});
+});
+
+// The login picker's tokens are in-memory: it hands its own token accessors and
+// handlers to the same refresh implementation the session uses.
+describe('createRefresher (shared refresh path)', () => {
+	it('folds overlapping refreshes into one request and refreshes with the stored tokens next time', async () => {
+		fetchMock
+			.mockResolvedValueOnce(res(REFRESH_OK))
+			.mockResolvedValueOnce(res({ ...REFRESH_OK, accessToken: 'third-access', refreshToken: 'refresh-3' }));
+		const { createRefresher } = await import('./client');
+		let tokens = { accessToken: 'old-access', refreshToken: 'refresh-1' };
+		const refreshed = vi.fn((d: { accessToken: string; refreshToken: string }) => {
+			tokens = { accessToken: d.accessToken, refreshToken: d.refreshToken };
+			return true;
+		});
+		const refresh = createRefresher({ tokens: () => tokens, refreshed, rejected: vi.fn() });
+
+		const [a, b] = await Promise.all([refresh(), refresh()]);
+
+		expect([a, b]).toEqual([true, true]);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/auth/refresh');
+		expect((fetchMock.mock.calls[0][1].headers as Record<string, string>).Authorization).toBe('Bearer old-access');
+		expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ refreshToken: 'refresh-1' });
+		expect(refreshed).toHaveBeenCalledOnce();
+
+		// The replaced pair is what the next refresh presents, whichever store holds it.
+		await refresh();
+		expect((fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe('Bearer new-access');
+		expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ refreshToken: 'refresh-2' });
+	});
+
+	it('calls rejected and resolves false on a dead refresh token', async () => {
+		fetchMock.mockResolvedValueOnce(res({ title: 'invalid refresh token' }, 401));
+		const { createRefresher } = await import('./client');
+		const rejected = vi.fn();
+		const refresh = createRefresher({
+			tokens: () => ({ accessToken: 'old-access', refreshToken: 'refresh-1' }),
+			refreshed: vi.fn(() => true),
+			rejected
+		});
+
+		await expect(refresh()).resolves.toBe(false);
+		expect(rejected).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the session by throwing a network error on 503 and on fetch failure', async () => {
+		const { createRefresher, isNetworkError } = await import('./client');
+		const rejected = vi.fn();
+		const refresh = createRefresher({
+			tokens: () => ({ accessToken: 'old-access', refreshToken: 'refresh-1' }),
+			refreshed: vi.fn(() => true),
+			rejected
+		});
+
+		fetchMock.mockResolvedValueOnce(res({ title: 'unavailable' }, 503));
+		expect(isNetworkError(await refresh().catch((e) => e))).toBe(true);
+		fetchMock.mockRejectedValueOnce(new TypeError('Load failed'));
+		expect(isNetworkError(await refresh().catch((e) => e))).toBe(true);
+		expect(rejected).not.toHaveBeenCalled();
+	});
+
+	it('lets the refreshed handler stop the retry, as the forced-password redirect does', async () => {
+		fetchMock.mockResolvedValueOnce(res({ ...REFRESH_OK, forcePasswordChange: true }));
+		const { createRefresher } = await import('./client');
+		const refresh = createRefresher({
+			tokens: () => ({ accessToken: 'old-access', refreshToken: 'refresh-1' }),
+			refreshed: (d) => !d.forcePasswordChange,
+			rejected: vi.fn()
+		});
+
+		await expect(refresh()).resolves.toBe(false);
+	});
+
+	it('resolves false without a refresh token and does not call the server', async () => {
+		const { createRefresher } = await import('./client');
+		const refreshed = vi.fn(() => true);
+		const refresh = createRefresher({
+			tokens: () => ({ accessToken: 'old-access', refreshToken: null }),
+			refreshed,
+			rejected: vi.fn()
+		});
+
+		await expect(refresh()).resolves.toBe(false);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(refreshed).not.toHaveBeenCalled();
 	});
 });
 

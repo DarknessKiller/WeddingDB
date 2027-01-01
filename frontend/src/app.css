@@ -198,6 +198,16 @@
   @keyframes spin { to { transform: rotate(360deg); } }
 }
 
+/* Keyboard focus must stay visible even where a control carries Tailwind's
+   `outline-none`: the utility layer outranks the base :focus-visible rule, so
+   this unlayered rule puts a high-contrast outline back on every form control. */
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--color-red);
+  outline-offset: 2px;
+}
+
 /* iOS zooms the page when a field under 16px gets focus. Unlayered so it beats utility classes. */
 @media (max-width: 767px) {
   input:not([type='checkbox']):not([type='radio']), select, textarea {

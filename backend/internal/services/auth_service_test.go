@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -380,5 +381,47 @@ func TestSignAccessToken_CarriesForcePasswordChange(t *testing.T) {
 	testutil.NoErr(t, err)
 	if !claims.ForcePasswordChange {
 		t.Fatal("token lost the forced password change flag")
+	}
+}
+
+// Only HS256 is accepted; an HS384/HS512 token signed with the same secret must
+// be rejected by both the validating and the claims-only parser.
+func TestTokenParsing_PinsHS256(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method jwt.SigningMethod
+		wantOK bool
+	}{
+		{"HS256", jwt.SigningMethodHS256, true},
+		{"HS384", jwt.SigningMethodHS384, false},
+		{"HS512", jwt.SigningMethodHS512, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := newTestAuthService(t, "test-secret-123")
+			now := time.Now()
+			tok, err := jwt.NewWithClaims(tc.method, AccessClaims{
+				AdminID: uuid.New(),
+				Role:    "admin",
+				RegisteredClaims: jwt.RegisteredClaims{
+					ID:        uuid.New().String(),
+					IssuedAt:  jwt.NewNumericDate(now),
+					ExpiresAt: jwt.NewNumericDate(now.Add(15 * time.Minute)),
+				},
+			}).SignedString([]byte("test-secret-123"))
+			testutil.NoErr(t, err)
+
+			_, err = svc.ValidateToken(t.Context(), tok)
+			if tc.wantOK && err != nil {
+				t.Fatalf("ValidateToken rejected %s: %v", tc.name, err)
+			}
+			if !tc.wantOK && !errors.Is(err, ErrTokenRejected) {
+				t.Fatalf("ValidateToken(%s) err = %v, want ErrTokenRejected", tc.name, err)
+			}
+
+			_, err = svc.parseTokenClaims(tok)
+			if tc.wantOK != (err == nil) {
+				t.Fatalf("parseTokenClaims(%s) err = %v, wantOK = %v", tc.name, err, tc.wantOK)
+			}
+		})
 	}
 }

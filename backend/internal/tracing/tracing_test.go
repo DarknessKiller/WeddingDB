@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,85 @@ func TestSetupDisabledByDefault(t *testing.T) {
 	if ok || shutdown != nil {
 		t.Fatalf("Setup with OTEL_ENABLED unset: ok=%v shutdownSet=%v, want false nil", ok, shutdown != nil)
 	}
+}
+
+// captureTraces returns an OTLP/HTTP collector that accepts export requests and
+// reports the path each one hit.
+func captureTraces(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), paths...)
+	}
+}
+
+// exportOne enables tracing, records one span, and flushes the batch so the
+// exporter has sent its request before the test checks the collector.
+func exportOne(t *testing.T) {
+	t.Helper()
+	t.Setenv("OTEL_ENABLED", "true")
+	shutdown, ok := Setup("test")
+	if !ok {
+		t.Fatal("Setup returned disabled with OTEL_ENABLED=true")
+	}
+	defer otel.SetTracerProvider(nil)
+	_, span := otel.Tracer(tracerName).Start(context.Background(), "export-test")
+	span.End()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	testutil.NoErr(t, shutdown(ctx))
+}
+
+// A path-less OTEL_EXPORTER_OTLP_ENDPOINT is a base URL and must get the OTLP
+// traces path appended. WithEndpointURL posts to / as-is, which Jaeger answers
+// with 404 and the spans are silently dropped.
+func TestSetupExportEndpoint(t *testing.T) {
+	t.Run("base URL without path", func(t *testing.T) {
+		srv, paths := captureTraces(t)
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+		exportOne(t)
+		if got := paths(); len(got) != 1 || got[0] != "/v1/traces" {
+			t.Fatalf("export paths = %v, want [/v1/traces]", got)
+		}
+	})
+
+	t.Run("base URL with path kept", func(t *testing.T) {
+		srv, paths := captureTraces(t)
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL+"/v1/traces")
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+		exportOne(t)
+		if got := paths(); len(got) != 1 || got[0] != "/v1/traces" {
+			t.Fatalf("export paths = %v, want [/v1/traces]", got)
+		}
+	})
+
+	t.Run("traces endpoint wins and is used as-is", func(t *testing.T) {
+		base, basePaths := captureTraces(t)
+		traces, tracesPaths := captureTraces(t)
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", base.URL)
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces.URL+"/custom/traces")
+		exportOne(t)
+		if got := tracesPaths(); len(got) != 1 || got[0] != "/custom/traces" {
+			t.Fatalf("traces endpoint paths = %v, want [/custom/traces]", got)
+		}
+		if got := basePaths(); len(got) != 0 {
+			t.Fatalf("base endpoint received %v, want none", got)
+		}
+	})
 }
 
 func TestMiddlewareDoesNotBreakHandler(t *testing.T) {

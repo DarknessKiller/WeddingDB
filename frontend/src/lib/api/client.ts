@@ -5,9 +5,6 @@ import { clearGuestStores, clearGuestCaches } from '#lib/stores/guestEvents.ts';
 
 const BASE = '';
 
-// Serialize concurrent refresh attempts — only one refresh in flight at a time.
-let refreshPromise: Promise<boolean> | null = null;
-
 // A stalled connection (wifi up, no upstream) never rejects on its own; cap it so
 // the edit falls back to the offline queue instead of spinning for minutes.
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -54,23 +51,62 @@ export function useCachedFallback(allowCache: boolean, error: unknown): boolean 
 	return allowCache && isNetworkError(error);
 }
 
-async function doRefresh(): Promise<boolean> {
-	const { refreshToken, accessToken } = getAuth();
-	if (!refreshToken) return false;
-	// A network failure rejects: the token was never seen by the server, so the
-	// session stays, and apiFetch callers can queue the edit.
-	// The access token rides along so the server blacklists the jti it replaces.
-	const refreshRes = await fetch(`${BASE}/api/auth/refresh`, {
-		method: 'POST',
-		headers: {
-			'Content-Type': 'application/json',
-			...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
-		},
-		body: JSON.stringify({ refreshToken }),
-		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-	});
-	if (refreshRes.ok) {
-		const data = await refreshRes.json();
+export interface RefreshData {
+	accessToken: string;
+	refreshToken: string;
+	role?: string;
+	name?: string;
+	forcePasswordChange?: boolean;
+}
+
+export interface RefresherHooks {
+	/** The tokens the refresh replaces. The login picker passes its in-memory ones. */
+	tokens(): { accessToken: string | null; refreshToken: string | null };
+	/** Store the rotated tokens; false stops the caller (a forced-change redirect). */
+	refreshed(data: RefreshData): boolean;
+	/** The server rejected the refresh token (401): the session is over. */
+	rejected(): void;
+}
+
+/**
+ * One refresh implementation, shared by the session and the pre-auth login picker
+ * (CODING_STANDARDS.md, "Auth and token revocation"): one in-flight refresh per
+ * refresher, and the replaced access token rides along so the server blacklists
+ * the jti it replaces. Only 401 means the refresh token is dead; 503, other
+ * errors and network failures throw a network error so the session stays.
+ */
+export function createRefresher(hooks: RefresherHooks): () => Promise<boolean> {
+	let inFlight: Promise<boolean> | null = null;
+	const run = async (): Promise<boolean> => {
+		const { refreshToken, accessToken } = hooks.tokens();
+		if (!refreshToken) return false;
+		const refreshRes = await fetch(`${BASE}/api/auth/refresh`, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+			},
+			body: JSON.stringify({ refreshToken }),
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+		});
+		if (refreshRes.ok) return hooks.refreshed(await refreshRes.json() as RefreshData);
+		if (refreshRes.status !== 401) throw new TypeError('Failed to fetch: refresh temporarily unavailable');
+		hooks.rejected();
+		return false;
+	};
+	return () => {
+		if (!inFlight) inFlight = run().finally(() => { inFlight = null; });
+		return inFlight;
+	};
+}
+
+/** Shared refresh. Rejects with the network error when the server is unreachable. */
+const refreshShared = createRefresher({
+	tokens: () => {
+		const { accessToken, refreshToken } = getAuth();
+		return { accessToken, refreshToken };
+	},
+	refreshed: (data) => {
 		setAuth(data.accessToken, data.refreshToken, data.role ?? getAuth().role ?? '', data.name ?? getAuth().name ?? '');
 		if (data.forcePasswordChange) {
 			// The change-password page is where the forced user must be: let its request resend.
@@ -80,27 +116,17 @@ async function doRefresh(): Promise<boolean> {
 			return false;
 		}
 		return true;
+	},
+	rejected: () => {
+		clearAuth();
+		setWeddingId('');
+		// A revoked session must not leave the guest cache (emails, notes, angbao)
+		// on the device for the next account.
+		clearGuestStores();
+		clearGuestCaches();
+		if (typeof window !== 'undefined') window.location.href = '/login';
 	}
-	// Only 401 means the refresh token is dead. 503 and other errors keep the session for a retry
-	// and surface as a network failure, so apiFetch callers queue the edit instead of a stale 401.
-	if (refreshRes.status !== 401) throw new TypeError('Failed to fetch: refresh temporarily unavailable');
-	clearAuth();
-	setWeddingId('');
-	// A revoked session must not leave the guest cache (emails, notes, angbao)
-	// on the device for the next account.
-	clearGuestStores();
-	clearGuestCaches();
-	if (typeof window !== 'undefined') window.location.href = '/login';
-	return false;
-}
-
-/** Shared refresh. Rejects with the network error when the server is unreachable. */
-function refreshShared(): Promise<boolean> {
-	if (!refreshPromise) {
-		refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-	}
-	return refreshPromise;
-}
+});
 
 /** The one refresh path. True when a new access token is in place. */
 export async function refreshIfNeeded(): Promise<boolean> {

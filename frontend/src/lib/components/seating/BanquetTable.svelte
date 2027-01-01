@@ -232,6 +232,25 @@
           stroke={sc.stroke}
           strokeWidth={2}
         />
+        <!-- Checked-in badge: a glyph, so arrival is not encoded by colour alone -->
+        {#if guest?.checkedIn}
+          <Circle
+            x={SEAT_RADIUS - 1}
+            y={-SEAT_RADIUS + 1}
+            radius={5}
+            fill="#059669"
+            stroke={dark ? '#1F2937' : '#FFFFFF'}
+            strokeWidth={1}
+          />
+          <KText
+            text="✓"
+            fontSize={7}
+            fontStyle="bold"
+            fill="#FFFFFF"
+            x={SEAT_RADIUS - 1 - 3}
+            y={-SEAT_RADIUS + 1 - 3}
+          />
+        {/if}
         <!-- Seat label -->
         <KText
           text={guest ? getInitials(guest.name) : String(i + 1)}

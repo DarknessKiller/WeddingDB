@@ -49,3 +49,6 @@ uploads/
 
 # Backups
 backups/
+
+# Fablize local state
+.fablize/

@@ -16,9 +16,11 @@ import LogOut from 'lucide-svelte/icons/log-out';
     '/search': 'Reception Check-In',
     '/kiosk': 'Kiosk Mode',
     '/reservation': 'Reservations',
+    '/reports': 'Reports',
     '/tables': 'Table Management',
     '/settings': 'Settings',
     '/users': 'User Management',
+    '/weddings': 'Weddings',
   };
 
   // Routes live under /{wid}/..., so match on the last path segment.
@@ -107,7 +109,9 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
 <style>
   .app-header {
-    height: 3.5rem;
+    /* box-sizing: border-box: the height must include the notch inset so the
+       44px controls keep room below it (a fixed height minus inset overflows). */
+    height: calc(3.5rem + env(safe-area-inset-top));
     display: flex;
     align-items: center;
     padding: 0 1rem;
@@ -123,8 +127,9 @@ import LogOut from 'lucide-svelte/icons/log-out';
 
   @media (min-width: 640px) {
     .app-header {
-      height: 4rem;
+      height: calc(4rem + env(safe-area-inset-top));
       padding: 0 1.75rem;
+      padding-top: env(safe-area-inset-top);
     }
   }
 

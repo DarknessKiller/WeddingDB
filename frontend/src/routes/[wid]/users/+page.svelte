@@ -4,7 +4,7 @@
   import { trapFocus, registerEscape } from '#lib/utils/focus.ts';
   import { goto } from '$app/navigation';
   import { addToast, getAuth } from '#lib/stores/index.ts';
-  import { listUsers, createUser, deleteUser, revokeUser, assignWeddings, resetPassword, getUserWeddings, updateRole, type User } from '#lib/api/users.ts';
+  import { fetchAllUsers, createUser, deleteUser, revokeUser, assignWeddings, resetPassword, getUserWeddings, updateRole, type User } from '#lib/api/users.ts';
   import { listWeddings, type Wedding } from '#lib/api/weddings.ts';
   import Plus from 'lucide-svelte/icons/plus';
 import Trash2 from 'lucide-svelte/icons/trash-2';
@@ -107,7 +107,7 @@ import LogOut from 'lucide-svelte/icons/log-out';
     const req = ++loadReq;
     loading = true;
     try {
-      const [a, w] = await Promise.all([listUsers(), listWeddings()]);
+      const [a, w] = await Promise.all([fetchAllUsers(), listWeddings()]);
       if (req !== loadReq) return;
       admins = a;
       weddings = w;
@@ -294,17 +294,17 @@ import LogOut from 'lucide-svelte/icons/log-out';
               <td class="px-5 py-3.5">
                 {#if editingRoleUserId === user.id}
                   <div class="flex items-center gap-1.5">
-                    <select bind:value={editingRoleValue}
+                    <select bind:value={editingRoleValue} aria-label="Role for {user.name}"
                       class="px-2 py-1 border border-gray-200 rounded-lg text-xs font-semibold bg-white focus:border-red focus:ring-1 focus:ring-red/10 outline-none">
                       <option value="user">User</option>
                       <option value="admin">Admin</option>
                     </select>
-                    <button onclick={() => saveRole(user)} disabled={roleSaving}
-                      class="p-1 rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors" title="Save">
+                    <button onclick={() => saveRole(user)} disabled={roleSaving} aria-label="Save role"
+                      class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors" title="Save">
                       <Check class="w-3.5 h-3.5" />
                     </button>
-                    <button onclick={cancelEditRole}
-                      class="p-1 rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors" title="Cancel">
+                    <button onclick={cancelEditRole} aria-label="Cancel role edit"
+                      class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors" title="Cancel">
                       <X class="w-3.5 h-3.5" />
                     </button>
                   </div>
@@ -350,17 +350,17 @@ import LogOut from 'lucide-svelte/icons/log-out';
             </div>
             {#if editingRoleUserId === user.id}
               <div class="flex items-center gap-1 flex-shrink-0">
-                <select bind:value={editingRoleValue}
+                <select bind:value={editingRoleValue} aria-label="Role for {user.name}"
                   class="px-2 py-1 border border-gray-200 rounded-lg text-xs font-semibold bg-white focus:border-red">
                   <option value="user">User</option>
                   <option value="admin">Admin</option>
                 </select>
-                <button onclick={() => saveRole(user)} disabled={roleSaving}
-                  class="p-1 rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors">
+                <button onclick={() => saveRole(user)} disabled={roleSaving} aria-label="Save role"
+                  class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors">
                   <Check class="w-3.5 h-3.5" />
                 </button>
-                <button onclick={cancelEditRole}
-                  class="p-1 rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors">
+                <button onclick={cancelEditRole} aria-label="Cancel role edit"
+                  class="p-1 min-h-11 min-w-11 inline-flex items-center justify-center rounded-md bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors">
                   <X class="w-3.5 h-3.5" />
                 </button>
               </div>

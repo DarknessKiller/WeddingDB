@@ -1,14 +1,13 @@
 package handlers
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
-	"strconv"
 	"strings"
-	"unicode"
 	"weddingdb/internal/middleware"
 	"weddingdb/internal/models"
 	"weddingdb/internal/repository"
@@ -22,34 +21,14 @@ import (
 )
 
 func validatePassword(password string) error {
-	// ASCII only, so bytes and characters are the same number and bcrypt's
-	// 72-byte ceiling matches MaxPasswordLen.
-	for _, c := range password {
-		if c < '!' || c > '~' {
-			return fuego.BadRequestError{Title: "Password may only use letters, digits, and ASCII punctuation (no spaces)"}
-		}
+	err := services.ValidatePassword(password)
+	if err == nil {
+		return nil
 	}
-	if len(password) < 8 {
-		return fuego.BadRequestError{Title: "Password must be at least 8 characters"}
+	if pe, ok := errors.AsType[services.PasswordPolicyError](err); ok {
+		return fuego.BadRequestError{Title: pe.Reason}
 	}
-	if len(password) > services.MaxPasswordLen {
-		return fuego.BadRequestError{Title: "Password must be at most " + strconv.Itoa(services.MaxPasswordLen) + " characters"}
-	}
-	var hasLetter, hasDigit, hasSymbol bool
-	for _, c := range password {
-		switch {
-		case unicode.IsLetter(c):
-			hasLetter = true
-		case unicode.IsDigit(c):
-			hasDigit = true
-		case unicode.IsPunct(c) || unicode.IsSymbol(c):
-			hasSymbol = true
-		}
-	}
-	if !hasLetter || !hasDigit || !hasSymbol {
-		return fuego.BadRequestError{Title: "Password must contain at least one letter, one number, and one symbol"}
-	}
-	return nil
+	return err
 }
 
 type AuthHandler struct {
@@ -115,9 +94,6 @@ func (h *AuthHandler) Login(c fuego.ContextWithBody[LoginRequest]) (TokenRespons
 		return TokenResponse{}, fuego.BadRequestError{Title: "Invalid request"}
 	}
 	ip := clientIP(c.Request())
-	if err := h.authService.CheckAuthRate(c.Context(), ip); err != nil {
-		return TokenResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
-	}
 	// Bound the address before it becomes a Redis key: an unbounded body would
 	// let one failed attempt store a megabyte-sized key. Checked before the
 	// account reservation so the rejection does not hold a login slot.
@@ -156,9 +132,6 @@ func (h *AuthHandler) SelectWedding(c fuego.ContextWithBody[SelectWeddingRequest
 	if err != nil {
 		return SelectWeddingResponse{}, fuego.BadRequestError{Title: "Invalid request"}
 	}
-	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
-		return SelectWeddingResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
-	}
 	weddingID, err := utils.DecodeUUID(body.WeddingID)
 	if err != nil {
 		return SelectWeddingResponse{}, fuego.BadRequestError{Title: "Invalid wedding ID"}
@@ -174,8 +147,7 @@ func (h *AuthHandler) SelectWedding(c fuego.ContextWithBody[SelectWeddingRequest
 		case errors.Is(err, services.ErrTokenRejected):
 			return SelectWeddingResponse{}, fuego.UnauthorizedError{Title: "Invalid or expired session"}
 		}
-		slog.Error("select wedding failed", "user", adminID, "err", err)
-		return SelectWeddingResponse{}, fuego.InternalServerError{Title: "Internal error"}
+		return SelectWeddingResponse{}, authError(err)
 	}
 	return SelectWeddingResponse{AccessToken: accessToken}, nil
 }
@@ -187,9 +159,6 @@ func (h *AuthHandler) Refresh(c fuego.ContextWithBody[RefreshRequest]) (TokenRes
 	}
 	// Extract old access token from Authorization header for blacklisting on rotation
 	oldAccessToken := middleware.ExtractBearer(c.Request())
-	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
-		return TokenResponse{}, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
-	}
 	result, err := h.authService.Refresh(c.Context(), body.RefreshToken, oldAccessToken)
 	if err != nil {
 		return TokenResponse{}, authError(err)
@@ -209,11 +178,6 @@ func (h *AuthHandler) Logout(c fuego.ContextWithBody[RefreshRequest]) (any, erro
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
 	}
-	// Public entry point taking an arbitrary refresh token: shares the per-IP auth burst.
-	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
-		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
-	}
-
 	// Extract access token from Authorization header for blacklisting
 	accessToken := middleware.ExtractBearer(c.Request())
 
@@ -233,10 +197,6 @@ func (h *AuthHandler) ChangePassword(c fuego.ContextWithBody[ChangePasswordReque
 	body, err := c.Body()
 	if err != nil {
 		return nil, fuego.BadRequestError{Title: "Invalid request"}
-	}
-	// Before the bcrypt work below: a forced change skips the current-password proof.
-	if err := h.authService.CheckAuthRate(c.Context(), clientIP(c.Request())); err != nil {
-		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
 	}
 	if err := validatePassword(body.Password); err != nil {
 		return nil, err
@@ -312,12 +272,6 @@ func (h *AuthHandler) Register(c fuego.ContextWithBody[RegisterRequest]) (any, e
 		return nil, fuego.BadRequestError{Title: err.Error()}
 	}
 	ctx := c.Context()
-	if err := h.authService.CheckAuthRate(ctx, clientIP(c.Request())); err != nil {
-		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
-	}
-	if err := h.authService.CheckCredentialIPRate(ctx, clientIP(c.Request())); err != nil {
-		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: err.Error()}
-	}
 	existing, err := h.adminRepo.FindByEmail(ctx, body.Email)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		slog.Warn("email lookup during registration failed", "err", err)
@@ -335,11 +289,15 @@ func (h *AuthHandler) Register(c fuego.ContextWithBody[RegisterRequest]) (any, e
 		Name:     body.Name,
 		Role:     "user",
 	}
-	if err := h.adminRepo.Create(ctx, admin); err != nil {
+	created, err := h.adminRepo.CreateUserWithinLimit(ctx, admin, services.MaxUserAccounts)
+	if err != nil {
 		if isEmailUniqueViolation(err) {
 			return nil, fuego.ConflictError{Title: "Email already registered"}
 		}
 		return nil, fuego.InternalServerError{Title: "Failed to create account"}
+	}
+	if !created {
+		return nil, fuego.HTTPError{Status: http.StatusTooManyRequests, Title: "Registration is currently closed"}
 	}
 	c.SetStatus(201)
 	return map[string]any{"id": admin.ID.String(), "email": admin.Email, "name": admin.Name, "role": admin.Role}, nil
@@ -358,6 +316,59 @@ func clientIP(r *http.Request) string {
 		return netip.PrefixFrom(addr, 64).Masked().String()
 	}
 	return host
+}
+
+// authRatePath reports whether an auth entry point shares the per-IP burst limit.
+func authRatePath(path string) bool {
+	switch path {
+	case "/api/auth/login", "/api/auth/refresh", "/api/auth/logout",
+		"/api/auth/register", "/api/auth/select-wedding", "/api/auth/change-password":
+		return true
+	}
+	return false
+}
+
+// AuthRateMiddleware applies the per-IP auth burst limit (and register's
+// per-IP credential limit) before the body-buffer middleware, so a limited IP
+// never makes the server read and decode a request body first. It fails open
+// like the service limiters.
+func AuthRateMiddleware(as *services.AuthService) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && authRatePath(r.URL.Path) {
+				ip := clientIP(r)
+				if err := as.CheckAuthRate(r.Context(), ip); err != nil {
+					returnTooManyRequests(w, err)
+					return
+				}
+				if r.URL.Path == "/api/auth/register" {
+					if err := as.CheckCredentialIPRate(r.Context(), ip); err != nil {
+						returnTooManyRequests(w, err)
+						return
+					}
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// returnTooManyRequests writes the same JSON error shape fuego renders for a
+// handler-returned 429, preserving the title the frontend shows.
+func returnTooManyRequests(w http.ResponseWriter, err error) {
+	body, marshalErr := json.Marshal(struct {
+		Title  string `json:"title"`
+		Status int    `json:"status"`
+	}{Title: err.Error(), Status: http.StatusTooManyRequests})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	if marshalErr != nil {
+		slog.Warn("marshal rate limit response failed", "err", marshalErr)
+		return
+	}
+	if _, writeErr := w.Write(body); writeErr != nil {
+		slog.Warn("rate limit body write failed", "err", writeErr)
+	}
 }
 
 // authError maps a token rejection to 401 and anything else to 503, so the

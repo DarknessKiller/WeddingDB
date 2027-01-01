@@ -44,6 +44,7 @@ func TestSelectWedding_RateLimited(t *testing.T) {
 	mr, rdb := newRateLimitRedis(t)
 	svc := services.NewAuthService(nil, nil, nil, "secret", rdb)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Use(s, AuthRateMiddleware(svc))
 	fuego.Post(s, "/api/auth/select-wedding", NewAuthHandler(svc, nil).SelectWedding)
 
 	selectWedding := func() int {
@@ -81,6 +82,7 @@ func TestLogout_RateLimited(t *testing.T) {
 	db := newSQLite(t, refreshTokensDDL)
 	svc := services.NewAuthService(nil, nil, repository.NewTokenRepo(db), "secret", rdb)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Use(s, AuthRateMiddleware(svc))
 	fuego.Post(s, "/api/auth/logout", NewAuthHandler(svc, nil).Logout)
 
 	logout := func() int {
@@ -114,6 +116,7 @@ func TestChangePassword_RateLimited(t *testing.T) {
 	adminRepo := repository.NewAdminRepo(db)
 	svc := services.NewAuthService(adminRepo, nil, nil, "secret", rdb)
 	s := fuego.NewServer(fuego.WithoutStartupMessages())
+	fuego.Use(s, AuthRateMiddleware(svc))
 	fuego.Post(s, "/api/auth/change-password", NewAuthHandler(svc, adminRepo).ChangePassword)
 
 	changePassword := func() int {

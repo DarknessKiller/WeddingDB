@@ -17,10 +17,25 @@ export interface UserCreateData {
 	weddings?: string[];
 }
 
-export async function listUsers(): Promise<User[]> {
-	const res = await apiFetch('/api/users');
+export async function listUsers(opts?: { limit?: number; cursor?: string }): Promise<{ users: User[]; nextCursor: string | null }> {
+	const params = new URLSearchParams();
+	if (opts?.limit) params.set('limit', String(opts.limit));
+	if (opts?.cursor) params.set('cursor', opts.cursor);
+	const qs = params.toString();
+	const res = await apiFetch(`/api/users${qs ? '?' + qs : ''}`);
 	if (!res.ok) throw new Error((await res.json().catch(() => null))?.title || 'Failed to list users');
 	return res.json();
+}
+
+export async function fetchAllUsers(): Promise<User[]> {
+	const all: User[] = [];
+	let cursor: string | undefined;
+	do {
+		const page = await listUsers({ limit: 100, cursor });
+		all.push(...page.users);
+		cursor = page.nextCursor ?? undefined;
+	} while (cursor);
+	return all;
 }
 
 export async function createUser(data: UserCreateData): Promise<User> {

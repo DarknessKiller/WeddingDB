@@ -1794,6 +1794,129 @@ func TestSync_RejectsUndecodableText(t *testing.T) {
 	}
 }
 
+// A mutation id Postgres cannot store (NUL, invalid UTF-8) or that is not a
+// plain ASCII token inside maxMutationIDLen fails the mutation non-retryably.
+// Left unchecked, the seen lookup raises SQLSTATE 22021 and the mutation stays
+// retryably queued forever (Offline sync invariant 8).
+func TestSync_RejectsInvalidMutationID(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	g := seedGuest(t, svc, wid, "Base")
+	at := time.Now().Add(time.Minute)
+	for _, id := range []string{"a\x00b", "bad\xffutf8", "café", strings.Repeat("x", maxMutationIDLen+1)} {
+		res, err := svc.Sync(context.Background(), wid, []SyncMutation{{
+			MutationID: id, Op: SyncOpUpdate, GuestID: g.ID.String(), ClientUpdatedAt: at,
+			Payload: &SyncPayload{Name: "Renamed", Pax: 1},
+		}})
+		testutil.NoErr(t, err)
+		if res[0].Status != "failed" || res[0].Retryable == nil || *res[0].Retryable {
+			t.Fatalf("mutationId %q = %+v, want failed without retry", id, res[0])
+		}
+	}
+	stored, err := svc.Get(context.Background(), g.ID, wid)
+	testutil.NoErr(t, err)
+	if stored.Name != "Base" {
+		t.Fatalf("refused mutations changed the row: name %q", stored.Name)
+	}
+	var applied int64
+	testutil.NoErr(t, db.Model(&models.AppliedMutation{}).Where("wedding_id = ?", wid).Count(&applied).Error)
+	if applied != 0 {
+		t.Fatalf("applied_mutations rows = %d, want 0", applied)
+	}
+}
+
+// An online write carrying an X-Mutation-Id the database cannot store or that
+// is not a plain ASCII token under maxMutationIDLen is refused and rolled back
+// instead of silently skipping the id or failing as a 500.
+func TestOnlineWrite_RejectsInvalidMutationID(t *testing.T) {
+	svc, _, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	g := seedGuest(t, svc, wid, "Base")
+	long := strings.Repeat("x", maxMutationIDLen+1)
+
+	if _, err := svc.UpdatePatch(ctx, g.ID, wid, &GuestPatch{Name: "Renamed", Pax: 1}, "a\x00b"); !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("NUL mutation id err = %v, want ErrGuestPatchInvalid", err)
+	}
+	if _, err := svc.UpdatePatch(ctx, g.ID, wid, &GuestPatch{Name: "Renamed", Pax: 1}, "bad\xffutf8"); !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("non-UTF-8 mutation id err = %v, want ErrGuestPatchInvalid", err)
+	}
+	if _, err := svc.UpdatePatch(ctx, g.ID, wid, &GuestPatch{Name: "Renamed", Pax: 1}, "café"); !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("non-ASCII mutation id err = %v, want ErrGuestPatchInvalid", err)
+	}
+	if _, err := svc.UpdatePatch(ctx, g.ID, wid, &GuestPatch{Name: "Renamed", Pax: 1}, long); !errors.As(err, new(FieldLenError)) {
+		t.Fatalf("oversized mutation id err = %v, want FieldLenError", err)
+	}
+
+	gid := uuid.New()
+	if _, err := svc.Create(ctx, &models.GuestRecord{ID: gid, WeddingID: wid, Name: "Nul", Pax: 1, RSVP: "no_response"}, "a\x00b"); !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("create with NUL mutation id err = %v, want ErrGuestPatchInvalid", err)
+	}
+
+	stored, err := svc.Get(ctx, g.ID, wid)
+	testutil.NoErr(t, err)
+	if stored.Name != "Base" {
+		t.Fatalf("refused online writes changed the row: name %q", stored.Name)
+	}
+	if _, err := svc.Get(ctx, gid, wid); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("create with invalid mutation id was stored: err = %v", err)
+	}
+}
+
+// Offline sync invariant 7: a seatNum below 1 is refused by the online API, so
+// sync fails it without retry instead of dropping the seat as a stale table and
+// landing the guest unseated (TestSync_TableSeatValidation's stale-table case
+// stays the exception).
+func TestSync_ZeroSeatFailsLikeOnline(t *testing.T) {
+	svc, db, wid := newGuestSyncService(t)
+	ctx := context.Background()
+	base := time.Now().Add(-10 * time.Minute)
+	table := &models.BanquetTable{ID: uuid.New(), WeddingID: wid, Name: "T1", Capacity: 4}
+	testutil.NoErr(t, db.Create(table).Error)
+	tID := table.ID.String()
+	zero := 0
+	seat := 3
+
+	gid := uuid.New()
+	testutil.NoErr(t, db.Create(&models.GuestRecord{
+		ID: gid, WeddingID: wid, Name: "Seated", Pax: 1, TableID: &table.ID, SeatNum: &seat,
+		CreatedAt: base, UpdatedAt: base,
+	}).Error)
+	if _, err := svc.UpdatePatch(ctx, gid, wid, &GuestPatch{
+		TableID: &tID, SeatNum: &zero, set: map[string]bool{"tableId": true, "seatNum": true},
+	}); !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("online zero seat err = %v, want ErrGuestPatchInvalid", err)
+	}
+	if err := svc.AssignSeat(ctx, gid, wid, table.ID, 0); !errors.Is(err, ErrGuestPatchInvalid) {
+		t.Fatalf("online AssignSeat(0) err = %v, want ErrGuestPatchInvalid", err)
+	}
+
+	res, err := svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpUpdate, GuestID: gid.String(), ClientUpdatedAt: base.Add(time.Minute),
+		Payload: &SyncPayload{Name: "Seated", Pax: 1, TableID: &tID, SeatNum: &zero},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "failed" || res[0].Retryable == nil || *res[0].Retryable {
+		t.Fatalf("sync zero seat update = %+v, want failed without retry", res[0])
+	}
+	g, err := svc.Get(ctx, gid, wid)
+	testutil.NoErr(t, err)
+	if g.TableID == nil || *g.TableID != table.ID || g.SeatNum == nil || *g.SeatNum != seat {
+		t.Fatalf("refused update moved the seat: table=%v seat=%v", g.TableID, g.SeatNum)
+	}
+
+	fresh := uuid.New()
+	res, err = svc.Sync(ctx, wid, []SyncMutation{{
+		Op: SyncOpCreate, GuestID: fresh.String(), ClientUpdatedAt: base.Add(time.Minute),
+		Payload: &SyncPayload{Name: "Fresh", Pax: 1, TableID: &tID, SeatNum: &zero},
+	}})
+	testutil.NoErr(t, err)
+	if res[0].Status != "failed" || res[0].Retryable == nil || *res[0].Retryable {
+		t.Fatalf("sync zero seat create = %+v, want failed without retry", res[0])
+	}
+	if _, err := svc.Get(ctx, fresh, wid); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("refused create stored a guest: err = %v", err)
+	}
+}
+
 // An overlapping delivery of the same mutation merges in both requests, because
 // the seen check reads outside the write transaction. The second markApplied
 // must be a no-op, not a 23505 that rolls back a write the server applied

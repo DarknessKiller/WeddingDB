@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -138,5 +139,51 @@ func TestTokenRepo_DeleteExpired(t *testing.T) {
 	testutil.NoErr(t, db.Model(&models.RefreshToken{}).Order("token").Pluck("token", &left).Error)
 	if len(left) != 2 || left[0] != "fresh" || left[1] != "rotated" {
 		t.Fatalf("tokens left = %v, want [fresh rotated]", left)
+	}
+}
+
+// Refresh rows per account stay bounded: a client rotating in a loop must not
+// grow the table without limit, and other accounts' sessions stay untouched.
+func TestTokenRepo_TrimBoundsRowsPerAdmin(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	testutil.NoErr(t, err)
+	testutil.NoErr(t, db.Exec(`CREATE TABLE refresh_tokens (
+		id TEXT PRIMARY KEY, admin_id TEXT, wedding_id TEXT, token TEXT,
+		expires_at DATETIME, created_at DATETIME, rotated_at DATETIME,
+		replaced_by TEXT, token_version INTEGER)`).Error)
+	repo := NewTokenRepo(db)
+	ctx := context.Background()
+
+	adminID := uuid.New()
+	otherID := uuid.New()
+	base := time.Now()
+	for i := range maxRetainedTokensPerAdmin + 5 {
+		testutil.NoErr(t, repo.Save(ctx, &models.RefreshToken{
+			ID:        uuid.New(),
+			AdminID:   adminID,
+			Token:     fmt.Sprintf("tok-%03d", i),
+			ExpiresAt: base.Add(time.Hour),
+			CreatedAt: base.Add(time.Duration(i) * time.Second),
+		}))
+	}
+	testutil.NoErr(t, repo.Save(ctx, &models.RefreshToken{
+		ID:        uuid.New(),
+		AdminID:   otherID,
+		Token:     "other-admin",
+		ExpiresAt: base.Add(time.Hour),
+	}))
+
+	var got []string
+	testutil.NoErr(t, db.Model(&models.RefreshToken{}).Where("admin_id = ?", adminID).Order("token").Pluck("token", &got).Error)
+	if len(got) != maxRetainedTokensPerAdmin {
+		t.Fatalf("rows for admin = %d, want %d", len(got), maxRetainedTokensPerAdmin)
+	}
+	if got[0] != fmt.Sprintf("tok-%03d", 5) || got[len(got)-1] != fmt.Sprintf("tok-%03d", maxRetainedTokensPerAdmin+4) {
+		t.Fatalf("kept = %v, want newest %d tokens only", got, maxRetainedTokensPerAdmin)
+	}
+	var other int64
+	testutil.NoErr(t, db.Model(&models.RefreshToken{}).Where("token = ?", "other-admin").Count(&other).Error)
+	if other != 1 {
+		t.Fatalf("other admin's token count = %d, want 1", other)
 	}
 }

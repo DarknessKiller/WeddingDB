@@ -1,3 +1,30 @@
+<script module lang="ts">
+  // Mirrors backend/internal/handlers/upload.go and sanitizeURL in wedding.go,
+  // so an upload is refused before the bytes are sent and a pasted URL cannot
+  // break out of the CSS preview.
+  const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024;
+  const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'];
+
+  /** The server's size cap and extension allowlist; null when the file passes. */
+  export function uploadError(file: { name: string; size: number }): string | null {
+    if (file.size > MAX_UPLOAD_FILE_BYTES) return 'File too large (max 5 MiB)';
+    const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+    if (!IMAGE_EXTENSIONS.includes(ext)) return 'File type not allowed. Use JPG, PNG, GIF, WebP, or SVG';
+    return null;
+  }
+
+  /** The server's sanitizeURL: http(s) or / ./ paths, no CSS-breaking characters. */
+  export function sanitizeImageUrl(value: string): string {
+    const s = value.trim();
+    if (!s || s.startsWith('//')) return '';
+    const allowed = s.startsWith('https://') || s.startsWith('http://') || s.startsWith('/') || s.startsWith('./');
+    if (!allowed) return '';
+    // A backslash, whitespace, parenthesis or quote ends an unquoted CSS url() early.
+    if (/[()"';}{\\ \t\r\n]/.test(s)) return '';
+    return s;
+  }
+</script>
+
 <script lang="ts">
   import Upload from 'lucide-svelte/icons/upload';
 import X from 'lucide-svelte/icons/x';
@@ -14,7 +41,7 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
     posY = $bindable('50%'),
     blur = $bindable(0),
     label = 'Image',
-    accept = 'image/*',
+    accept = '.jpg,.jpeg,.png,.gif,.webp,.svg',
     showBlur = false,
     aspect = 'video',
   }: {
@@ -38,10 +65,19 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
 
   let uploading = $state(false);
 
+  // Only a URL the server would accept reaches the preview and the saved value.
+  let safeUrl = $derived(sanitizeImageUrl(value));
+
   async function handleFile(e: Event) {
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
+    const invalid = uploadError(file);
+    if (invalid) {
+      addToast(invalid, 'error');
+      input.value = '';
+      return;
+    }
     uploading = true;
     try {
       const result = await uploadFile(file);
@@ -53,6 +89,17 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
       uploading = false;
       input.value = '';
     }
+  }
+
+  function handleUrl(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const raw = input.value.trim();
+    const url = sanitizeImageUrl(raw);
+    if (raw && !url) {
+      addToast('Image URL must be http(s) or a / path, with no spaces, quotes, parentheses or braces', 'error');
+      return;
+    }
+    value = url;
   }
 
   function clear() {
@@ -71,11 +118,11 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
       <!-- Preview -->
       <div class="relative {aspect === 'square' ? 'aspect-square' : aspect === 'portrait' ? 'aspect-[9/16]' : 'aspect-video'} overflow-hidden bg-gray-100">
         {#if aspect === 'square'}
-          <img src={value} alt={label} class="absolute inset-0 w-full h-full object-cover" style={`object-position: ${posX} ${posY};`} />
+          <img src={safeUrl} alt={label} class="absolute inset-0 w-full h-full object-cover" style={`object-position: ${posX} ${posY};`} />
         {:else}
           <div
             class="absolute inset-0 bg-cover bg-no-repeat transition-all duration-300"
-            style={`background-image: url(${value}); background-size: ${size}; background-position: ${posX} ${posY}; filter: blur(${blur}px); transform: scale(${blur > 0 ? 1.1 : 1});`}
+            style={`${safeUrl ? `background-image: url("${safeUrl}"); ` : ''}background-size: ${size}; background-position: ${posX} ${posY}; filter: blur(${blur}px); transform: scale(${blur > 0 ? 1.1 : 1});`}
           ></div>
         {/if}
         <!-- Remove button -->
@@ -158,7 +205,7 @@ import Maximize2 from 'lucide-svelte/icons/maximize-2';
         type="url"
         aria-label="Image URL"
         maxlength={LIMITS.url}
-        onchange={(e) => value = (e.target as HTMLInputElement).value.trim()}
+        onchange={handleUrl}
         placeholder="Or paste image URL..."
         class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs bg-white focus:border-red focus:ring-1 focus:ring-red/15 outline-none transition-all"
       />

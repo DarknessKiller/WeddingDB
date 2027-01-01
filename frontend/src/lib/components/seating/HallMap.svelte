@@ -974,13 +974,13 @@ import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   </span>
   <!-- Zoom controls -->
   <div class="absolute top-3 right-3 sm:top-4 sm:right-4 z-40 flex flex-col gap-1.5" style="position: absolute !important;">
-    <button onclick={() => zoomAt(zoom + 0.15, stageW / 2, stageH / 2)} class="w-8 h-8 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Zoom in">
+    <button onclick={() => zoomAt(zoom + 0.15, stageW / 2, stageH / 2)} class="w-11 h-11 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Zoom in">
       <ZoomIn class="w-4 h-4" />
     </button>
-    <button onclick={() => zoomAt(zoom - 0.15, stageW / 2, stageH / 2)} class="w-8 h-8 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Zoom out">
+    <button onclick={() => zoomAt(zoom - 0.15, stageW / 2, stageH / 2)} class="w-11 h-11 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Zoom out">
       <ZoomOut class="w-4 h-4" />
     </button>
-    <button onclick={resetView} class="w-8 h-8 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Fit hall to view" title="Fit hall to view">
+    <button onclick={resetView} class="w-11 h-11 sm:w-9 sm:h-9 {dark ? 'bg-gray-800 border-gray-700 hover:bg-gray-700 text-gray-300' : 'bg-white border-gray-200 hover:bg-gray-50 text-gray-600'} border rounded-lg shadow-sm flex items-center justify-center transition-colors" aria-label="Fit hall to view" title="Fit hall to view">
       <RotateCcw class="w-4 h-4" />
     </button>
     <div class="text-center text-xs {dark ? 'text-gray-500' : 'text-gray-500'} font-medium mt-0.5">{Math.round(zoom * 100)}%</div>

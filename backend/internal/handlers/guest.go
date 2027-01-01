@@ -426,8 +426,7 @@ func (h *GuestHandler) BulkImport(c fuego.ContextWithBody[BulkImportRequest]) (a
 			errors.Is(err, services.ErrInvalidGuestPax) || isGuestMissing(err) {
 			return nil, seatAssignmentError(err)
 		}
-		slog.ErrorContext(ctx, "bulk import failed", "err", err)
-		return nil, fuego.InternalServerError{Title: "Bulk import failed"}
+		return nil, internalError(ctx, err, "Bulk import failed")
 	}
 	return map[string]any{"imported": count}, nil
 }

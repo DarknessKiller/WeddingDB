@@ -146,6 +146,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   });
 
   let errors = $state<Record<string, string>>({});
+  let errorAnnouncement = $state('');
   let isSubmitting = $state(false);
 
   // Another device changed a table or the layout: refresh the map, but never
@@ -215,6 +216,9 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   }
 
   function validate() {
+    // The API rejects a whitespace-only name and stores a padded one verbatim;
+    // trim here so validation, submit and the toast all see the same value.
+    form.name = form.name.trim();
     form.pax = clampPax(form.pax);
     const fieldErrors: Record<string, string> = {};
     const result = schema.safeParse(form);
@@ -241,6 +245,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
       }
     }
     errors = fieldErrors;
+    errorAnnouncement = Object.values(fieldErrors)[0] ?? '';
     return Object.keys(fieldErrors).length === 0;
   }
 
@@ -251,7 +256,13 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
   }
 
   async function handleSubmit() {
-    if (!validate()) return;
+    if (!validate()) {
+      // Announce and move focus to the first invalid field for keyboard and
+      // screen-reader users; the red text alone is easy to miss.
+      const firstId = errors.name ? 'name' : errors.email ? 'email' : errors.pax ? 'pax' : errors.seatNumbers ? 'table' : null;
+      if (firstId) document.getElementById(firstId)?.focus();
+      return;
+    }
     isSubmitting = true;
     try {
         const firstSeat = form.seatNumbers?.[0] ?? null;
@@ -320,6 +331,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
       </div>
 
       <form onsubmit={(e) => { e.preventDefault(); handleSubmit(); }} class="space-y-5">
+        <div class="sr-only" role="alert" aria-live="assertive">{errorAnnouncement}</div>
         <!-- Name -->
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
@@ -329,13 +341,15 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
               type="text"
               bind:value={form.name}
               maxlength={LIMITS.name}
+              aria-invalid={errors.name ? 'true' : undefined}
+              aria-describedby={errors.name ? 'name-error' : undefined}
               class={cn("w-full px-4 py-2.5 border rounded-xl text-sm bg-white outline-none transition-all",
                 errors.name ? "border-red focus:ring-2 focus:ring-red/15" : "border-gray-200 focus:border-gold focus:ring-2 focus:ring-gold/15"
               )}
               placeholder="Guest name"
             />
             {#if errors.name}
-              <p class="mt-1 text-xs text-red flex items-center gap-1"><AlertCircle class="w-3 h-3" />{errors.name}</p>
+              <p id="name-error" class="mt-1 text-xs text-red flex items-center gap-1"><AlertCircle class="w-3 h-3" />{errors.name}</p>
             {/if}
           </div>
         </div>
@@ -374,12 +388,14 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
                 if (Number.isInteger(n) && n >= 1) onPaxChange(Math.min(n, LIMITS.guestPax));
               }}
               onblur={() => { form.pax = clampPax(form.pax); }}
+              aria-invalid={errors.pax ? 'true' : undefined}
+              aria-describedby={errors.pax ? 'pax-error' : undefined}
               class={cn("w-full px-4 py-2.5 border rounded-xl text-sm bg-white outline-none transition-all",
                 errors.pax ? "border-red focus:ring-2 focus:ring-red/15" : "border-gray-200 focus:border-gold focus:ring-2 focus:ring-gold/15"
               )}
             />
             {#if errors.pax}
-              <p class="mt-1 text-xs text-red flex items-center gap-1"><AlertCircle class="w-3 h-3" />{errors.pax}</p>
+              <p id="pax-error" class="mt-1 text-xs text-red flex items-center gap-1"><AlertCircle class="w-3 h-3" />{errors.pax}</p>
             {/if}
           </div>
         </div>
@@ -419,7 +435,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
         {/if}
 
         {#if errors.seatNumbers}
-          <p class="text-xs text-red flex items-center gap-1"><AlertCircle class="w-3 h-3" />{errors.seatNumbers}</p>
+          <p class="text-xs text-red flex items-center gap-1" role="alert"><AlertCircle class="w-3 h-3" />{errors.seatNumbers}</p>
         {/if}
 
         <!-- RSVP -->
@@ -434,6 +450,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
             ] as opt}
               <button
                 type="button"
+                aria-pressed={form.rsvp === opt.value}
                 onclick={() => form.rsvp = opt.value as FormData['rsvp']}
                 class={cn(
                   "flex-1 py-2.5 rounded-xl text-sm font-semibold border-2 transition-all",
@@ -458,6 +475,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
             {#each DIETARY_OPTIONS as opt}
               <button
                 type="button"
+                aria-pressed={form.dietary?.includes(opt.id) ?? false}
                 onclick={() => toggleDietary(opt.id)}
                 class={cn(
                   "px-3.5 py-2 rounded-xl text-sm font-medium border transition-all",
@@ -475,7 +493,7 @@ import AlertCircle from 'lucide-svelte/icons/alert-circle';
         <!-- VIP -->
         <div class="flex items-center gap-3">
           <label class="relative inline-flex items-center cursor-pointer">
-            <input type="checkbox" bind:checked={form.isVip} class="sr-only peer" />
+            <input type="checkbox" aria-label="VIP Guest" bind:checked={form.isVip} class="sr-only peer" />
             <div class="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:bg-gold transition-colors after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full"></div>
           </label>
           <span class="text-sm font-semibold text-gray-700">VIP Guest</span>

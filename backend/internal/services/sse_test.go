@@ -397,6 +397,92 @@ func TestSSEHub_ResubscribeClosesLocalStreams(t *testing.T) {
 	}
 }
 
+// The hub must not report ready before Redis confirms its own PSubscribe: a
+// successful write only means the bytes left the socket. Once the confirmation
+// is observed the hub may accept clients, and every later Subscription is a
+// reconnect whose gap lost events, so it must close streams.
+func TestSSEHub_ReadyWaitsForSubscriptionConfirmation(t *testing.T) {
+	mr := miniredis.RunT(t)
+	var (
+		mu        sync.Mutex
+		peer      *server.Peer
+		swallowed bool
+	)
+	mr.Server().SetPreHook(func(p *server.Peer, cmd string, args ...string) bool {
+		if cmd != "PSUBSCRIBE" {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		peer = p
+		if !swallowed {
+			swallowed = true
+			return true // drop the subscribe: Redis never confirms it
+		}
+		return false
+	})
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	ctx, cancel := context.WithCancel(context.Background())
+	hub := &SSEHub{
+		clients: make(map[uuid.UUID]map[string]*SSEClient),
+		ctx:     ctx,
+		cancel:  cancel,
+		redis:   rdb,
+		pubsub:  rdb.PSubscribe(ctx),
+		ready:   make(chan struct{}),
+	}
+	go hub.subscribeRedis()
+	t.Cleanup(func() {
+		cancel()
+		testutil.NoErr(t, hub.pubsub.Close())
+		testutil.NoErr(t, rdb.Close())
+	})
+
+	select {
+	case <-hub.ready:
+		t.Fatal("hub reported ready before Redis confirmed its PSubscribe")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	dropPeer := func() {
+		mu.Lock()
+		p := peer
+		mu.Unlock()
+		if p == nil {
+			t.Fatal("subscriber connection was never recorded")
+		}
+		p.Close()
+		// miniredis closes the socket after the next command, so a Ping wakes it
+		// instead of waiting for go-redis's 3s channel health check. The write
+		// may error against the torn-down socket; either way the conn wakes.
+		if err := hub.pubsub.Ping(ctx); err != nil {
+			t.Logf("wake Ping after closing subscriber: %v", err)
+		}
+	}
+
+	// Drop the subscriber connection so go-redis reconnects and re-subscribes;
+	// the confirmation of that re-subscribe lets the hub report ready.
+	dropPeer()
+	select {
+	case <-hub.ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hub did not become ready after Redis confirmed its resubscribe")
+	}
+
+	// A Subscription after ready is a reconnect with clients already joined: it
+	// must close their streams so they refetch a fresh snapshot.
+	wid := uuid.New()
+	client, err := hub.Subscribe(ctx, wid, uuid.New())
+	testutil.NoErr(t, err)
+	t.Cleanup(func() { hub.Unsubscribe(client) })
+	dropPeer()
+	select {
+	case <-client.Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("resubscribe after ready did not close local streams")
+	}
+}
+
 // The subscriber must skip this replica's own echo, or the event is delivered twice.
 func TestSSEHub_SubscriberSkipsOwnEcho(t *testing.T) {
 	hub := testSSEHub(t)

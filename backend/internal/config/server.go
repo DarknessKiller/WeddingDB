@@ -45,7 +45,12 @@ func NewFuegoServer(env Env, version string) *fuego.Server {
 				slog.ErrorContext(ctx, "request failed", "error", err)
 				return fuego.InternalServerError{Title: "Internal Server Error"}
 			}),
+			// The default Swagger UI loads an unpinned script from unpkg.com on
+			// the app origin, which holds session tokens in sessionStorage, and the
+			// spec exposes the full admin API. Serve neither in production.
 			fuego.WithOpenAPIConfig(fuego.OpenAPIConfig{
+				Disabled:         true,
+				DisableSwaggerUI: true,
 				Info: &openapi3.Info{
 					Title:       "WeddingDB API",
 					Description: "Wedding guest management and seating API",

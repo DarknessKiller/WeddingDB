@@ -411,7 +411,12 @@ func (t *tableSeats) check(guestID uuid.UUID, pax int, seatNum *int) error {
 		return nil
 	}
 	// Bound seatNum before adding pax: a huge value would overflow past the check.
-	if *seatNum < 1 || *seatNum > t.capacity || *seatNum+pax-1 > t.capacity {
+	if *seatNum < 1 {
+		// Not a stale table: the online API refuses this seat as a bad value, so
+		// sync must fail it too instead of dropping the seat (invariant 7).
+		return fmt.Errorf("%w: seatNum must be at least 1", ErrGuestPatchInvalid)
+	}
+	if *seatNum > t.capacity || *seatNum+pax-1 > t.capacity {
 		return ErrSeatRange
 	}
 	start, guestEnd := *seatNum, *seatNum+pax-1
@@ -695,9 +700,10 @@ func (s *GuestService) BulkCreate(ctx context.Context, guests []models.GuestReco
 	}
 	if len(events) > bulkResyncThreshold && s.sseHub != nil {
 		// One resync instead of a burst that would overflow every client's
-		// event buffer and force the same reconnect anyway.
+		// event buffer and force the same reconnect anyway. Published off the
+		// request path so a slow Redis cannot delay the response.
 		s.sseHub.reconnectWedding(weddingID)
-		s.sseHub.broadcastResync(context.Background(), weddingID)
+		go s.sseHub.broadcastResync(context.Background(), weddingID)
 		return created, nil
 	}
 	for _, g := range events {
@@ -889,7 +895,7 @@ func (s *GuestService) applySyncMutation(ctx context.Context, weddingID uuid.UUI
 	if m.ClientUpdatedAt.IsZero() {
 		return SyncResult{GuestID: m.GuestID, Status: "failed", Reason: "clientUpdatedAt required", Retryable: new(false)}
 	}
-	if len(m.MutationID) > maxMutationIDLen {
+	if len(m.MutationID) > maxMutationIDLen || mutationIDTextInvalid(m.MutationID) {
 		return SyncResult{GuestID: m.GuestID, Status: "failed", Reason: "invalid mutationId", Retryable: new(false)}
 	}
 	// A retry can run after the device's clock lead has passed and get a later
@@ -1337,12 +1343,37 @@ func mutationOf(ids []string) string {
 // the id is stored exactly when the write commits. Legacy clients send none.
 // A duplicate id from an overlapping delivery is a no-op: the read that skipped
 // it ran outside this transaction, so its row can land first (invariant 5).
+// An id fails validation by rolling the transaction back: skipping it silently
+// would leave the queued replay unrecognised, and a NUL or invalid UTF-8 id
+// makes Postgres reject the insert with SQLSTATE 22021.
 func markApplied(tx *gorm.DB, weddingID uuid.UUID, mutationID string) error {
-	if mutationID == "" || len(mutationID) > maxMutationIDLen {
+	if mutationID == "" {
 		return nil
+	}
+	if len(mutationID) > maxMutationIDLen {
+		return FieldLenError{Field: "mutationId", Max: maxMutationIDLen}
+	}
+	if mutationIDTextInvalid(mutationID) {
+		return fmt.Errorf("%w: mutationId must be printable ASCII", ErrGuestPatchInvalid)
 	}
 	return tx.Clauses(clause.OnConflict{DoNothing: true}).
 		Create(&models.AppliedMutation{WeddingID: weddingID, MutationID: mutationID, AppliedAt: time.Now()}).Error
+}
+
+// mutationIDTextInvalid reports a mutation id that is not a plain ASCII token.
+// HTTP headers allow obs-text bytes, and Postgres refuses a NUL or invalid UTF-8
+// in a text parameter (SQLSTATE 22021). An offline mutation whose id failed that
+// insert would fail retryably forever and never leave the queue.
+func mutationIDTextInvalid(id string) bool {
+	if !validText(id) {
+		return true
+	}
+	for _, r := range id {
+		if r < ' ' || r > '~' {
+			return true
+		}
+	}
+	return false
 }
 
 // appendNote joins existing notes and notes added at check-in with a newline.

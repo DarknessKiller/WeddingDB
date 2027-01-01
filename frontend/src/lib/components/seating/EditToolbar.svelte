@@ -115,7 +115,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     <button
       onclick={() => addElement(type)}
       disabled={saving}
-      class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+      class="px-2 py-1 min-h-11 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
     >
       {type === 'dj_counter' ? 'DJ' : type.charAt(0).toUpperCase() + type.slice(1)}
     </button>
@@ -125,7 +125,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     <button
       onclick={() => onUndo?.()}
       disabled={!canUndo || saving}
-      class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+      class="px-2 py-1 min-h-11 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
       title="Undo (Ctrl+Z)"
       aria-label="Undo"
     >
@@ -134,7 +134,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     <button
       onclick={() => onRedo?.()}
       disabled={!canRedo || saving}
-      class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+      class="px-2 py-1 min-h-11 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
       title="Redo (Ctrl+Shift+Z)"
       aria-label="Redo"
     >
@@ -146,7 +146,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
     <button
       onclick={() => onDelete(selectedId!)}
       disabled={saving}
-      class="px-2 py-1 border border-red-200 text-red rounded-lg hover:bg-red-50 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+      class="px-2 py-1 min-h-11 border border-red-200 text-red rounded-lg hover:bg-red-50 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
     >
       <Trash2 class="w-3 h-3" /> Delete{elementCount > 1 ? ` (${elementCount})` : ''}
     </button>
@@ -157,7 +157,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <button
         onclick={() => onReorder?.('front')}
         disabled={saving}
-        class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+        class="px-2 py-1 min-h-11 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
         title="Bring to front"
       >
         <ChevronsUp class="w-3 h-3" /> Front
@@ -165,7 +165,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
       <button
         onclick={() => onReorder?.('back')}
         disabled={saving}
-        class="px-2 py-1 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+        class="px-2 py-1 min-h-11 border border-gray-200 rounded-lg hover:bg-gray-50 text-gray-700 font-medium transition-colors flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
         title="Send to back"
       >
         <ChevronsDown class="w-3 h-3" /> Back
@@ -205,7 +205,7 @@ import AlignVerticalDistributeCenter from 'lucide-svelte/icons/align-vertical-di
 
   <button
     onclick={() => onSnapToggle?.()}
-    class="px-2 py-1 border rounded-lg font-medium transition-colors flex items-center gap-1 {snap ? 'border-gold bg-gold/10 text-gray-800' : 'border-gray-200 text-gray-500 hover:bg-gray-50'}"
+    class="px-2 py-1 min-h-11 border rounded-lg font-medium transition-colors flex items-center gap-1 {snap ? 'border-gold bg-gold/10 text-gray-800' : 'border-gray-200 text-gray-500 hover:bg-gray-50'}"
     title="Snap to grid"
     aria-pressed={snap}
   >

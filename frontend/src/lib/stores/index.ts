@@ -19,12 +19,42 @@ export interface Toast {
 }
 export const toasts = writable<Toast[]>([]);
 
+const TOAST_MS = { success: 3500, info: 3500, error: 8000 } as const;
+type ToastTimer = { timer: ReturnType<typeof setTimeout> | null; remaining: number; started: number };
+const toastTimers = new Map<string, ToastTimer>();
+
+export function removeToast(id: string) {
+  const entry = toastTimers.get(id);
+  if (entry?.timer != null) clearTimeout(entry.timer);
+  toastTimers.delete(id);
+  toasts.update(t => t.filter(toast => toast.id !== id));
+}
+
+// Hovering or focusing a toast pauses its auto-dismiss so a long message can be read.
+export function pauseToast(id: string) {
+  const entry = toastTimers.get(id);
+  if (!entry || entry.timer === null) return;
+  clearTimeout(entry.timer);
+  entry.timer = null;
+  entry.remaining = Math.max(0, entry.remaining - (Date.now() - entry.started));
+}
+
+export function resumeToast(id: string) {
+  const entry = toastTimers.get(id);
+  if (!entry || entry.timer !== null) return;
+  entry.started = Date.now();
+  entry.timer = setTimeout(() => removeToast(id), entry.remaining);
+}
+
 export function addToast(message: string, type: Toast['type'] = 'info') {
   const id = Math.random().toString(36).slice(2);
   toasts.update(t => [...t, { id, message, type }]);
-  setTimeout(() => {
-    toasts.update(t => t.filter(toast => toast.id !== id));
-  }, type === 'error' ? 8000 : 3500);
+  const remaining = TOAST_MS[type];
+  toastTimers.set(id, {
+    timer: setTimeout(() => removeToast(id), remaining),
+    remaining,
+    started: Date.now(),
+  });
 }
 
 // Sidebar state

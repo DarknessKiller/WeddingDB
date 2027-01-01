@@ -200,6 +200,9 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   function openEdit(table: BanquetTable) {
+    // Focus the trigger first: the menu item goes away in the same flush, and the
+    // drawer's trapFocus would capture the removed item as its return target.
+    menuReturnFocus?.focus();
     contextMenu = null;
     editingTable = table;
     formName = table.name;
@@ -278,6 +281,8 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   function requestDelete(table: BanquetTable) {
+    // Restore focus to the trigger before the confirm dialog takes over.
+    menuReturnFocus?.focus();
     contextMenu = null;
     deleteTarget = table;
     showDeleteConfirm = true;
@@ -354,8 +359,10 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   async function handleSaveLayout(editTables: BanquetTable[], editElements: HallElement[], hw: number, hh: number, knownElementIds: string[] | undefined) {
+    // The save and every write after it belong to the wedding it started in.
+    const forWid = wid;
     try {
-      await saveLayout(wid, {
+      await saveLayout(forWid, {
         hallWidth: hw,
         hallHeight: hh,
         tables: editTables.map(t => ({ id: t.id, x: t.x, y: t.y, degree: t.degree, capacity: t.capacity, isVip: t.isVip })),
@@ -363,16 +370,20 @@ import Map from 'lucide-svelte/icons/map';
         knownElementIds,
       });
     } catch (e: any) {
+      if (forWid !== wid) return;
       addToast(e.message ?? 'Save failed', 'error');
       return;
     }
+    if (forWid !== wid) return;
     addToast('Layout saved', 'success');
     // The layout is already saved: a refresh failure must not read as a failed save.
     try {
       await loadData();
     } catch (e: any) {
+      if (forWid !== wid) return;
       addToast('Layout saved; refresh failed', 'error');
     }
+    if (forWid !== wid) return;
     // After the reload: leaving edit mode first shows the stale layout.
     editMode = false;
   }
@@ -382,15 +393,18 @@ import Map from 'lucide-svelte/icons/map';
   }
 
   async function retry() {
+    // A stale rejection must not replace the new wedding's tables with the error panel.
+    const forWid = wid;
     loading = true;
     tablesError = null;
     try {
       await loadData();
     } catch (e: any) {
+      if (forWid !== wid) return;
       tablesError = e.message ?? 'Failed to load tables';
       addToast(tablesError ?? 'Failed to load tables', 'error');
     } finally {
-      loading = false;
+      if (forWid === wid) loading = false;
     }
   }
 
@@ -422,14 +436,14 @@ import Map from 'lucide-svelte/icons/map';
     <div class="flex items-center gap-1.5 sm:gap-2">
       <!-- Edit mode ends only through the HallMap Save/Cancel, which guard unsaved edits; a table change would reset them. -->
       {#if !editMode}
-        <button onclick={() => editMode = true} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
+        <button onclick={() => editMode = true} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 min-h-11 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
           <Map class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Edit Layout</span><span class="sm:hidden">Layout</span>
         </button>
-        <button onclick={openCreate} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-1.5 sm:gap-2">
+        <button onclick={openCreate} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 min-h-11 bg-red text-white rounded-xl text-xs sm:text-sm font-semibold hover:bg-red-light transition-colors flex items-center gap-1.5 sm:gap-2">
           <Plus class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Add Table</span><span class="sm:hidden">Add</span>
         </button>
       {/if}
-      <button onclick={() => goto(`/${wid}/seating`)} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
+      <button onclick={() => goto(`/${wid}/seating`)} class="px-2.5 sm:px-4 py-1.5 sm:py-2.5 min-h-11 border border-black/[0.06] bg-white/90 rounded-xl text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 sm:gap-2">
         <Users class="w-3.5 h-3.5 sm:w-4 sm:h-4" /> <span class="hidden sm:inline">Manage Seating</span><span class="sm:hidden">Seating</span>
       </button>
     </div>
@@ -491,61 +505,62 @@ import Map from 'lucide-svelte/icons/map';
       {#each sortedTables as table (table.id)}
         {@const occ = getOcc(table.id)}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div
-          onclick={() => goto(`/${wid}/seating?table=${table.id}`)}
           oncontextmenu={(e) => { if (!editMode) handleCtx(e, table); }}
-          onkeydown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') goto(`/${wid}/seating?table=${table.id}`); }}
-          class={cn(
-            "bg-white/90 backdrop-blur-xl border rounded-2xl p-3 sm:p-5 flex flex-col items-center gap-2 sm:gap-3 transition-all cursor-pointer group relative",
-            table.isVip ? "border-gold-200 hover:border-gold hover:shadow-lg hover:-translate-y-0.5" : "border-black/[0.06] hover:border-gold/30 hover:shadow-lg hover:-translate-y-0.5"
-          )}
-          role="button"
-          tabindex="0"
+          class="relative group"
         >
-          <!-- Three-dot menu -->
+          <!-- Three-dot menu, a sibling of the card button: a button cannot nest another -->
           {#if !editMode}
             <button
               onclick={(e) => { e.stopPropagation(); handleCtx(e, table); }}
-              class="absolute top-2 right-2 p-1.5 rounded-lg opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 hover:bg-gray-100 transition-all"
+              class="absolute top-2 right-2 z-10 p-1.5 rounded-lg opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 hover:bg-gray-100 transition-all"
               aria-label="Table options"
             >
               <MoreVertical class="w-4 h-4 text-gray-500" />
             </button>
           {/if}
 
-          <!-- Occupancy Ring -->
-          <div class="relative">
-            <svg class="w-11 h-11 sm:w-14 sm:h-14" viewBox="0 0 56 56">
-              <circle cx="28" cy="28" r={RING_R} fill="none" stroke="#F3F4F6" stroke-width="5" />
-              <circle
-                cx="28" cy="28" r={RING_R}
-                fill="none"
-                stroke={occ.percentage >= 90 ? '#A11217' : occ.percentage >= 60 ? '#D4AF37' : '#059669'}
-                stroke-width="5"
-                stroke-dasharray={RING_CIRCUM}
-                stroke-dashoffset={RING_CIRCUM * (1 - occ.percentage / 100)}
-                stroke-linecap="round"
-                class="transition-all duration-700"
-                style="transform: rotate(-90deg); transform-origin: center;"
-              />
-              <text x="28" y="28" text-anchor="middle" dominant-baseline="central"
-                class="font-bold text-gray-800 group-hover:text-red transition-colors"
-                font-size="15"
-              >{tableName(table.id, tables, 'Unnamed table')}</text>
-            </svg>
-          </div>
+          <button
+            type="button"
+            onclick={() => goto(`/${wid}/seating?table=${table.id}`)}
+            class={cn(
+              "w-full bg-white/90 backdrop-blur-xl border rounded-2xl p-3 sm:p-5 flex flex-col items-center gap-2 sm:gap-3 transition-all cursor-pointer",
+              table.isVip ? "border-gold-200 hover:border-gold hover:shadow-lg hover:-translate-y-0.5" : "border-black/[0.06] hover:border-gold/30 hover:shadow-lg hover:-translate-y-0.5"
+            )}
+          >
+            <!-- Occupancy Ring -->
+            <div class="relative">
+              <svg class="w-11 h-11 sm:w-14 sm:h-14" viewBox="0 0 56 56">
+                <circle cx="28" cy="28" r={RING_R} fill="none" stroke="#F3F4F6" stroke-width="5" />
+                <circle
+                  cx="28" cy="28" r={RING_R}
+                  fill="none"
+                  stroke={occ.percentage >= 90 ? '#A11217' : occ.percentage >= 60 ? '#D4AF37' : '#059669'}
+                  stroke-width="5"
+                  stroke-dasharray={RING_CIRCUM}
+                  stroke-dashoffset={RING_CIRCUM * (1 - occ.percentage / 100)}
+                  stroke-linecap="round"
+                  class="transition-all duration-700"
+                  style="transform: rotate(-90deg); transform-origin: center;"
+                />
+                <text x="28" y="28" text-anchor="middle" dominant-baseline="central"
+                  class="font-bold text-gray-800 group-hover:text-red transition-colors"
+                  font-size="15"
+                >{tableName(table.id, tables, 'Unnamed table')}</text>
+              </svg>
+            </div>
 
-          <div class="text-center">
-            <div class="font-semibold text-xs sm:text-sm text-gray-800">{tableName(table.id, tables, 'Unnamed table')}</div>
-            <div class="text-xs sm:text-xs text-gray-500">{occ.occupied}/{table.capacity} seats</div>
-          </div>
+            <div class="text-center">
+              <div class="font-semibold text-xs sm:text-sm text-gray-800">{tableName(table.id, tables, 'Unnamed table')}</div>
+              <div class="text-xs sm:text-xs text-gray-500">{occ.occupied}/{table.capacity} seats</div>
+            </div>
 
-          {#if table.isVip}
-            <span class="inline-flex items-center gap-1 px-2 py-0.5 bg-gold-50 text-gold-ink border border-gold-200 rounded-full text-[11px] font-bold">
-              <Star class="w-3 h-3 fill-gold" /> VIP
-            </span>
-          {/if}
+            {#if table.isVip}
+              <span class="inline-flex items-center gap-1 px-2 py-0.5 bg-gold-50 text-gold-ink border border-gold-200 rounded-full text-[11px] font-bold">
+                <Star class="w-3 h-3 fill-gold" /> VIP
+              </span>
+            {/if}
+          </button>
         </div>
       {/each}
     </div>
