@@ -8,6 +8,11 @@ permissions:
   contents: write
   packages: write
 
+# Serialize releases so two tag pushes cannot race to move :latest.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   # Gate on master's CI definition, not the tagged commit's: a tag on a commit
   # that weakened ci.yml must not publish an image.
@@ -50,15 +55,27 @@ jobs:
         id: repo
         run: echo "LOWERCASE=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
+      - name: Compute image tags
+        id: tags
+        run: |
+          image="ghcr.io/${{ steps.repo.outputs.LOWERCASE }}"
+          tags="$image:${{ steps.version.outputs.VERSION }}"
+          # Only the newest semver tag merged to master may move :latest, so a
+          # late maintenance release cannot roll operators back on pull.
+          git fetch --no-tags --tags origin
+          highest=$(git tag --merged origin/master --list 'v*' --sort=-v:refname | head -n1)
+          if [ "$highest" = "$GITHUB_REF_NAME" ]; then
+            tags="$tags"$'\n'"$image:latest"
+          fi
+          { echo 'tags<<EOF'; echo "$tags"; echo EOF; } >> "$GITHUB_OUTPUT"
+
       - name: Build and push Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/${{ steps.repo.outputs.LOWERCASE }}:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ steps.repo.outputs.LOWERCASE }}:latest
+          tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             VERSION=${{ steps.version.outputs.VERSION }}
 

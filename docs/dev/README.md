@@ -124,18 +124,15 @@ docker compose up -d
 - `weddingdb_pgdata` volume: PostgreSQL data. Survives `down`, removed by `down -v`.
 - `weddingdb_uploads` volume: uploaded kiosk logos and backgrounds, mounted at `/app/uploads`.
 
-### Backup and restore
+### Backup
 
-Run from the repository root. Both scripts discover Postgres with `docker compose ps -q postgres`; `CONTAINER` is the fallback when Compose is unavailable. `DB_USER` defaults to `weddingdb`.
+Run from the repository root. The script discovers Postgres with `docker compose ps -q postgres`; `CONTAINER` is the fallback when Compose is unavailable. `DB_USER` defaults to `weddingdb`.
 
 ```sh
 ./backup-db.sh
-./restore-db.sh ./backups/weddingdb_<timestamp>.sql.gz weddingdb_restore
 ```
 
 Backups use private permissions and publish only after a nonempty, valid gzip dump completes. Override `BACKUP_DIR` or `DB_NAME` for backups if needed.
-
-Restore loads the dump into a scratch database (`<name>_restore`) first, in one transaction with errors fatal, then prints counts for `wedding_events`, `guest_records`, `banquet_tables`, and `admin_users`. Only a dump that loads completely is renamed into place; a failed import drops the scratch copy and leaves the target untouched.
 
 Uploads live in a volume, not the database. Back them up separately:
 
@@ -146,9 +143,25 @@ mkdir -p backups
 
 Store backups off-host and rehearse restores before relying on them.
 
-- Restore: `./restore-db.sh backups/<file>.sql.gz weddingdb --force`
+### Restoring
 
-`--force` drops and recreates an existing target database. Leave it off and restore into a fresh name to keep the old data intact.
+Restore by hand with the app stopped. Load into a fresh database first; only swap it in after the dump applies cleanly and the row counts look right.
+
+```sh
+docker compose stop app
+docker compose exec postgres createdb -U weddingdb weddingdb_restore
+gzip -dc backups/<file>.sql.gz | docker compose exec -T postgres psql -X -U weddingdb -d weddingdb_restore -v ON_ERROR_STOP=1 --single-transaction
+docker compose exec postgres psql -U weddingdb -d weddingdb_restore -c "SELECT count(*) FROM guest_records;"
+```
+
+To replace the live database, keep the old one aside until the new one is verified:
+
+```sh
+docker compose exec postgres psql -U weddingdb -d postgres -c 'ALTER DATABASE weddingdb RENAME TO weddingdb_prev'
+docker compose exec postgres psql -U weddingdb -d postgres -c 'ALTER DATABASE weddingdb_restore RENAME TO weddingdb'
+docker compose start app
+# once the app works: docker compose exec postgres dropdb -U weddingdb weddingdb_prev
+```
 
 ### Pruning orphaned uploads
 
@@ -165,8 +178,10 @@ It reads `<dir>/.hash-index` and only considers regular files directly in the di
 ### Updating
 
 ```sh
-docker compose pull migrate app && docker compose up -d
+docker compose pull migrate app && docker compose stop app && docker compose up -d
 ```
+
+Stop the app before `up`: the migrate job can apply destructive schema changes (a re-keyed primary key, a dropped legacy column) that an old app instance still running against the schema cannot serve safely. With the app stopped, `migrate` finishes before the new `app` starts.
 
 New releases are tagged `v*`, and `latest` tracks the newest tag. Images are published without the `v` (tag `v0.14.6` publishes `:0.14.6`). To pin a version, use `ghcr.io/darknesskiller/weddingdb:0.14.6`. Do not upgrade on an event day.
 
